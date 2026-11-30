@@ -569,6 +569,17 @@ mod tests {
     (addr, accepted)
   }
 
+  async fn flight_client(
+    addr: SocketAddr,
+  ) -> arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel> {
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+  }
+
   async fn list_actions(
     client: &mut arrow_flight::flight_service_client::FlightServiceClient<
       tonic::transport::Channel,
@@ -592,10 +603,7 @@ mod tests {
       ..ServerConfig::default()
     };
     let (addr, accepted) = serve_counting(&server).await;
-    let mut client =
-      arrow_flight::flight_service_client::FlightServiceClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
+    let mut client = flight_client(addr).await;
 
     list_actions(&mut client).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
@@ -614,10 +622,7 @@ mod tests {
       ..ServerConfig::default()
     };
     let (addr, accepted) = serve_counting(&server).await;
-    let mut client =
-      arrow_flight::flight_service_client::FlightServiceClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
+    let mut client = flight_client(addr).await;
 
     list_actions(&mut client).await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
