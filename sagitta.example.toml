@@ -21,6 +21,11 @@ shutdown_timeout_secs = 30
 tcp_keepalive_secs = 60
 # Maximum concurrent connections (0 for unlimited)
 max_connections = 0
+# Seconds before the server sends GOAWAY so a client reconnects, letting a per-connection
+# balancer spread clients over replicas (0 to disable)
+max_connection_age_secs = 300
+# Seconds an aged connection's in-flight calls get to finish after GOAWAY (0 to close at once)
+max_connection_age_grace_secs = 60
 
 # TLS configuration (optional)
 # Uncomment to enable TLS

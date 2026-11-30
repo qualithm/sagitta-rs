@@ -19,7 +19,7 @@ use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::info;
 
-use crate::config::Config;
+use crate::config::{Config, ServerConfig};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::SharedInterceptor;
 use crate::service::{CustomAction, SagittaService};
@@ -277,11 +277,7 @@ impl Sagitta {
       service = service.register_action(action);
     }
 
-    let mut server = Server::builder();
-
-    if config.server.tcp_keepalive_secs > 0 {
-      server = server.tcp_keepalive(Some(Duration::from_secs(config.server.tcp_keepalive_secs)));
-    }
+    let mut server = transport(&config.server);
 
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_secs);
     let max_connections = config.server.max_connections;
@@ -348,6 +344,21 @@ impl Sagitta {
 
     Ok(())
   }
+}
+
+/// The tonic transport for `server`: TCP keepalive, and a connection age after which the server
+/// sends GOAWAY so clients reconnect and spread over replicas behind a per-connection balancer.
+fn transport(server: &ServerConfig) -> Server {
+  let mut builder = Server::builder();
+  if server.tcp_keepalive_secs > 0 {
+    builder = builder.tcp_keepalive(Some(Duration::from_secs(server.tcp_keepalive_secs)));
+  }
+  if server.max_connection_age_secs > 0 {
+    builder = builder
+      .max_connection_age(Duration::from_secs(server.max_connection_age_secs))
+      .max_connection_age_grace(Duration::from_secs(server.max_connection_age_grace_secs));
+  }
+  builder
 }
 
 // ---------------------------------------------------------------------------
@@ -528,6 +539,90 @@ mod tests {
 
     let sagitta = Sagitta::builder().session_extension(Arc::new(|_ctx: &SessionContext| {}));
     assert!(sagitta.session_extension.is_some());
+  }
+
+  /// Serve `server`'s transport on an ephemeral port, counting accepted TCP connections.
+  async fn serve_counting(
+    server: &ServerConfig,
+  ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_stream::StreamExt;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    let service = SagittaService::build(
+      Arc::new(MemoryStore::new()),
+      Arc::new(InMemoryUserStore::new()),
+      "default",
+      "public",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    let incoming = TcpListenerStream::new(listener).map(move |conn| {
+      counter.fetch_add(1, Ordering::SeqCst);
+      conn
+    });
+    let router = transport(server).add_service(FlightServiceServer::new(service));
+    tokio::spawn(router.serve_with_incoming(incoming));
+    (addr, accepted)
+  }
+
+  async fn list_actions(
+    client: &mut arrow_flight::flight_service_client::FlightServiceClient<
+      tonic::transport::Channel,
+    >,
+  ) {
+    let mut stream = client
+      .list_actions(arrow_flight::Empty {})
+      .await
+      .unwrap()
+      .into_inner();
+    while stream.message().await.unwrap().is_some() {}
+  }
+
+  #[tokio::test]
+  async fn test_aged_connection_is_replaced() {
+    use std::sync::atomic::Ordering;
+
+    let server = ServerConfig {
+      max_connection_age_secs: 1,
+      max_connection_age_grace_secs: 30,
+      ..ServerConfig::default()
+    };
+    let (addr, accepted) = serve_counting(&server).await;
+    let mut client =
+      arrow_flight::flight_service_client::FlightServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    list_actions(&mut client).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    list_actions(&mut client).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
+  async fn test_connection_without_age_is_kept() {
+    use std::sync::atomic::Ordering;
+
+    let server = ServerConfig {
+      max_connection_age_secs: 0,
+      ..ServerConfig::default()
+    };
+    let (addr, accepted) = serve_counting(&server).await;
+    let mut client =
+      arrow_flight::flight_service_client::FlightServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    list_actions(&mut client).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    list_actions(&mut client).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
   }
 
   #[test]
