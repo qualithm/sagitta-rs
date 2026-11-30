@@ -353,10 +353,10 @@ fn transport(server: &ServerConfig) -> Server {
   if server.tcp_keepalive_secs > 0 {
     builder = builder.tcp_keepalive(Some(Duration::from_secs(server.tcp_keepalive_secs)));
   }
+  // No age grace: with one, tonic skips the GOAWAY and force-closes at age plus grace. Without
+  // one, the aged connection's calls in flight finish before it closes.
   if server.max_connection_age_secs > 0 {
-    builder = builder
-      .max_connection_age(Duration::from_secs(server.max_connection_age_secs))
-      .max_connection_age_grace(Duration::from_secs(server.max_connection_age_grace_secs));
+    builder = builder.max_connection_age(Duration::from_secs(server.max_connection_age_secs));
   }
   builder
 }
@@ -599,7 +599,6 @@ mod tests {
 
     let server = ServerConfig {
       max_connection_age_secs: 1,
-      max_connection_age_grace_secs: 30,
       ..ServerConfig::default()
     };
     let (addr, accepted) = serve_counting(&server).await;

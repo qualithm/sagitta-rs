@@ -116,14 +116,10 @@ pub struct ServerConfig {
   pub max_connections: usize,
 
   /// Seconds a client connection lives before the server sends GOAWAY, so the client reconnects
-  /// and a per-connection balancer can place it on another replica (0 to disable).
+  /// and a per-connection balancer can place it on another replica; calls in flight finish first
+  /// (0 to disable).
   #[serde(default = "default_max_connection_age_secs")]
   pub max_connection_age_secs: u64,
-
-  /// Seconds an aged connection's in-flight calls get to finish after GOAWAY before it is closed
-  /// (0 to close at once).
-  #[serde(default = "default_max_connection_age_grace_secs")]
-  pub max_connection_age_grace_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -133,17 +129,12 @@ impl Default for ServerConfig {
       tcp_keepalive_secs: default_tcp_keepalive_secs(),
       max_connections: 0,
       max_connection_age_secs: default_max_connection_age_secs(),
-      max_connection_age_grace_secs: default_max_connection_age_grace_secs(),
     }
   }
 }
 
 fn default_max_connection_age_secs() -> u64 {
   300
-}
-
-fn default_max_connection_age_grace_secs() -> u64 {
-  60
 }
 
 fn default_shutdown_timeout_secs() -> u64 {
@@ -246,7 +237,6 @@ mod tests {
     assert_eq!(config.server.shutdown_timeout_secs, 30);
     assert_eq!(config.server.tcp_keepalive_secs, 60);
     assert_eq!(config.server.max_connection_age_secs, 300);
-    assert_eq!(config.server.max_connection_age_grace_secs, 60);
   }
 
   #[test]
@@ -332,7 +322,6 @@ mod tests {
             tcp_keepalive_secs = 120
             max_connections = 1000
             max_connection_age_secs = 600
-            max_connection_age_grace_secs = 0
         "#;
 
     let config = Config::parse_toml(toml).unwrap();
@@ -340,7 +329,6 @@ mod tests {
     assert_eq!(config.server.tcp_keepalive_secs, 120);
     assert_eq!(config.server.max_connections, 1000);
     assert_eq!(config.server.max_connection_age_secs, 600);
-    assert_eq!(config.server.max_connection_age_grace_secs, 0);
   }
 
   #[test]
@@ -352,7 +340,6 @@ mod tests {
 
     let config = Config::parse_toml(toml).unwrap();
     assert_eq!(config.server.max_connection_age_secs, 300);
-    assert_eq!(config.server.max_connection_age_grace_secs, 60);
   }
 
   #[test]
