@@ -608,9 +608,16 @@ mod tests {
     list_actions(&mut client).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    list_actions(&mut client).await;
-    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    // The age carries jitter and the client reconnects lazily, so call until it does.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while accepted.load(Ordering::SeqCst) < 2 {
+      assert!(
+        tokio::time::Instant::now() < deadline,
+        "the client never opened a second connection"
+      );
+      tokio::time::sleep(Duration::from_millis(250)).await;
+      list_actions(&mut client).await;
+    }
   }
 
   #[tokio::test]
