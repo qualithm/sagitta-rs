@@ -79,16 +79,14 @@ impl TableProvider for StoreTableProvider {
   async fn scan(
     &self,
     state: &dyn Session,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
   ) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let proj_slice = projection.map(|v| v.as_slice());
-
     // Fetch only the projected columns from the store (pushdown).
     // An empty projection (e.g. COUNT(*)) would produce zero-column batches that
     // some Arrow implementations reject, so fall back to a full scan in that case.
-    let effective_proj = proj_slice.filter(|p| !p.is_empty());
+    let effective_proj = projection.filter(|p| !p.is_empty());
     let batches = self
       .store
       .scan_with_filters(&self.path, effective_proj, filters, limit)
@@ -101,7 +99,7 @@ impl TableProvider for StoreTableProvider {
     // Compute the schema after projection so MemTable is consistent.
     // When the effective projection differs from what was requested (empty proj case),
     // use the full schema and let MemTable re-apply the original projection.
-    let (mem_schema, mem_projection) = if effective_proj != proj_slice {
+    let (mem_schema, mem_projection) = if effective_proj != projection {
       (self.schema.clone(), projection)
     } else {
       let projected_schema = match projection {
