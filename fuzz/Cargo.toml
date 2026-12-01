@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 sagitta = { path = "../crates/sagitta" }
-arrow-flight = "59"
+arrow-flight = "60"
 bytes = "1"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["rt"] }
