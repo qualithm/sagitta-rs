@@ -1406,6 +1406,13 @@ impl SqlEngine {
       .map_err(|e| SqlError::QueryExecution(e.to_string()))
   }
 
+  fn dml_filter(
+    _op: &WriteOp,
+    plan: &LogicalPlan,
+  ) -> SqlResult<Option<datafusion::logical_expr::Expr>> {
+    Ok(Self::extract_filter_from_plan(plan))
+  }
+
   /// Check if a logical plan contains a filter (WHERE clause).
   fn plan_has_filter(&self, plan: &LogicalPlan) -> bool {
     match plan {
@@ -4797,6 +4804,110 @@ mod tests {
 
     assert_eq!(count, 2);
     assert_eq!(read_nullable_rows(&store).await, vec![(Some(1), Some(1))]);
+  }
+
+  fn ids_one_to_three() -> Vec<(Option<i64>, Option<i64>)> {
+    vec![(Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(3))]
+  }
+
+  async fn run_update_err(engine: &SqlEngine, query: &str) -> SqlError {
+    let cmd = CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    engine.execute_statement_update(&cmd).await.unwrap_err()
+  }
+
+  #[tokio::test]
+  async fn test_delete_where_limit_is_rejected_and_keeps_rows() {
+    let (store, engine) = create_nullable_engine(ids_one_to_three()).await;
+
+    let err = run_update_err(&engine, "DELETE FROM test.n WHERE id > 1 LIMIT 1").await;
+
+    assert!(matches!(&err, SqlError::UnsupportedCommand(msg) if msg.contains("LIMIT")));
+    assert_eq!(read_nullable_rows(&store).await, ids_one_to_three());
+  }
+
+  #[tokio::test]
+  async fn test_delete_limit_without_where_does_not_truncate() {
+    let (store, engine) = create_nullable_engine(ids_one_to_three()).await;
+
+    let err = run_update_err(&engine, "DELETE FROM test.n LIMIT 1").await;
+
+    assert!(matches!(&err, SqlError::UnsupportedCommand(msg) if msg.contains("LIMIT")));
+    assert_eq!(read_nullable_rows(&store).await, ids_one_to_three());
+  }
+
+  #[test]
+  fn test_dml_filter_accepts_plain_shapes() {
+    use datafusion::logical_expr::{col, lit, table_scan};
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+    let scan = table_scan(Some("t"), &schema, None).unwrap();
+
+    let no_where = scan.clone().build().unwrap();
+    assert!(SqlEngine::dml_filter(&WriteOp::Delete, &no_where)
+      .unwrap()
+      .is_none());
+
+    let with_where = scan
+      .clone()
+      .filter(col("id").gt(lit(1i64)))
+      .unwrap()
+      .project(vec![col("id")])
+      .unwrap()
+      .build()
+      .unwrap();
+    assert!(SqlEngine::dml_filter(&WriteOp::Update, &with_where)
+      .unwrap()
+      .is_some());
+
+    let aliased = scan
+      .alias("x")
+      .unwrap()
+      .filter(col("id").gt(lit(1i64)))
+      .unwrap()
+      .build()
+      .unwrap();
+    assert!(SqlEngine::dml_filter(&WriteOp::Delete, &aliased)
+      .unwrap()
+      .is_some());
+  }
+
+  #[test]
+  fn test_dml_filter_rejects_unrecognised_shapes() {
+    use datafusion::logical_expr::{col, lit, table_scan};
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+    let scan = table_scan(Some("t"), &schema, None).unwrap();
+
+    let sorted = scan
+      .clone()
+      .filter(col("id").gt(lit(1i64)))
+      .unwrap()
+      .sort(vec![col("id").sort(true, false)])
+      .unwrap()
+      .build()
+      .unwrap();
+    let limited = scan.clone().limit(0, Some(1)).unwrap().build().unwrap();
+    let filter_over_filter = scan
+      .clone()
+      .filter(col("id").gt(lit(1i64)))
+      .unwrap()
+      .filter(col("id").lt(lit(3i64)))
+      .unwrap()
+      .build()
+      .unwrap();
+    let empty = datafusion::logical_expr::LogicalPlanBuilder::empty(false)
+      .build()
+      .unwrap();
+
+    for plan in [&sorted, &limited, &filter_over_filter, &empty] {
+      for op in [WriteOp::Delete, WriteOp::Update] {
+        let err = SqlEngine::dml_filter(&op, plan).unwrap_err();
+        assert!(matches!(err, SqlError::UnsupportedCommand(_)), "{plan}");
+      }
+    }
   }
 
   #[tokio::test]
