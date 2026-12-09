@@ -1,9 +1,11 @@
 //! Configuration for Sagitta.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use serde::Deserialize;
-use std::path::Path;
+
+use crate::ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 
 /// Arrow Flight server configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +122,16 @@ pub struct ServerConfig {
   /// (0 to disable).
   #[serde(default = "default_max_connection_age_secs")]
   pub max_connection_age_secs: u64,
+
+  /// The most one compressed Arrow IPC message may declare it decompresses to, in bytes. Raise it
+  /// with a larger gRPC message limit.
+  #[serde(default = "default_max_decompressed_message_bytes")]
+  pub max_decompressed_message_bytes: u64,
+
+  /// The most one DoPut, DoExchange or parameter stream's messages may decode to in all, in bytes
+  /// (0 for no limit).
+  #[serde(default)]
+  pub max_decoded_stream_bytes: u64,
 }
 
 impl Default for ServerConfig {
@@ -129,8 +141,25 @@ impl Default for ServerConfig {
       tcp_keepalive_secs: default_tcp_keepalive_secs(),
       max_connections: 0,
       max_connection_age_secs: default_max_connection_age_secs(),
+      max_decompressed_message_bytes: default_max_decompressed_message_bytes(),
+      max_decoded_stream_bytes: 0,
     }
   }
+}
+
+impl ServerConfig {
+  /// The IPC decode limits these settings set.
+  #[must_use]
+  pub fn ipc_limits(&self) -> IpcLimits {
+    IpcLimits {
+      max_decompressed_message_bytes: self.max_decompressed_message_bytes,
+      max_decoded_stream_bytes: self.max_decoded_stream_bytes,
+    }
+  }
+}
+
+fn default_max_decompressed_message_bytes() -> u64 {
+  DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES
 }
 
 fn default_max_connection_age_secs() -> u64 {
@@ -237,6 +266,25 @@ mod tests {
     assert_eq!(config.server.shutdown_timeout_secs, 30);
     assert_eq!(config.server.tcp_keepalive_secs, 60);
     assert_eq!(config.server.max_connection_age_secs, 300);
+    assert_eq!(config.server.ipc_limits(), IpcLimits::default());
+    assert_eq!(
+      config.server.max_decompressed_message_bytes,
+      DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES
+    );
+    assert_eq!(config.server.max_decoded_stream_bytes, 0);
+  }
+
+  #[test]
+  fn test_parse_ipc_limits() {
+    let toml = r#"
+            [server]
+            max_decompressed_message_bytes = 1073741824
+            max_decoded_stream_bytes = 4294967296
+        "#;
+
+    let limits = Config::parse_toml(toml).unwrap().server.ipc_limits();
+    assert_eq!(limits.max_decompressed_message_bytes, 1 << 30);
+    assert_eq!(limits.max_decoded_stream_bytes, 1 << 32);
   }
 
   #[test]
