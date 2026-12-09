@@ -41,6 +41,9 @@ use crate::interception_cache::{InterceptionCache, decode_handle};
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
 
+/// Column an UPDATE projects to record whether a row matched its predicate.
+const UPDATE_MATCH_COLUMN: &str = "__sagitta_update_match";
+
 /// Result type for SQL operations.
 /// Result type for SQL operations.
 pub type SqlResult<T> = std::result::Result<T, SqlError>;
@@ -864,60 +867,46 @@ impl SqlEngine {
 
             let has_filter = self.plan_has_filter(input);
 
-            // Execute the DML input plan to get modified rows
-            // (for UPDATE the input contains the SET-transformed rows
-            // that matched the WHERE clause)
+            // With WHERE, rewrite the input so every row passes through once
+            // and the predicate is evaluated once per row.
+            let plan = if has_filter {
+              Self::update_plan_single_pass(input)?
+            } else {
+              input.as_ref().clone()
+            };
             let modified_df = ctx
-              .execute_logical_plan(input.as_ref().clone())
+              .execute_logical_plan(plan)
               .await
               .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-            let modified_batches = modified_df
+            let mut modified_batches = modified_df
               .collect()
               .await
               .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-            let affected_count: i64 = modified_batches.iter().map(|b| b.num_rows() as i64).sum();
 
-            if !has_filter {
-              // UPDATE without WHERE: all rows replaced by modified data
-              self
-                .store
-                .put(path.clone(), schema, modified_batches)
-                .await
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
-            } else {
-              // UPDATE with WHERE: combine unmodified + modified rows.
-              // Extract the predicate from the logical plan (AST-based, handles
-              // all SQL expressions including subqueries and complex conditions).
-              let where_clause = Self::extract_filter_from_plan(input)
-                .map(|expr| Self::filter_expr_to_sql(&expr))
-                .transpose()?;
-              let qualified = self.qualified_table_sql(&path);
-
-              let surviving_batches = match where_clause {
-                Some(condition) => {
-                  let surviving_query =
-                    format!("SELECT * FROM {qualified} WHERE NOT ({condition})");
-                  let sdf = ctx
-                    .sql_with_options(&surviving_query, read_only_sql_options())
-                    .await
-                    .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-                  sdf
-                    .collect()
-                    .await
-                    .map_err(|e| SqlError::QueryExecution(e.to_string()))?
-                }
-                None => vec![],
-              };
-
-              let mut all_batches = surviving_batches;
-              all_batches.extend(modified_batches);
-
-              self
-                .store
-                .put(path.clone(), schema, all_batches)
-                .await
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
+            let mut affected_count: i64 = 0;
+            if has_filter {
+              for batch in &mut modified_batches {
+                let match_idx = batch.num_columns() - 1;
+                let matched = batch
+                  .column(match_idx)
+                  .as_any()
+                  .downcast_ref::<arrow_array::BooleanArray>()
+                  .ok_or_else(|| {
+                    SqlError::Internal("UPDATE match column is not boolean".to_string())
+                  })?;
+                affected_count += matched.true_count() as i64;
+                let keep: Vec<usize> = (0..match_idx).collect();
+                *batch = batch
+                  .project(&keep)
+                  .map_err(|e| SqlError::Internal(e.to_string()))?;
+              }
             }
+
+            self
+              .store
+              .put(path.clone(), schema, modified_batches)
+              .await
+              .map_err(|e| SqlError::Internal(e.to_string()))?;
 
             let record_count = if has_filter {
               affected_count
@@ -975,7 +964,9 @@ impl SqlEngine {
               })?;
             let qualified = self.qualified_table_sql(&path);
 
-            let surviving_query = format!("SELECT * FROM {qualified} WHERE NOT ({condition})");
+            // A row whose predicate is NULL does not match, so it survives.
+            let surviving_query =
+              format!("SELECT * FROM {qualified} WHERE ({condition}) IS NOT TRUE");
             let sdf = ctx
               .sql_with_options(&surviving_query, read_only_sql_options())
               .await
@@ -985,6 +976,8 @@ impl SqlEngine {
               .await
               .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
             let new_count: i64 = surviving_batches.iter().map(|b| b.num_rows() as i64).sum();
+            // Survivors are exactly the non-matching rows, so the difference
+            // is the number of rows that matched.
             let deleted_count = old_count - new_count;
 
             self
@@ -1353,6 +1346,64 @@ impl SqlEngine {
       .expr_to_sql(expr)
       .map(|sql| sql.to_string())
       .map_err(|e| SqlError::Internal(format!("failed to serialise filter condition: {e}")))
+  }
+
+  /// Rewrite an UPDATE input of the form `Projection(set, Filter(cond, scan))`
+  /// into one pass over every row of `scan`. The predicate is projected once
+  /// per row as `cond IS TRUE`; each column becomes
+  /// `CASE WHEN matched THEN new ELSE old END`, and the match flag is appended
+  /// as the last column.
+  fn update_plan_single_pass(plan: &LogicalPlan) -> SqlResult<LogicalPlan> {
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, col, when};
+
+    let unsupported = || SqlError::Internal("unsupported UPDATE plan shape".to_string());
+    let LogicalPlan::Projection(proj) = plan else {
+      return Err(unsupported());
+    };
+    let LogicalPlan::Filter(filter) = proj.input.as_ref() else {
+      return Err(unsupported());
+    };
+    let scan = filter.input.as_ref().clone();
+    let scan_schema = scan.schema().clone();
+
+    let mut inner: Vec<Expr> = scan_schema
+      .columns()
+      .into_iter()
+      .map(Expr::Column)
+      .collect();
+    inner.push(
+      filter
+        .predicate
+        .clone()
+        .is_true()
+        .alias(UPDATE_MATCH_COLUMN),
+    );
+
+    let mut outer = Vec::with_capacity(proj.expr.len() + 1);
+    for (expr, (_, field)) in proj.expr.iter().zip(proj.schema.iter()) {
+      let name = field.name();
+      let new_value = match expr {
+        Expr::Alias(alias) => alias.expr.as_ref().clone(),
+        other => other.clone(),
+      };
+      let old_value = Expr::Column(
+        scan_schema
+          .qualified_field_with_unqualified_name(name)
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))?
+          .into(),
+      );
+      let value = when(col(UPDATE_MATCH_COLUMN), new_value)
+        .otherwise(old_value)
+        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+      outer.push(value.alias(name));
+    }
+    outer.push(col(UPDATE_MATCH_COLUMN));
+
+    LogicalPlanBuilder::from(scan)
+      .project(inner)
+      .and_then(|b| b.project(outer))
+      .and_then(|b| b.build())
+      .map_err(|e| SqlError::QueryExecution(e.to_string()))
   }
 
   /// Check if a logical plan contains a filter (WHERE clause).
@@ -1938,6 +1989,7 @@ impl SqlEngine {
   ///
   /// For DO NOTHING: inserts only non-conflicting rows.
   /// For DO UPDATE: updates conflicting rows and inserts non-conflicting ones.
+  /// A NULL conflict key never conflicts, on either side.
   async fn execute_upsert(&self, query: &str) -> SqlResult<(DataPath, i64)> {
     let lower = query.trim().to_lowercase();
     let original = query.trim();
@@ -2051,7 +2103,8 @@ impl SqlEngine {
         .collect();
       let new_query = format!(
         "SELECT {} FROM {values_subquery} _nv \
-                 WHERE _nv.\"{conflict_col}\" NOT IN (SELECT \"{conflict_col}\" FROM {target_qualified})",
+                 WHERE NOT EXISTS (SELECT 1 FROM {target_qualified} _t \
+                 WHERE _t.\"{conflict_col}\" = _nv.\"{conflict_col}\")",
         insert_cols.join(", ")
       );
       let df = ctx
@@ -2080,8 +2133,9 @@ impl SqlEngine {
         .map(|c| format!("\"{}\"", c))
         .collect();
       let existing_query = format!(
-        "SELECT {} FROM {target_qualified} \
-                 WHERE \"{conflict_col}\" NOT IN (SELECT \"{conflict_col}\" FROM {values_subquery} _nv)",
+        "SELECT {} FROM {target_qualified} _t \
+                 WHERE NOT EXISTS (SELECT 1 FROM {values_subquery} _nv \
+                 WHERE _nv.\"{conflict_col}\" = _t.\"{conflict_col}\")",
         existing_cols.join(", ")
       );
       let df = ctx
@@ -2137,7 +2191,8 @@ impl SqlEngine {
         .collect();
       let new_query = format!(
         "SELECT {} FROM {values_subquery} _nv \
-                 WHERE _nv.\"{conflict_col}\" NOT IN (SELECT \"{conflict_col}\" FROM {target_qualified})",
+                 WHERE NOT EXISTS (SELECT 1 FROM {target_qualified} _t \
+                 WHERE _t.\"{conflict_col}\" = _nv.\"{conflict_col}\")",
         insert_cols.join(", ")
       );
       let df = ctx
@@ -4644,6 +4699,224 @@ mod tests {
     let result = engine.execute_statement_update(&cmd).await.unwrap();
     // Rows with id 2 and 3 are deleted
     assert_eq!(result.record_count, 2);
+  }
+
+  fn nullable_path() -> DataPath {
+    DataPath::new(vec!["test".to_string(), "n".to_string()])
+  }
+
+  /// An engine over `test.n (id, y)` where both columns are nullable.
+  async fn create_nullable_engine(
+    rows: Vec<(Option<i64>, Option<i64>)>,
+  ) -> (Arc<dyn Store>, SqlEngine) {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let schema = Arc::new(Schema::new(vec![
+      Field::new("id", DataType::Int64, true),
+      Field::new("y", DataType::Int64, true),
+    ]));
+    let (ids, ys): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let batch = RecordBatch::try_new(
+      schema.clone(),
+      vec![
+        Arc::new(Int64Array::from(ids)),
+        Arc::new(Int64Array::from(ys)),
+      ],
+    )
+    .unwrap();
+    store
+      .put(nullable_path(), schema, vec![batch])
+      .await
+      .unwrap();
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    (store, engine)
+  }
+
+  /// Read `test.n` back as sorted `(id, y)` pairs.
+  async fn read_nullable_rows(store: &Arc<dyn Store>) -> Vec<(Option<i64>, Option<i64>)> {
+    use arrow_array::Array;
+    use futures::TryStreamExt;
+    let stream = store.get_batches(&nullable_path()).await.unwrap();
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+      let id = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+      let y = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+      for i in 0..batch.num_rows() {
+        rows.push((
+          (!id.is_null(i)).then(|| id.value(i)),
+          (!y.is_null(i)).then(|| y.value(i)),
+        ));
+      }
+    }
+    rows.sort();
+    rows
+  }
+
+  async fn run_update(engine: &SqlEngine, query: &str) -> i64 {
+    let cmd = CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    engine
+      .execute_statement_update(&cmd)
+      .await
+      .unwrap()
+      .record_count
+  }
+
+  fn null_predicate_rows() -> Vec<(Option<i64>, Option<i64>)> {
+    vec![(Some(1), Some(1)), (Some(2), None), (Some(3), Some(10))]
+  }
+
+  #[tokio::test]
+  async fn test_delete_with_where_keeps_null_predicate_rows() {
+    let (store, engine) = create_nullable_engine(null_predicate_rows()).await;
+
+    let count = run_update(&engine, "DELETE FROM test.n WHERE y > 5").await;
+
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![(Some(1), Some(1)), (Some(2), None)]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_delete_count_is_matched_rows() {
+    let (store, engine) = create_nullable_engine(null_predicate_rows()).await;
+
+    let count = run_update(&engine, "DELETE FROM test.n WHERE y IS NULL OR y > 5").await;
+
+    assert_eq!(count, 2);
+    assert_eq!(read_nullable_rows(&store).await, vec![(Some(1), Some(1))]);
+  }
+
+  #[tokio::test]
+  async fn test_update_with_where_keeps_null_predicate_rows() {
+    let (store, engine) = create_nullable_engine(null_predicate_rows()).await;
+
+    let count = run_update(&engine, "UPDATE test.n SET y = 0 WHERE y > 5").await;
+
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![(Some(1), Some(1)), (Some(2), None), (Some(3), Some(0))]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_update_with_volatile_predicate_loses_and_duplicates_no_rows() {
+    let rows: Vec<_> = (0..500).map(|i| (Some(i), Some(i))).collect();
+    let (store, engine) = create_nullable_engine(rows).await;
+
+    let count = run_update(&engine, "UPDATE test.n SET y = -1 WHERE random() < 0.5").await;
+    assert!(count > 0 && count < 500);
+
+    let after = read_nullable_rows(&store).await;
+    let ids: Vec<_> = after.iter().map(|(id, _)| *id).collect();
+    let expected: Vec<_> = (0..500).map(Some).collect();
+    assert_eq!(ids, expected);
+    for (id, y) in &after {
+      assert!(*y == Some(-1) || y == id);
+    }
+    let updated = after.iter().filter(|(_, y)| *y == Some(-1)).count() as i64;
+    assert_eq!(count, updated);
+  }
+
+  #[tokio::test]
+  async fn test_update_with_subquery_predicate_keeps_null_predicate_rows() {
+    let (store, engine) = create_nullable_engine(null_predicate_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "UPDATE test.n SET y = 0 WHERE y IN (SELECT y FROM test.n WHERE y > 5)",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![(Some(1), Some(1)), (Some(2), None), (Some(3), Some(0))]
+    );
+  }
+
+  fn upsert_null_key_rows() -> Vec<(Option<i64>, Option<i64>)> {
+    vec![(Some(1), Some(10)), (None, Some(20)), (Some(3), Some(30))]
+  }
+
+  #[tokio::test]
+  async fn test_upsert_do_update_keeps_rows_with_null_keys_on_both_sides() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (1, 100), (NULL, 200) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
+    )
+    .await;
+
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![
+        (None, Some(20)),
+        (None, Some(200)),
+        (Some(1), Some(100)),
+        (Some(3), Some(30)),
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_do_update_keeps_target_null_key_row() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (1, 100), (5, 500) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
+    )
+    .await;
+
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![
+        (None, Some(20)),
+        (Some(1), Some(100)),
+        (Some(3), Some(30)),
+        (Some(5), Some(500)),
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_do_nothing_with_null_keys_on_both_sides() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (1, 100), (4, 400), (NULL, 500) ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![
+        (None, Some(20)),
+        (None, Some(500)),
+        (Some(1), Some(10)),
+        (Some(3), Some(30)),
+        (Some(4), Some(400)),
+      ]
+    );
   }
 
   #[tokio::test]
