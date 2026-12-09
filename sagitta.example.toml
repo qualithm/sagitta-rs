@@ -24,6 +24,10 @@ max_connections = 0
 # Seconds before the server sends GOAWAY so a client reconnects, letting a per-connection
 # balancer spread clients over replicas; calls in flight finish first (0 to disable)
 max_connection_age_secs = 300
+# Most bytes one compressed Arrow IPC message may declare it decompresses to
+max_decompressed_message_bytes = 268435456
+# Most bytes one DoPut, DoExchange or parameter stream may decode to in all (0 for no limit)
+max_decoded_stream_bytes = 0
 
 # TLS configuration (optional)
 # Uncomment to enable TLS
