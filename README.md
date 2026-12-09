@@ -82,23 +82,25 @@ async fn main() -> anyhow::Result<()> {
 
 See [sagitta.example.toml](sagitta.example.toml) for all options:
 
-| Section     | Key                         | Default         | Description                                                   |
-| ----------- | --------------------------- | --------------- | ------------------------------------------------------------- |
-| _(root)_    | `listen_addr`               | `0.0.0.0:50051` | Server listen address                                         |
-| _(root)_    | `catalog_name`              | `default`       | Catalog name for SQL queries                                  |
-| _(root)_    | `default_schema`            | `public`        | Default schema name                                           |
-| _(root)_    | `enable_test_fixtures`      | `false`         | Load test datasets on startup                                 |
-| `[logging]` | `level`                     | `info`          | Log level (trace/debug/info/warn/error)                       |
-| `[logging]` | `format`                    | `pretty`        | Log format (`pretty` or `json`)                               |
-| `[server]`  | `shutdown_timeout_secs`     | `30`            | Graceful shutdown timeout                                     |
-| `[server]`  | `tcp_keepalive_secs`        | `60`            | TCP keepalive interval (0 to disable)                         |
-| `[server]`  | `max_connections`           | `0`             | Max concurrent connections (0 = unlimited)                    |
-| `[server]`  | `max_connection_age_secs`   | `300`           | Seconds before GOAWAY makes a client reconnect (0 to disable) |
-| `[tls]`     | `cert_path`                 | —               | Server certificate path                                       |
-| `[tls]`     | `key_path`                  | —               | Server private key path                                       |
-| `[tls]`     | `ca_path`                   | —               | CA certificate for mTLS                                       |
-| `[tls]`     | `client_auth_optional`      | `false`         | Allow missing client certs in mTLS                            |
-| `[tls]`     | `cert_reload_interval_secs` | `300`           | Certificate reload check interval (0 to disable)              |
+| Section     | Key                              | Default         | Description                                                                  |
+| ----------- | -------------------------------- | --------------- | ---------------------------------------------------------------------------- |
+| _(root)_    | `listen_addr`                    | `0.0.0.0:50051` | Server listen address                                                        |
+| _(root)_    | `catalog_name`                   | `default`       | Catalog name for SQL queries                                                 |
+| _(root)_    | `default_schema`                 | `public`        | Default schema name                                                          |
+| _(root)_    | `enable_test_fixtures`           | `false`         | Load test datasets on startup                                                |
+| `[logging]` | `level`                          | `info`          | Log level (trace/debug/info/warn/error)                                      |
+| `[logging]` | `format`                         | `pretty`        | Log format (`pretty` or `json`)                                              |
+| `[server]`  | `shutdown_timeout_secs`          | `30`            | Graceful shutdown timeout                                                    |
+| `[server]`  | `tcp_keepalive_secs`             | `60`            | TCP keepalive interval (0 to disable)                                        |
+| `[server]`  | `max_connections`                | `0`             | Max concurrent connections (0 = unlimited)                                   |
+| `[server]`  | `max_connection_age_secs`        | `300`           | Seconds before GOAWAY makes a client reconnect (0 to disable)                |
+| `[server]`  | `max_decompressed_message_bytes` | `268435456`     | Most one compressed Arrow IPC message may decompress to                      |
+| `[server]`  | `max_decoded_stream_bytes`       | `0`             | Most one DoPut, DoExchange or parameter stream may decode to (0 = unlimited) |
+| `[tls]`     | `cert_path`                      | —               | Server certificate path                                                      |
+| `[tls]`     | `key_path`                       | —               | Server private key path                                                      |
+| `[tls]`     | `ca_path`                        | —               | CA certificate for mTLS                                                      |
+| `[tls]`     | `client_auth_optional`           | `false`         | Allow missing client certs in mTLS                                           |
+| `[tls]`     | `cert_reload_interval_secs`      | `300`           | Certificate reload check interval (0 to disable)                             |
 
 ### Error Handling
 
