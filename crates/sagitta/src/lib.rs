@@ -28,6 +28,7 @@ pub use extension::{SessionExtension, SharedSessionExtension};
 pub use interceptor::{
   InterceptContext, QueryInterception, SharedInterceptor, StatementInterceptor,
 };
+pub use ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 pub use memory::MemoryStore;
 pub use server::Sagitta;
 pub use service::{CustomAction, SagittaService};
