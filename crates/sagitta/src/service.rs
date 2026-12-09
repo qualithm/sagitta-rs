@@ -36,6 +36,7 @@ use x509_parser::prelude::*;
 
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
+use crate::ipc_guard::IpcLimits;
 use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, MetadataQuery};
 use crate::sql::{
   EndSavepoint, SqlEngine, create_metadata_ticket, create_prepared_statement_result,
@@ -112,6 +113,7 @@ pub struct SagittaService {
   sql_engine: SqlEngine,
   metadata_engine: MetadataEngine,
   custom_actions: Vec<Arc<dyn CustomAction>>,
+  ipc_limits: IpcLimits,
 }
 
 impl SagittaService {
@@ -147,7 +149,16 @@ impl SagittaService {
       store,
       user_store,
       custom_actions: Vec::new(),
+      ipc_limits: IpcLimits::default(),
     }
+  }
+
+  /// Set the decode limits for the Arrow IPC that DoPut, DoExchange and parameter streams send.
+  /// Returns `self` for chaining.
+  #[must_use]
+  pub fn with_ipc_limits(mut self, limits: IpcLimits) -> Self {
+    self.ipc_limits = limits;
+    self
   }
 
   /// Register a custom action handler.
@@ -383,7 +394,7 @@ impl SagittaService {
         let combined = first_stream
           .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
           .chain(rest_stream);
-        let combined = crate::ipc_guard::guard_decompressed_size(combined);
+        let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
 
         // Decode flight data into schema and record batches
         let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
@@ -443,7 +454,7 @@ impl SagittaService {
         let combined = first_stream
           .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
           .chain(rest_stream);
-        let combined = crate::ipc_guard::guard_decompressed_size(combined);
+        let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
 
         let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
 
@@ -556,7 +567,7 @@ impl SagittaService {
     let combined = first_stream
       .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
       .chain(rest_stream);
-    let combined = crate::ipc_guard::guard_decompressed_size(combined);
+    let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
 
     // Decode flight data into schema and record batches
     let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
@@ -667,7 +678,7 @@ impl SagittaService {
       let combined = first_stream
         .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
         .chain(rest_stream);
-      let combined = crate::ipc_guard::guard_decompressed_size(combined);
+      let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
 
       let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
 
@@ -3410,6 +3421,63 @@ mod tests {
 
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("decompressed bytes"), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_do_put_refuses_a_stream_over_its_decoded_budget() {
+    use crate::MemoryStore;
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_schema::{DataType, Field, Schema};
+
+    let store = Arc::new(MemoryStore::new());
+    let service = SagittaService::new(store.clone())
+      .await
+      .with_ipc_limits(crate::IpcLimits {
+        max_decoded_stream_bytes: 64 * 1024,
+        ..crate::IpcLimits::default()
+      });
+    // Each batch decodes to 8 KiB, so the budget runs out partway through the stream.
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let batches: Vec<Result<RecordBatch, arrow_flight::error::FlightError>> = (0..32)
+      .map(|_| {
+        Ok(
+          RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..1024))],
+          )
+          .unwrap(),
+        )
+      })
+      .collect();
+    let descriptor = FlightDescriptor::new_path(vec!["put".to_string(), "budget".to_string()]);
+    let messages: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(descriptor))
+      .build(futures::stream::iter(batches))
+      .map(|r| r.unwrap())
+      .collect()
+      .await;
+    let stream = futures::stream::iter(messages.into_iter().map(Ok)).boxed();
+
+    let err = service
+      .do_put_inner(stream, &InterceptContext::default())
+      .await
+      .unwrap_err();
+
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(
+      err
+        .message()
+        .contains("ipc stream decodes to over 65536 bytes"),
+      "{err}"
+    );
+    assert!(
+      !store
+        .contains(&DataPath::from(vec!["put", "budget"]))
+        .await
+        .unwrap()
+    );
   }
 
   #[tokio::test]

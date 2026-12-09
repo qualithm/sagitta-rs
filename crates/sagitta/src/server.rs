@@ -277,6 +277,8 @@ impl Sagitta {
       service = service.register_action(action);
     }
 
+    service = service.with_ipc_limits(config.server.ipc_limits());
+
     let mut server = transport(&config.server);
 
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_secs);
