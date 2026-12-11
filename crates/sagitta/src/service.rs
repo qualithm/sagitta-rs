@@ -39,8 +39,8 @@ use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
 use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, MetadataQuery};
 use crate::sql::{
-  EndSavepoint, SqlEngine, create_metadata_ticket, create_prepared_statement_result,
-  create_prepared_statement_ticket, create_statement_ticket,
+  EndSavepoint, HandleLimits, IsolationLevel, SqlEngine, create_metadata_ticket,
+  create_prepared_statement_result, create_prepared_statement_ticket, create_statement_ticket,
 };
 
 type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -62,8 +62,22 @@ type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send 
 ///    `ActionType.type` field and [`description`](CustomAction::description)
 ///    becomes its description.
 /// 3. **Execution** — when a `DoAction` request arrives whose type string does
-///    not match a built-in action, the server iterates registered handlers and
-///    calls [`execute`](CustomAction::execute) on the first match.
+///    not match a built-in action, the server authenticates the caller, finds
+///    the first registered handler with that type and awaits its
+///    [`execute_with_context`](CustomAction::execute_with_context).
+///
+/// # Caller context and the write check
+///
+/// [`execute_with_context`](CustomAction::execute_with_context) receives an
+/// [`InterceptContext`] naming the authenticated principal and whether it is
+/// read-only, so a handler can make its own per-caller checks. An action that
+/// changes state returns `true` from
+/// [`requires_write`](CustomAction::requires_write); the server then refuses
+/// read-only callers with `PERMISSION_DENIED` before the handler runs. Actions
+/// default to `false`, so a read-only caller can run them.
+///
+/// The handler runs on the async runtime: offload blocking work with
+/// `tokio::task::spawn_blocking`.
 ///
 /// # Action type naming
 ///
@@ -76,10 +90,11 @@ type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send 
 ///
 /// # Errors
 ///
-/// [`execute`](CustomAction::execute) returns `Result<Vec<Bytes>, Status>`.
-/// Return a [`tonic::Status`] with an appropriate gRPC code on failure —
-/// the server forwards it directly to the client. Use lowercase error
-/// messages with no trailing punctuation.
+/// [`execute_with_context`](CustomAction::execute_with_context) returns
+/// `Result<Vec<Bytes>, Status>`. Return a [`tonic::Status`] with an
+/// appropriate gRPC code on failure — the server forwards it directly to the
+/// client. Use lowercase error messages with no trailing punctuation.
+#[tonic::async_trait]
 pub trait CustomAction: Send + Sync {
   /// Unique identifier for this action.
   ///
@@ -90,17 +105,55 @@ pub trait CustomAction: Send + Sync {
   /// Human-readable description returned in `ListActions` responses.
   fn description(&self) -> &str;
 
-  /// Execute the action.
+  /// Whether the action changes state, so read-only callers are refused it.
   ///
-  /// `body` contains the raw bytes sent by the client in the `Action.body`
-  /// field. Returns one or more result chunks that are streamed back as
-  /// individual `FlightResult` messages.
+  /// Defaults to `false`.
+  fn requires_write(&self) -> bool {
+    false
+  }
+
+  /// Execute the action without the caller.
+  ///
+  /// The default [`execute_with_context`](CustomAction::execute_with_context)
+  /// calls this method. The default implementation returns `UNIMPLEMENTED`.
   ///
   /// # Errors
   ///
   /// Returns [`tonic::Status`] on failure. The status code and message are
   /// forwarded to the client unchanged.
-  fn execute(&self, body: bytes::Bytes) -> Result<Vec<bytes::Bytes>, Status>;
+  #[deprecated(
+    since = "0.6.0",
+    note = "implement `execute_with_context`, which receives the caller and runs async"
+  )]
+  fn execute(&self, body: bytes::Bytes) -> Result<Vec<bytes::Bytes>, Status> {
+    let _ = body;
+    Err(Status::unimplemented(format!(
+      "action {} has no handler",
+      self.action_type()
+    )))
+  }
+
+  /// Execute the action for the caller in `ctx`.
+  ///
+  /// `ctx` names the authenticated principal and whether it is read-only.
+  /// `body` contains the raw bytes sent by the client in the `Action.body`
+  /// field. Returns one or more result chunks that are streamed back as
+  /// individual `FlightResult` messages. The default implementation ignores
+  /// `ctx` and calls [`execute`](CustomAction::execute).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`tonic::Status`] on failure. The status code and message are
+  /// forwarded to the client unchanged.
+  async fn execute_with_context(
+    &self,
+    ctx: &InterceptContext,
+    body: bytes::Bytes,
+  ) -> Result<Vec<bytes::Bytes>, Status> {
+    let _ = ctx;
+    #[allow(deprecated)]
+    self.execute(body)
+  }
 }
 
 /// Arrow Flight service implementation for Sagitta.
@@ -158,6 +211,14 @@ impl SagittaService {
   #[must_use]
   pub fn with_ipc_limits(mut self, limits: IpcLimits) -> Self {
     self.ipc_limits = limits;
+    self
+  }
+
+  /// Set the per-principal limits on open prepared statements and transactions.
+  /// Returns `self` for chaining.
+  #[must_use]
+  pub fn with_handle_limits(mut self, limits: HandleLimits) -> Self {
+    self.sql_engine.set_handle_limits(limits);
     self
   }
 
@@ -643,7 +704,7 @@ impl SagittaService {
       Command::CommandPreparedStatementQuery(prepared_cmd) => {
         // Parameter binding: client sends parameter values in the stream
         self
-          .do_put_prepared_statement_parameters(prepared_cmd, first, stream)
+          .do_put_prepared_statement_parameters(prepared_cmd, first, stream, ctx)
           .await
       }
       // For other commands, delegate to the simpler handler
@@ -660,12 +721,14 @@ impl SagittaService {
     cmd: CommandPreparedStatementQuery,
     first: FlightData,
     stream: S,
+    ctx: &InterceptContext,
   ) -> Result<PutResult, Status>
   where
     S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
   {
     let handle = &cmd.prepared_statement_handle;
     debug!(handle = %String::from_utf8_lossy(handle), "binding parameters via DoPut");
+    self.sql_engine.check_prepared_statement(handle, ctx)?;
 
     // Check if stream has data (parameter values)
     // First message may contain schema/data or just the descriptor
@@ -694,7 +757,9 @@ impl SagittaService {
 
       if !batches.is_empty() {
         // Bind parameters to the prepared statement
-        self.sql_engine.bind_parameters(handle, batches)?;
+        self
+          .sql_engine
+          .bind_parameters_with_context(handle, batches, ctx)?;
       }
     }
 
@@ -757,7 +822,7 @@ impl SagittaService {
 
         let result = self
           .sql_engine
-          .execute_prepared_statement_query(&prepared_cmd)
+          .execute_prepared_statement_query_with_context(&prepared_cmd, ctx)
           .await?;
 
         // Create ticket with prepared statement handle
@@ -1187,7 +1252,7 @@ impl SagittaService {
 
         let result = self
           .sql_engine
-          .execute_prepared_statement_update(&prepared_cmd)
+          .execute_prepared_statement_update_with_context(&prepared_cmd, ctx)
           .await?;
 
         // Return DoPutUpdateResult in app_metadata
@@ -1259,7 +1324,7 @@ impl SagittaService {
       debug!(handle = %handle_str, "getting prepared statement data stream");
       self
         .sql_engine
-        .get_prepared_statement_data_stream(handle)
+        .get_prepared_statement_data_stream_with_context(handle, ctx)
         .await?
     } else {
       debug!(handle = %handle_str, "getting statement query data stream");
@@ -1279,6 +1344,15 @@ impl SagittaService {
 
     Ok(Box::pin(flight_stream))
   }
+}
+
+/// Refuse a read-only caller with `PERMISSION_DENIED`.
+#[allow(clippy::result_large_err)]
+fn require_write(ctx: &InterceptContext) -> Result<(), Status> {
+  if ctx.read_only {
+    return Err(Status::permission_denied("write access required"));
+  }
+  Ok(())
 }
 
 #[tonic::async_trait]
@@ -1616,10 +1690,11 @@ impl FlightServiceTrait for SagittaService {
     request: Request<Action>,
   ) -> Result<Response<Self::DoActionStream>, Status> {
     // healthcheck is intentionally unauthenticated for liveness/readiness probes
-    let action_type = request.get_ref().r#type.clone();
-    if action_type != "healthcheck" {
-      self.authenticate_request(&request)?;
-    }
+    let ctx = if request.get_ref().r#type == "healthcheck" {
+      InterceptContext::default()
+    } else {
+      Self::intercept_context(&self.authenticate_request(&request)?)
+    };
     let action = request.into_inner();
 
     debug!(action_type = %action.r#type, body_len = action.body.len(), "do_action");
@@ -1661,7 +1736,10 @@ impl FlightServiceTrait for SagittaService {
           })?;
 
         // Create the prepared statement
-        let result = self.sql_engine.create_prepared_statement(&request).await?;
+        let result = self
+          .sql_engine
+          .create_prepared_statement_with_context(&request, &ctx)
+          .await?;
 
         // Encode the response
         let response = create_prepared_statement_result(&result)?;
@@ -1697,7 +1775,9 @@ impl FlightServiceTrait for SagittaService {
           })?;
 
         // Close the prepared statement
-        self.sql_engine.close_prepared_statement(&request)?;
+        self
+          .sql_engine
+          .close_prepared_statement_with_context(&request, &ctx)?;
 
         info!(
             handle = %String::from_utf8_lossy(&request.prepared_statement_handle),
@@ -1710,6 +1790,7 @@ impl FlightServiceTrait for SagittaService {
       }
       "BeginTransaction" => {
         debug!("BeginTransaction action");
+        require_write(&ctx)?;
 
         // Decode the request from Any wrapper (empty message, but must be valid)
         let any = Any::decode(action.body.as_ref())
@@ -1722,7 +1803,10 @@ impl FlightServiceTrait for SagittaService {
           .ok_or_else(|| Status::invalid_argument("action body is not BeginTransaction request"))?;
 
         // Begin the transaction
-        let transaction_id = self.sql_engine.begin_transaction().await?;
+        let transaction_id = self
+          .sql_engine
+          .begin_transaction_with_context(IsolationLevel::default(), &ctx)
+          .await?;
 
         // Encode the response
         let response = ActionBeginTransactionResult {
@@ -1744,6 +1828,7 @@ impl FlightServiceTrait for SagittaService {
       }
       "EndTransaction" => {
         debug!("EndTransaction action");
+        require_write(&ctx)?;
 
         // Decode the request from Any wrapper
         let any = Any::decode(action.body.as_ref())
@@ -1766,7 +1851,7 @@ impl FlightServiceTrait for SagittaService {
         // End the transaction
         self
           .sql_engine
-          .end_transaction(&request.transaction_id, action)
+          .end_transaction_with_context(&request.transaction_id, action, &ctx)
           .await?;
 
         info!(
@@ -1781,6 +1866,7 @@ impl FlightServiceTrait for SagittaService {
       }
       "BeginSavepoint" => {
         debug!("BeginSavepoint action");
+        require_write(&ctx)?;
 
         // Decode the request from Any wrapper
         let any = Any::decode(action.body.as_ref())
@@ -1793,9 +1879,11 @@ impl FlightServiceTrait for SagittaService {
           .ok_or_else(|| Status::invalid_argument("action body is not BeginSavepoint request"))?;
 
         // Create the savepoint
-        let savepoint_id = self
-          .sql_engine
-          .begin_savepoint(&request.transaction_id, request.name.clone())?;
+        let savepoint_id = self.sql_engine.begin_savepoint_with_context(
+          &request.transaction_id,
+          request.name.clone(),
+          &ctx,
+        )?;
 
         // Encode the response
         let response = ActionBeginSavepointResult {
@@ -1819,6 +1907,7 @@ impl FlightServiceTrait for SagittaService {
       }
       "EndSavepoint" => {
         debug!("EndSavepoint action");
+        require_write(&ctx)?;
 
         // Decode the request from Any wrapper
         let any = Any::decode(action.body.as_ref())
@@ -1836,7 +1925,7 @@ impl FlightServiceTrait for SagittaService {
         // End the savepoint
         self
           .sql_engine
-          .end_savepoint(&request.savepoint_id, action)?;
+          .end_savepoint_with_context(&request.savepoint_id, action, &ctx)?;
 
         info!(
             savepoint_id = %String::from_utf8_lossy(&request.savepoint_id),
@@ -1884,7 +1973,12 @@ impl FlightServiceTrait for SagittaService {
         for action_handler in &self.custom_actions {
           if action_handler.action_type() == other {
             debug!(action_type = %other, "executing custom action");
-            let results = action_handler.execute(action.body)?;
+            if action_handler.requires_write() {
+              require_write(&ctx)?;
+            }
+            let results = action_handler
+              .execute_with_context(&ctx, action.body)
+              .await?;
             let flight_results: Vec<arrow_flight::Result> = results
               .into_iter()
               .map(|body| arrow_flight::Result { body })
@@ -3486,10 +3580,18 @@ mod tests {
     use arrow_flight::sql::ProstMessageExt;
 
     let service = SagittaService::new(Arc::new(MemoryStore::new())).await;
+    let prepared = service
+      .sql_engine
+      .create_prepared_statement(&ActionCreatePreparedStatementRequest {
+        query: "SELECT 1".to_string(),
+        transaction_id: None,
+      })
+      .await
+      .unwrap();
     let seed = include_bytes!("../../../fuzz/seeds/do_put_ingest/compressed_length_overflow");
     let mut messages = grpc_frames(seed);
     let command = CommandPreparedStatementQuery {
-      prepared_statement_handle: "h".into(),
+      prepared_statement_handle: prepared.handle,
     };
     messages[0].flight_descriptor =
       Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
@@ -4245,6 +4347,436 @@ mod tests {
 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].body, bytes::Bytes::from("HELLO WORLD"));
+  }
+
+  /// A service whose users are `admin` and `bob` (full access) and `reader`
+  /// (read-only), with a token for each.
+  async fn service_with_principals(
+    limits: HandleLimits,
+  ) -> (
+    SagittaService,
+    crate::AuthToken,
+    crate::AuthToken,
+    crate::AuthToken,
+  ) {
+    let principals = [
+      ("admin", AccessLevel::FullAccess),
+      ("bob", AccessLevel::FullAccess),
+      ("reader", AccessLevel::ReadOnly),
+    ]
+    .map(|(name, access)| (name, format!("{:032x}", rand::random::<u128>()), access));
+    let mut users = InMemoryUserStore::new();
+    for (name, password, access) in &principals {
+      users.add_user(name, password, *access);
+    }
+    let users = Arc::new(users);
+    let [admin, bob, reader] = principals
+      .map(|(name, password, _)| users.create_token(&users.authenticate(name, &password).unwrap()));
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), users.clone())
+        .await
+        .with_handle_limits(limits);
+    (service, admin, bob, reader)
+  }
+
+  /// Run a Flight SQL action packed in `Any`, returning the first result body.
+  async fn run_action<M: arrow_flight::sql::ProstMessageExt>(
+    service: &SagittaService,
+    action_type: &str,
+    message: M,
+    token: &crate::AuthToken,
+  ) -> Result<Option<bytes::Bytes>, Status> {
+    let action = Action {
+      r#type: action_type.to_string(),
+      body: message.as_any().encode_to_vec().into(),
+    };
+    let response = service.do_action(token_request(action, token)).await?;
+    let results: Vec<arrow_flight::Result> = response.into_inner().try_collect().await?;
+    Ok(results.into_iter().next().map(|r| r.body))
+  }
+
+  /// Unpack an action's `Any` result body into `M`.
+  fn unpack<M: arrow_flight::sql::ProstMessageExt>(body: Option<bytes::Bytes>) -> M {
+    Any::decode(body.unwrap().as_ref())
+      .unwrap()
+      .unpack::<M>()
+      .unwrap()
+      .unwrap()
+  }
+
+  async fn prepare(
+    service: &SagittaService,
+    query: &str,
+    token: &crate::AuthToken,
+  ) -> Result<bytes::Bytes, Status> {
+    use arrow_flight::sql::ActionCreatePreparedStatementResult;
+
+    let request = ActionCreatePreparedStatementRequest {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let body = run_action(service, "CreatePreparedStatement", request, token).await?;
+    Ok(unpack::<ActionCreatePreparedStatementResult>(body).prepared_statement_handle)
+  }
+
+  async fn begin_transaction(
+    service: &SagittaService,
+    token: &crate::AuthToken,
+  ) -> Result<bytes::Bytes, Status> {
+    let body = run_action(
+      service,
+      "BeginTransaction",
+      ActionBeginTransactionRequest {},
+      token,
+    )
+    .await?;
+    Ok(unpack::<ActionBeginTransactionResult>(body).transaction_id)
+  }
+
+  async fn begin_savepoint(
+    service: &SagittaService,
+    transaction_id: &bytes::Bytes,
+    token: &crate::AuthToken,
+  ) -> Result<bytes::Bytes, Status> {
+    let request = ActionBeginSavepointRequest {
+      transaction_id: transaction_id.clone(),
+      name: "sp".to_string(),
+    };
+    let body = run_action(service, "BeginSavepoint", request, token).await?;
+    Ok(unpack::<ActionBeginSavepointResult>(body).savepoint_id)
+  }
+
+  /// Bind one Int64 parameter to `handle` through DoPut as `ctx`.
+  async fn bind_parameter(
+    service: &SagittaService,
+    handle: &bytes::Bytes,
+    ctx: &InterceptContext,
+  ) -> Result<PutResult, Status> {
+    use arrow_array::Int64Array;
+    use arrow_flight::sql::ProstMessageExt;
+    use arrow_schema::{DataType, Field, Schema};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Int64, false)]));
+    let batch =
+      arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![7]))])
+        .unwrap();
+    let command = CommandPreparedStatementQuery {
+      prepared_statement_handle: handle.clone(),
+    };
+    let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(FlightDescriptor::new_cmd(
+        command.as_any().encode_to_vec(),
+      )))
+      .build(futures::stream::iter([Ok(batch)]))
+      .try_collect()
+      .await
+      .unwrap();
+    let stream = futures::stream::iter(flight_data.into_iter().map(Ok)).boxed();
+    service.do_put_inner(stream, ctx).await
+  }
+
+  async fn do_get_prepared(
+    service: &SagittaService,
+    handle: &bytes::Bytes,
+    token: &crate::AuthToken,
+  ) -> Result<usize, Status> {
+    let ticket = Ticket::new(create_prepared_statement_ticket(handle.clone()));
+    let response = service.do_get(token_request(ticket, token)).await?;
+    let frames: Vec<FlightData> = response.into_inner().try_collect().await?;
+    Ok(frames.len())
+  }
+
+  fn caller(name: &str) -> InterceptContext {
+    InterceptContext {
+      principal: Some(name.to_string()),
+      read_only: false,
+    }
+  }
+
+  #[tokio::test]
+  async fn test_read_only_user_is_refused_transaction_actions() {
+    let (service, admin, _, reader) = service_with_principals(HandleLimits::default()).await;
+    let transaction_id = begin_transaction(&service, &admin).await.unwrap();
+    let savepoint_id = begin_savepoint(&service, &transaction_id, &admin)
+      .await
+      .unwrap();
+
+    let refusals = [
+      begin_transaction(&service, &reader).await.map(|_| ()),
+      run_action(
+        &service,
+        "EndTransaction",
+        ActionEndTransactionRequest {
+          transaction_id: transaction_id.clone(),
+          action: EndTransaction::Rollback as i32,
+        },
+        &reader,
+      )
+      .await
+      .map(|_| ()),
+      begin_savepoint(&service, &transaction_id, &reader)
+        .await
+        .map(|_| ()),
+      run_action(
+        &service,
+        "EndSavepoint",
+        ActionEndSavepointRequest {
+          savepoint_id: savepoint_id.clone(),
+          action: EndSavepoint::Release as i32,
+        },
+        &reader,
+      )
+      .await
+      .map(|_| ()),
+    ];
+    for refusal in refusals {
+      assert_eq!(refusal.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+
+    // The owner's transaction is untouched.
+    run_action(
+      &service,
+      "EndTransaction",
+      ActionEndTransactionRequest {
+        transaction_id,
+        action: EndTransaction::Commit as i32,
+      },
+      &admin,
+    )
+    .await
+    .unwrap();
+  }
+
+  #[tokio::test]
+  async fn test_other_principal_gets_not_found_for_handles_it_did_not_create() {
+    use arrow_flight::sql::ProstMessageExt;
+
+    let (service, admin, bob, _) = service_with_principals(HandleLimits::default()).await;
+    let statement = prepare(&service, "SELECT 1 AS p", &admin).await.unwrap();
+    let transaction_id = begin_transaction(&service, &admin).await.unwrap();
+    let savepoint_id = begin_savepoint(&service, &transaction_id, &admin)
+      .await
+      .unwrap();
+
+    // Closing another principal's statement succeeds and changes nothing.
+    run_action(
+      &service,
+      "ClosePreparedStatement",
+      ActionClosePreparedStatementRequest {
+        prepared_statement_handle: statement.clone(),
+      },
+      &bob,
+    )
+    .await
+    .unwrap();
+
+    let attempts = [
+      run_action(
+        &service,
+        "EndTransaction",
+        ActionEndTransactionRequest {
+          transaction_id: transaction_id.clone(),
+          action: EndTransaction::Rollback as i32,
+        },
+        &bob,
+      )
+      .await
+      .map(|_| ()),
+      begin_savepoint(&service, &transaction_id, &bob)
+        .await
+        .map(|_| ()),
+      run_action(
+        &service,
+        "EndSavepoint",
+        ActionEndSavepointRequest {
+          savepoint_id: savepoint_id.clone(),
+          action: EndSavepoint::Rollback as i32,
+        },
+        &bob,
+      )
+      .await
+      .map(|_| ()),
+      do_get_prepared(&service, &statement, &bob)
+        .await
+        .map(|_| ()),
+      bind_parameter(&service, &statement, &caller("bob"))
+        .await
+        .map(|_| ()),
+      service
+        .get_flight_info(token_request(
+          FlightDescriptor::new_cmd(
+            CommandPreparedStatementQuery {
+              prepared_statement_handle: statement.clone(),
+            }
+            .as_any()
+            .encode_to_vec(),
+          ),
+          &bob,
+        ))
+        .await
+        .map(|_| ()),
+      service
+        .do_put_cmd(
+          arrow_flight::sql::CommandPreparedStatementUpdate {
+            prepared_statement_handle: statement.clone(),
+          }
+          .as_any()
+          .encode_to_vec()
+          .into(),
+          &caller("bob"),
+        )
+        .await
+        .map(|_| ()),
+    ];
+    for attempt in attempts {
+      assert_eq!(attempt.unwrap_err().code(), tonic::Code::NotFound);
+    }
+
+    // The owner's handles all still work.
+    bind_parameter(&service, &statement, &caller("admin"))
+      .await
+      .unwrap();
+    assert!(do_get_prepared(&service, &statement, &admin).await.unwrap() > 0);
+    run_action(
+      &service,
+      "EndSavepoint",
+      ActionEndSavepointRequest {
+        savepoint_id,
+        action: EndSavepoint::Release as i32,
+      },
+      &admin,
+    )
+    .await
+    .unwrap();
+    run_action(
+      &service,
+      "EndTransaction",
+      ActionEndTransactionRequest {
+        transaction_id,
+        action: EndTransaction::Commit as i32,
+      },
+      &admin,
+    )
+    .await
+    .unwrap();
+    run_action(
+      &service,
+      "ClosePreparedStatement",
+      ActionClosePreparedStatementRequest {
+        prepared_statement_handle: statement,
+      },
+      &admin,
+    )
+    .await
+    .unwrap();
+  }
+
+  #[tokio::test]
+  async fn test_handle_caps_return_resource_exhausted() {
+    let limits = HandleLimits {
+      max_prepared_statements_per_principal: 1,
+      max_transactions_per_principal: 1,
+      ..HandleLimits::default()
+    };
+    let (service, admin, bob, _) = service_with_principals(limits).await;
+
+    prepare(&service, "SELECT 1", &admin).await.unwrap();
+    let err = prepare(&service, "SELECT 1", &admin).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+    begin_transaction(&service, &admin).await.unwrap();
+    let err = begin_transaction(&service, &admin).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+    // The cap is per principal.
+    prepare(&service, "SELECT 1", &bob).await.unwrap();
+    begin_transaction(&service, &bob).await.unwrap();
+  }
+
+  /// Custom action that changes state and reports its caller.
+  struct WhoAmIAction;
+
+  #[tonic::async_trait]
+  impl CustomAction for WhoAmIAction {
+    fn action_type(&self) -> &str {
+      "whoami"
+    }
+
+    fn description(&self) -> &str {
+      "Return the caller's principal."
+    }
+
+    fn requires_write(&self) -> bool {
+      true
+    }
+
+    async fn execute_with_context(
+      &self,
+      ctx: &InterceptContext,
+      _body: bytes::Bytes,
+    ) -> Result<Vec<bytes::Bytes>, Status> {
+      Ok(vec![bytes::Bytes::from(
+        ctx.principal.clone().unwrap_or_default(),
+      )])
+    }
+  }
+
+  #[tokio::test]
+  async fn test_custom_action_sees_the_caller_and_requires_write() {
+    let (service, admin, _, reader) = service_with_principals(HandleLimits::default()).await;
+    assert_eq!(WhoAmIAction.action_type(), "whoami");
+    assert!(!WhoAmIAction.description().is_empty());
+    let service = service.register_action(Arc::new(WhoAmIAction));
+    let action = || Action {
+      r#type: "whoami".to_string(),
+      body: bytes::Bytes::new(),
+    };
+
+    let err = service
+      .do_action(token_request(action(), &reader))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let response = service
+      .do_action(token_request(action(), &admin))
+      .await
+      .unwrap();
+    let results: Vec<arrow_flight::Result> = response.into_inner().try_collect().await.unwrap();
+    assert_eq!(results[0].body, bytes::Bytes::from("admin"));
+  }
+
+  /// Custom action that implements neither execute method.
+  struct BareAction;
+
+  impl CustomAction for BareAction {
+    fn action_type(&self) -> &str {
+      "bare"
+    }
+
+    fn description(&self) -> &str {
+      "No handler."
+    }
+  }
+
+  #[tokio::test]
+  async fn test_custom_action_without_handler_is_unimplemented() {
+    let (service, _, _, reader) = service_with_principals(HandleLimits::default()).await;
+    assert!(!BareAction.description().is_empty());
+    let service = service.register_action(Arc::new(BareAction));
+    let action = Action {
+      r#type: "bare".to_string(),
+      body: bytes::Bytes::new(),
+    };
+
+    let err = service
+      .do_action(token_request(action, &reader))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
   }
 
   // ===== Handshake Tests =====
