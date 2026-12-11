@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::Stream;
 use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpConnectInfo};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::{Config, ServerConfig, TlsConfig};
 use crate::extension::SharedSessionExtension;
@@ -275,6 +275,7 @@ impl Sagitta {
 
     let user_store: Arc<dyn UserStore> = self.user_store.unwrap_or_else(|| {
       if config.enable_test_fixtures {
+        warn!("test_fixture_users_installed");
         Arc::new(InMemoryUserStore::with_test_users())
       } else {
         Arc::new(InMemoryUserStore::new())
@@ -1361,6 +1362,46 @@ mod tests {
         .await
         .unwrap();
     }
+  }
+
+  /// Installing the fixture users logs a warning.
+  #[tokio::test]
+  async fn test_run_warns_when_installing_fixture_users() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+      fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+      .with_writer(move || writer.clone())
+      .with_ansi(false)
+      .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let config = Config {
+      listen_addr: "127.0.0.1:0".to_string(),
+      enable_test_fixtures: true,
+      ..Config::default()
+    };
+    Sagitta::builder()
+      .config(config)
+      .run(None, async {})
+      .await
+      .unwrap();
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("WARN"), "{logs}");
+    assert!(logs.contains("test_fixture_users_installed"), "{logs}");
   }
 
   #[test]
