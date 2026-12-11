@@ -38,6 +38,9 @@ prost = "0.14"
 bytes = "1"
 base64 = "0.22"
 
+# Handle generation
+rand = "0.8"
+
 # Configuration
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -68,7 +71,6 @@ tracing-subscriber.workspace = true
 rcgen = "0.14"
 tempfile = "3"
 criterion = { workspace = true }
-rand = "0.8"
 metrics-util = { version = "0.19", features = ["debugging"] }
 
 [[bench]]

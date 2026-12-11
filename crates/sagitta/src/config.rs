@@ -6,6 +6,10 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
+use crate::sql::{
+  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
+  DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL, HandleLimits,
+};
 
 /// Arrow Flight server configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -25,6 +29,10 @@ pub struct Config {
   /// Server configuration.
   #[serde(default)]
   pub server: ServerConfig,
+
+  /// Limits on the prepared statements and transactions each principal may hold open.
+  #[serde(default)]
+  pub sessions: SessionConfig,
 
   /// Catalog name for SQL queries.
   #[serde(default = "default_catalog_name")]
@@ -193,6 +201,58 @@ fn default_tcp_keepalive_secs() -> u64 {
   60
 }
 
+/// Per-principal limits on open prepared statements and transactions.
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct SessionConfig {
+  /// The most prepared statements one principal may hold open (0 for no limit).
+  #[serde(default = "default_max_prepared_statements_per_principal")]
+  pub max_prepared_statements_per_principal: usize,
+
+  /// The most transactions one principal may hold open (0 for no limit).
+  #[serde(default = "default_max_transactions_per_principal")]
+  pub max_transactions_per_principal: usize,
+
+  /// Milliseconds a prepared statement or transaction may sit unused before it expires
+  /// (0 for never).
+  #[serde(default = "default_handle_idle_timeout_ms")]
+  pub handle_idle_timeout_ms: u64,
+}
+
+impl Default for SessionConfig {
+  fn default() -> Self {
+    Self {
+      max_prepared_statements_per_principal: default_max_prepared_statements_per_principal(),
+      max_transactions_per_principal: default_max_transactions_per_principal(),
+      handle_idle_timeout_ms: default_handle_idle_timeout_ms(),
+    }
+  }
+}
+
+impl SessionConfig {
+  /// The handle limits these settings set.
+  #[must_use]
+  pub fn handle_limits(&self) -> HandleLimits {
+    HandleLimits {
+      max_prepared_statements_per_principal: self.max_prepared_statements_per_principal,
+      max_transactions_per_principal: self.max_transactions_per_principal,
+      idle_timeout: std::time::Duration::from_millis(self.handle_idle_timeout_ms),
+    }
+  }
+}
+
+fn default_max_prepared_statements_per_principal() -> usize {
+  DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL
+}
+
+fn default_max_transactions_per_principal() -> usize {
+  DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL
+}
+
+fn default_handle_idle_timeout_ms() -> u64 {
+  u64::try_from(DEFAULT_HANDLE_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn default_listen_addr() -> String {
   "0.0.0.0:50051".to_string()
 }
@@ -212,6 +272,7 @@ impl Default for Config {
       tls: None,
       logging: LoggingConfig::default(),
       server: ServerConfig::default(),
+      sessions: SessionConfig::default(),
       catalog_name: default_catalog_name(),
       default_schema: default_schema_name(),
       enable_test_fixtures: false,
@@ -291,6 +352,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn test_session_limits_default_and_parse() {
+    let config = Config::default();
+    assert_eq!(config.sessions.handle_limits(), HandleLimits::default());
+
+    let toml = r#"
+[sessions]
+max_prepared_statements_per_principal = 4
+max_transactions_per_principal = 2
+handle_idle_timeout_ms = 1500
+"#;
+    let limits = Config::parse_toml(toml).unwrap().sessions.handle_limits();
+    assert_eq!(limits.max_prepared_statements_per_principal, 4);
+    assert_eq!(limits.max_transactions_per_principal, 2);
+    assert_eq!(limits.idle_timeout, std::time::Duration::from_millis(1500));
+  }
 
   #[test]
   fn test_default_config() {

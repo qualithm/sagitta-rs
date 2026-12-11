@@ -30,6 +30,15 @@ max_decompressed_message_bytes = 268435456
 # Most bytes one DoPut, DoExchange or parameter stream may decode to in all (0 for no limit)
 max_decoded_stream_bytes = 0
 
+# Per-principal limits on open prepared statements and transactions
+[sessions]
+# Most prepared statements one principal may hold open (0 for no limit)
+max_prepared_statements_per_principal = 128
+# Most transactions one principal may hold open (0 for no limit)
+max_transactions_per_principal = 16
+# Milliseconds a prepared statement or transaction may sit unused before it expires (0 for never)
+handle_idle_timeout_ms = 900000
+
 # TLS configuration (optional)
 # Uncomment to enable TLS
 #
