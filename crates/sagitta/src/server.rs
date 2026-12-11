@@ -287,7 +287,8 @@ impl Sagitta {
       &config.catalog_name,
       &config.default_schema,
     )
-    .await;
+    .await
+    .with_handle_limits(config.sessions.handle_limits());
 
     if let Some(interceptor) = self.interceptor {
       service = service.with_interceptor(interceptor);
@@ -705,6 +706,7 @@ mod tests {
   }
 
   #[test]
+  #[allow(deprecated)]
   fn test_builder_with_action() {
     use crate::service::CustomAction;
     use bytes::Bytes;

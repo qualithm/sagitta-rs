@@ -1,8 +1,10 @@
 //! Flight SQL command handling.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::DataPath;
 use crate::Store;
@@ -99,6 +101,10 @@ pub enum SqlError {
   /// Query execution error.
   #[error("query execution error: {0}")]
   QueryExecution(String),
+
+  /// A per-principal limit on open prepared statements or transactions was reached.
+  #[error("resource exhausted: {0}")]
+  ResourceExhausted(String),
 }
 
 impl From<SqlError> for tonic::Status {
@@ -116,6 +122,7 @@ impl From<SqlError> for tonic::Status {
       SqlError::Internal(msg) => tonic::Status::internal(msg),
       SqlError::Arrow(e) => tonic::Status::internal(e.to_string()),
       SqlError::QueryExecution(msg) => tonic::Status::internal(msg),
+      SqlError::ResourceExhausted(msg) => tonic::Status::resource_exhausted(msg),
     }
   }
 }
@@ -200,6 +207,10 @@ struct PreparedStatement {
   parameter_schema: Option<SchemaRef>,
   /// Bound parameter values.
   bound_parameters: Option<Vec<Arc<RecordBatch>>>,
+  /// Principal that created the statement; only it can use the handle.
+  owner: Option<String>,
+  /// When the statement was last used, for idle expiry.
+  last_used: Instant,
 }
 
 /// A pending operation within a transaction.
@@ -305,8 +316,6 @@ struct Savepoint {
 /// Stored transaction.
 #[derive(Debug, Clone)]
 struct Transaction {
-  /// Whether the transaction is still active.
-  active: bool,
   /// Transaction isolation level.
   ///
   /// Currently stored for future per-transaction isolation behavior.
@@ -318,6 +327,173 @@ struct Transaction {
   savepoints: HashMap<Bytes, Savepoint>,
   /// Opaque transaction ID returned by the store's `begin_transaction` hook.
   store_transaction_id: Bytes,
+  /// Principal that began the transaction; only it can use the transaction
+  /// and its savepoints.
+  owner: Option<String>,
+  /// When the transaction was last used, for idle expiry.
+  last_used: Instant,
+  /// Operations in flight on the transaction (or 1 while it is being begun);
+  /// a busy transaction never expires and cannot be ended.
+  busy: usize,
+}
+
+impl Transaction {
+  /// Whether the transaction sat idle past the timeout with nothing in flight.
+  fn is_expired(&self, limits: &HandleLimits, now: Instant) -> bool {
+    self.busy == 0 && limits.is_idle(self.last_used, now)
+  }
+}
+
+/// Prefix of a prepared statement handle.
+const PREPARED_STATEMENT_PREFIX: &str = "ps_";
+
+/// Prefix of a transaction id.
+const TRANSACTION_PREFIX: &str = "tx_";
+
+/// Prefix of a savepoint id.
+const SAVEPOINT_PREFIX: &str = "sp_";
+
+/// Default most prepared statements one principal may hold open.
+pub const DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL: usize = 128;
+
+/// Default most transactions one principal may hold open.
+pub const DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL: usize = 16;
+
+/// Default time a prepared statement or transaction may sit unused before it expires.
+pub const DEFAULT_HANDLE_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Limits on the prepared statements and transactions each principal may hold open.
+///
+/// A handle is bound to the principal that created it; another principal gets
+/// not-found for it. A handle unused for `idle_timeout` expires: a background
+/// sweep drops expired prepared statements and rolls back expired transactions
+/// through the store's `rollback_transaction` hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleLimits {
+  /// The most prepared statements one principal may hold open (0 for no limit).
+  pub max_prepared_statements_per_principal: usize,
+  /// The most transactions one principal may hold open (0 for no limit).
+  pub max_transactions_per_principal: usize,
+  /// How long a prepared statement or transaction may sit unused before it
+  /// expires (zero for never).
+  pub idle_timeout: Duration,
+}
+
+impl Default for HandleLimits {
+  fn default() -> Self {
+    Self {
+      max_prepared_statements_per_principal: DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
+      max_transactions_per_principal: DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL,
+      idle_timeout: DEFAULT_HANDLE_IDLE_TIMEOUT,
+    }
+  }
+}
+
+impl HandleLimits {
+  /// Whether an entry last used at `last_used` has expired by `now`.
+  fn is_idle(&self, last_used: Instant, now: Instant) -> bool {
+    !self.idle_timeout.is_zero() && now.duration_since(last_used) >= self.idle_timeout
+  }
+}
+
+/// Longest wait between sweeps for expired handles.
+const MAX_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often to sweep for expired handles under `limits`.
+fn sweep_interval(limits: &HandleLimits) -> Duration {
+  if limits.idle_timeout.is_zero() {
+    MAX_SWEEP_INTERVAL
+  } else {
+    (limits.idle_timeout / 4).min(MAX_SWEEP_INTERVAL)
+  }
+}
+
+/// Prepared statements and transactions, shared with the idle sweep.
+struct Handles {
+  store: Arc<dyn Store>,
+  limits: RwLock<HandleLimits>,
+  limits_changed: tokio::sync::Notify,
+  prepared_statements: RwLock<HashMap<Bytes, PreparedStatement>>,
+  transactions: RwLock<HashMap<Bytes, Transaction>>,
+}
+
+impl Handles {
+  fn limits(&self) -> HandleLimits {
+    *self.limits.read().unwrap()
+  }
+
+  /// Drop expired prepared statements and roll back expired transactions.
+  async fn sweep(&self) {
+    let limits = self.limits();
+    let now = Instant::now();
+    self
+      .prepared_statements
+      .write()
+      .unwrap()
+      .retain(|_, s| !limits.is_idle(s.last_used, now));
+    let expired: Vec<Bytes> = self
+      .transactions
+      .write()
+      .unwrap()
+      .extract_if(|_, t| t.is_expired(&limits, now))
+      .map(|(_, t)| t.store_transaction_id)
+      .collect();
+    for store_txn_id in expired {
+      info!("idle_transaction_expired");
+      if let Err(error) = self.store.rollback_transaction(&store_txn_id).await {
+        warn!(error = %error, "idle_transaction_rollback_failed");
+      }
+    }
+  }
+}
+
+/// Sweep `handles` for expired entries until the task is aborted.
+async fn sweep_idle_handles(handles: Arc<Handles>) {
+  loop {
+    let interval = sweep_interval(&handles.limits());
+    tokio::select! {
+      () = tokio::time::sleep(interval) => handles.sweep().await,
+      () = handles.limits_changed.notified() => {}
+    }
+  }
+}
+
+/// Marks a transaction busy until dropped, so it neither expires nor ends
+/// while a statement runs in it.
+struct BusyTransaction<'a> {
+  handles: &'a Handles,
+  id: Bytes,
+}
+
+impl Drop for BusyTransaction<'_> {
+  fn drop(&mut self) {
+    if let Some(transaction) = self.handles.transactions.write().unwrap().get_mut(&self.id) {
+      transaction.busy = transaction.busy.saturating_sub(1);
+      transaction.last_used = Instant::now();
+    }
+  }
+}
+
+/// Holds a transaction slot while the store begins its transaction, and
+/// releases it if the begin fails or is cancelled.
+struct TransactionReservation<'a> {
+  handles: &'a Handles,
+  id: Bytes,
+  /// Cleared once the transaction is begun, so the slot is kept.
+  armed: bool,
+}
+
+impl Drop for TransactionReservation<'_> {
+  fn drop(&mut self) {
+    if self.armed {
+      self.handles.transactions.write().unwrap().remove(&self.id);
+    }
+  }
+}
+
+/// Mint an unguessable handle: `prefix` and 128 bits from a CSPRNG, in hex.
+fn generate_handle(prefix: &str) -> Bytes {
+  Bytes::from(format!("{prefix}{:032x}", rand::random::<u128>()))
 }
 
 /// SQL query engine backed by DataFusion.
@@ -329,25 +505,41 @@ pub struct SqlEngine {
   catalog_name: String,
   default_schema: String,
   ctx: RwLock<SessionContext>,
-  prepared_statements: RwLock<HashMap<Bytes, PreparedStatement>>,
-  transactions: RwLock<HashMap<Bytes, Transaction>>,
-  next_handle_id: RwLock<u64>,
+  handles: Arc<Handles>,
+  sweeper: Option<tokio::task::JoinHandle<()>>,
   interceptor: Option<SharedInterceptor>,
   interceptions: InterceptionCache,
+}
+
+impl Drop for SqlEngine {
+  fn drop(&mut self) {
+    if let Some(sweeper) = &self.sweeper {
+      sweeper.abort();
+    }
+  }
 }
 
 impl SqlEngine {
   /// Create a new SQL engine.
   pub async fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
     let ctx = Self::build_session_context(&store, catalog_name, default_schema).await;
+    let handles = Arc::new(Handles {
+      store: store.clone(),
+      limits: RwLock::new(HandleLimits::default()),
+      limits_changed: tokio::sync::Notify::new(),
+      prepared_statements: RwLock::new(HashMap::new()),
+      transactions: RwLock::new(HashMap::new()),
+    });
+    let sweeper = tokio::runtime::Handle::try_current()
+      .ok()
+      .map(|runtime| runtime.spawn(sweep_idle_handles(handles.clone())));
     Self {
       store,
       catalog_name: catalog_name.to_string(),
       default_schema: default_schema.to_string(),
       ctx: RwLock::new(ctx),
-      prepared_statements: RwLock::new(HashMap::new()),
-      transactions: RwLock::new(HashMap::new()),
-      next_handle_id: RwLock::new(1),
+      handles,
+      sweeper,
       interceptor: None,
       interceptions: InterceptionCache::default(),
     }
@@ -358,6 +550,12 @@ impl SqlEngine {
   /// interceptor.
   pub fn set_interceptor(&mut self, interceptor: SharedInterceptor) {
     self.interceptor = Some(interceptor);
+  }
+
+  /// Set the per-principal limits on open prepared statements and transactions.
+  pub fn set_handle_limits(&mut self, limits: HandleLimits) {
+    *self.handles.limits.write().unwrap() = limits;
+    self.handles.limits_changed.notify_one();
   }
 
   /// Register a [`SessionExtension`](crate::SessionExtension) that applies
@@ -670,11 +868,19 @@ impl SqlEngine {
       return Ok(UpdateResult { record_count });
     }
 
+    // Refuse a transaction the caller does not hold before running anything,
+    // and keep it busy until the update is buffered, so it neither expires nor
+    // ends while the statement runs.
+    let _busy = match &cmd.transaction_id {
+      Some(txn_id) => Some(self.mark_transaction_busy(txn_id, ctx)?),
+      None => None,
+    };
+
     let (path, record_count) = self.parse_and_execute_update_async(query).await?;
 
     // If within a transaction, buffer the operation
     if let Some(ref txn_id) = cmd.transaction_id {
-      self.add_pending_operation(txn_id, query, &path, record_count)?;
+      self.add_pending_operation(txn_id, query, &path, record_count, ctx)?;
       info!(
           query = %query,
           path = %path.display(),
@@ -701,18 +907,8 @@ impl SqlEngine {
     query: &str,
     path: &DataPath,
     record_count: i64,
+    ctx: &InterceptContext,
   ) -> SqlResult<()> {
-    let mut transactions = self.transactions.write().unwrap();
-    let transaction = transactions.get_mut(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
-
-    if !transaction.active {
-      return Err(SqlError::InvalidTransactionAction(
-        "transaction is not active".to_string(),
-      ));
-    }
-
     let query_lower = query.trim().to_lowercase();
     let operation = if query_lower.starts_with("insert") {
       PendingOperation::Insert {
@@ -734,8 +930,10 @@ impl SqlEngine {
       }
     };
 
-    transaction.pending_operations.push(operation);
-    Ok(())
+    self.with_transaction(transaction_id, ctx, |transaction| {
+      transaction.pending_operations.push(operation);
+      Ok(())
+    })
   }
 
   /// Parse and execute an update statement using DataFusion for parsing.
@@ -2468,12 +2666,35 @@ impl SqlEngine {
     Bytes::from(query.to_string())
   }
 
-  /// Generate a unique prepared statement handle.
-  fn generate_handle(&self) -> Bytes {
-    let mut id = self.next_handle_id.write().unwrap();
-    let handle = Bytes::from(format!("ps_{}", *id));
-    *id += 1;
-    handle
+  /// Run `f` on the caller's live prepared statement `handle`, marking it used.
+  ///
+  /// A statement another principal created, or one that has expired, is
+  /// reported as not found, so a caller cannot probe for handles.
+  fn with_prepared_statement<T>(
+    &self,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+    f: impl FnOnce(&mut PreparedStatement) -> SqlResult<T>,
+  ) -> SqlResult<T> {
+    let now = Instant::now();
+    let mut statements = self.handles.prepared_statements.write().unwrap();
+    let stmt = statements
+      .get_mut(handle)
+      .filter(|s| s.owner == ctx.principal && !self.handles.limits().is_idle(s.last_used, now))
+      .ok_or_else(|| {
+        SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
+      })?;
+    stmt.last_used = now;
+    f(stmt)
+  }
+
+  /// Check that the caller holds the live prepared statement `handle`.
+  pub(crate) fn check_prepared_statement(
+    &self,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<()> {
+    self.with_prepared_statement(handle, ctx, |_| Ok(()))
   }
 
   /// Create a prepared statement.
@@ -2482,6 +2703,24 @@ impl SqlEngine {
   pub async fn create_prepared_statement(
     &self,
     request: &ActionCreatePreparedStatementRequest,
+  ) -> SqlResult<CreatePreparedStatementResult> {
+    self
+      .create_prepared_statement_with_context(request, &InterceptContext::default())
+      .await
+  }
+
+  /// Create a prepared statement owned by the caller in `ctx`.
+  ///
+  /// Only that caller can use, bind or close the returned handle.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::ResourceExhausted`] when the caller already holds the
+  /// most prepared statements [`HandleLimits`] allows.
+  pub async fn create_prepared_statement_with_context(
+    &self,
+    request: &ActionCreatePreparedStatementRequest,
+    ctx: &InterceptContext,
   ) -> SqlResult<CreatePreparedStatementResult> {
     let query = &request.query;
     debug!(query = %query, "creating prepared statement");
@@ -2517,21 +2756,36 @@ impl SqlEngine {
       ));
     };
 
-    // Generate handle and store the prepared statement
-    let handle = self.generate_handle();
+    let handle = generate_handle(PREPARED_STATEMENT_PREFIX);
+    let now = Instant::now();
     let stmt = PreparedStatement {
       query: query.clone(),
       is_query,
       dataset_schema: dataset_schema.clone(),
       parameter_schema: parameter_schema.clone(),
       bound_parameters: None,
+      owner: ctx.principal.clone(),
+      last_used: now,
     };
 
-    self
-      .prepared_statements
-      .write()
-      .unwrap()
-      .insert(handle.clone(), stmt);
+    {
+      let limits = self.handles.limits();
+      let mut statements = self.handles.prepared_statements.write().unwrap();
+      statements.retain(|_, s| !limits.is_idle(s.last_used, now));
+      let held = statements
+        .values()
+        .filter(|s| s.owner == ctx.principal)
+        .count();
+      if limits.max_prepared_statements_per_principal > 0
+        && held >= limits.max_prepared_statements_per_principal
+      {
+        warn!(principal = ?ctx.principal, held, "prepared_statement_limit_reached");
+        return Err(SqlError::ResourceExhausted(
+          "too many open prepared statements".to_string(),
+        ));
+      }
+      statements.insert(handle.clone(), stmt);
+    }
 
     info!(
         handle = %String::from_utf8_lossy(&handle),
@@ -2552,22 +2806,34 @@ impl SqlEngine {
     &self,
     request: &ActionClosePreparedStatementRequest,
   ) -> SqlResult<()> {
+    self.close_prepared_statement_with_context(request, &InterceptContext::default())
+  }
+
+  /// Close the caller's prepared statement.
+  ///
+  /// Closing a handle the caller does not hold (unknown, expired or another
+  /// principal's) succeeds and changes nothing, so every case looks the same.
+  ///
+  /// # Errors
+  ///
+  /// Never fails; the `Result` is kept for API stability.
+  pub fn close_prepared_statement_with_context(
+    &self,
+    request: &ActionClosePreparedStatementRequest,
+    ctx: &InterceptContext,
+  ) -> SqlResult<()> {
     let handle = &request.prepared_statement_handle;
     debug!(handle = %String::from_utf8_lossy(handle), "closing prepared statement");
 
-    let removed = self.prepared_statements.write().unwrap().remove(handle);
-
-    if removed.is_some() {
+    let mut statements = self.handles.prepared_statements.write().unwrap();
+    if statements
+      .get(handle)
+      .is_some_and(|s| s.owner == ctx.principal)
+    {
+      statements.remove(handle);
       info!(handle = %String::from_utf8_lossy(handle), "prepared statement closed");
-      Ok(())
-    } else {
-      warn!(
-          handle = %String::from_utf8_lossy(handle),
-          "prepared statement not found for close"
-      );
-      // Per Flight SQL spec, closing a non-existent statement is not an error
-      Ok(())
     }
+    Ok(())
   }
 
   /// Bind parameters to a prepared statement.
@@ -2579,20 +2845,32 @@ impl SqlEngine {
     handle: &Bytes,
     parameters: Vec<Arc<RecordBatch>>,
   ) -> SqlResult<()> {
+    self.bind_parameters_with_context(handle, parameters, &InterceptContext::default())
+  }
+
+  /// Bind parameters to the caller's prepared statement.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
+  /// statement with that handle.
+  pub fn bind_parameters_with_context(
+    &self,
+    handle: &Bytes,
+    parameters: Vec<Arc<RecordBatch>>,
+    ctx: &InterceptContext,
+  ) -> SqlResult<()> {
     debug!(
         handle = %String::from_utf8_lossy(handle),
         batch_count = parameters.len(),
         "binding parameters to prepared statement"
     );
 
-    let mut statements = self.prepared_statements.write().unwrap();
-    let stmt = statements.get_mut(handle).ok_or_else(|| {
-      SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
-    })?;
-
     let total_rows: usize = parameters.iter().map(|b| b.num_rows()).sum();
-
-    stmt.bound_parameters = Some(parameters);
+    self.with_prepared_statement(handle, ctx, |stmt| {
+      stmt.bound_parameters = Some(parameters);
+      Ok(())
+    })?;
 
     info!(
         handle = %String::from_utf8_lossy(handle),
@@ -2605,12 +2883,9 @@ impl SqlEngine {
 
   /// Get the bound parameters for a prepared statement.
   pub fn get_bound_parameters(&self, handle: &Bytes) -> SqlResult<Option<Vec<Arc<RecordBatch>>>> {
-    let statements = self.prepared_statements.read().unwrap();
-    let stmt = statements.get(handle).ok_or_else(|| {
-      SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
-    })?;
-
-    Ok(stmt.bound_parameters.clone())
+    self.with_prepared_statement(handle, &InterceptContext::default(), |stmt| {
+      Ok(stmt.bound_parameters.clone())
+    })
   }
 
   /// Execute a prepared statement query.
@@ -2620,23 +2895,33 @@ impl SqlEngine {
     &self,
     cmd: &CommandPreparedStatementQuery,
   ) -> SqlResult<QueryResult> {
+    self
+      .execute_prepared_statement_query_with_context(cmd, &InterceptContext::default())
+      .await
+  }
+
+  /// Execute the caller's prepared statement query.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
+  /// statement with that handle.
+  pub async fn execute_prepared_statement_query_with_context(
+    &self,
+    cmd: &CommandPreparedStatementQuery,
+    ctx: &InterceptContext,
+  ) -> SqlResult<QueryResult> {
     let handle = cmd.prepared_statement_handle.clone();
     debug!(handle = %String::from_utf8_lossy(&handle), "executing prepared statement query");
 
-    let query = {
-      let statements = self.prepared_statements.read().unwrap();
-      let stmt = statements.get(&handle).ok_or_else(|| {
-        SqlError::PreparedStatementNotFound(String::from_utf8_lossy(&handle).to_string())
-      })?;
-
+    let query = self.with_prepared_statement(&handle, ctx, |stmt| {
       if !stmt.is_query {
         return Err(SqlError::InvalidCommand(
           "prepared statement is not a query".to_string(),
         ));
       }
-
-      stmt.query.clone()
-    };
+      Ok(stmt.query.clone())
+    })?;
 
     // Use DataFusion to get the schema
     let df = self.plan_client_query(&query).await?;
@@ -2664,13 +2949,9 @@ impl SqlEngine {
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
     debug!(handle = %String::from_utf8_lossy(handle), "getting prepared statement data via DataFusion");
 
-    let query = {
-      let statements = self.prepared_statements.read().unwrap();
-      let stmt = statements.get(handle).ok_or_else(|| {
-        SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
-      })?;
-      stmt.query.clone()
-    };
+    let query = self.with_prepared_statement(handle, &InterceptContext::default(), |stmt| {
+      Ok(stmt.query.clone())
+    })?;
 
     // Execute using DataFusion
     let df = self.plan_client_query(&query).await?;
@@ -2695,15 +2976,27 @@ impl SqlEngine {
     &self,
     handle: &Bytes,
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
+    self
+      .get_prepared_statement_data_stream_with_context(handle, &InterceptContext::default())
+      .await
+  }
+
+  /// Get a streaming data source for the caller's prepared statement query.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
+  /// statement with that handle.
+  pub async fn get_prepared_statement_data_stream_with_context(
+    &self,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<(SchemaRef, QueryDataStream)> {
     debug!(handle = %String::from_utf8_lossy(handle), "getting prepared statement data stream via DataFusion");
 
-    let (query, bound) = {
-      let statements = self.prepared_statements.read().unwrap();
-      let stmt = statements.get(handle).ok_or_else(|| {
-        SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
-      })?;
-      (stmt.query.clone(), stmt.bound_parameters.clone())
-    };
+    let (query, bound) = self.with_prepared_statement(handle, ctx, |stmt| {
+      Ok((stmt.query.clone(), stmt.bound_parameters.clone()))
+    })?;
 
     let query = if let Some(ref params) = bound {
       Self::substitute_parameters(&query, params)?
@@ -2735,23 +3028,33 @@ impl SqlEngine {
     &self,
     cmd: &CommandPreparedStatementUpdate,
   ) -> SqlResult<UpdateResult> {
+    self
+      .execute_prepared_statement_update_with_context(cmd, &InterceptContext::default())
+      .await
+  }
+
+  /// Execute the caller's prepared statement update.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
+  /// statement with that handle.
+  pub async fn execute_prepared_statement_update_with_context(
+    &self,
+    cmd: &CommandPreparedStatementUpdate,
+    ctx: &InterceptContext,
+  ) -> SqlResult<UpdateResult> {
     let handle = &cmd.prepared_statement_handle;
     debug!(handle = %String::from_utf8_lossy(handle), "executing prepared statement update");
 
-    let (query, bound) = {
-      let statements = self.prepared_statements.read().unwrap();
-      let stmt = statements.get(handle).ok_or_else(|| {
-        SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
-      })?;
-
+    let (query, bound) = self.with_prepared_statement(handle, ctx, |stmt| {
       if stmt.is_query {
         return Err(SqlError::InvalidCommand(
           "prepared statement is a query, not an update".to_string(),
         ));
       }
-
-      (stmt.query.clone(), stmt.bound_parameters.clone())
-    };
+      Ok((stmt.query.clone(), stmt.bound_parameters.clone()))
+    })?;
 
     let query = if let Some(ref params) = bound {
       Self::substitute_parameters(&query, params)?
@@ -2921,26 +3224,75 @@ impl SqlEngine {
     &self,
     isolation_level: IsolationLevel,
   ) -> SqlResult<Bytes> {
+    self
+      .begin_transaction_with_context(isolation_level, &InterceptContext::default())
+      .await
+  }
+
+  /// Begin a transaction owned by the caller in `ctx`.
+  ///
+  /// Only that caller can use or end the returned transaction and its
+  /// savepoints. The caller's slot is reserved before the store's
+  /// `begin_transaction` hook runs, so concurrent begins cannot pass the cap.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::ResourceExhausted`] when the caller already holds the
+  /// most transactions [`HandleLimits`] allows, or an internal error when the
+  /// store's `begin_transaction` hook fails.
+  pub async fn begin_transaction_with_context(
+    &self,
+    isolation_level: IsolationLevel,
+    ctx: &InterceptContext,
+  ) -> SqlResult<Bytes> {
+    let limits = self.handles.limits();
+    let now = Instant::now();
+    let id = generate_handle(TRANSACTION_PREFIX);
+    {
+      let mut transactions = self.handles.transactions.write().unwrap();
+      let held = transactions
+        .values()
+        .filter(|t| t.owner == ctx.principal && !t.is_expired(&limits, now))
+        .count();
+      if limits.max_transactions_per_principal > 0 && held >= limits.max_transactions_per_principal
+      {
+        warn!(principal = ?ctx.principal, held, "transaction_limit_reached");
+        return Err(SqlError::ResourceExhausted(
+          "too many open transactions".to_string(),
+        ));
+      }
+      // A busy placeholder holds the slot until the store's transaction exists.
+      transactions.insert(
+        id.clone(),
+        Transaction {
+          isolation_level,
+          pending_operations: Vec::new(),
+          savepoints: HashMap::new(),
+          store_transaction_id: Bytes::new(),
+          owner: ctx.principal.clone(),
+          last_used: now,
+          busy: 1,
+        },
+      );
+    }
+    let mut reservation = TransactionReservation {
+      handles: &self.handles,
+      id: id.clone(),
+      armed: true,
+    };
+
     let store_txn_id = self
       .store
       .begin_transaction()
       .await
       .map_err(|e| SqlError::Internal(e.to_string()))?;
 
-    let id = self.generate_handle();
-    let transaction = Transaction {
-      active: true,
-      isolation_level,
-      pending_operations: Vec::new(),
-      savepoints: HashMap::new(),
-      store_transaction_id: store_txn_id,
-    };
-
-    self
-      .transactions
-      .write()
-      .unwrap()
-      .insert(id.clone(), transaction);
+    if let Some(transaction) = self.handles.transactions.write().unwrap().get_mut(&id) {
+      transaction.store_transaction_id = store_txn_id;
+      transaction.last_used = Instant::now();
+      transaction.busy = 0;
+    }
+    reservation.armed = false;
 
     info!(
         transaction_id = %String::from_utf8_lossy(&id),
@@ -2949,6 +3301,45 @@ impl SqlEngine {
     );
 
     Ok(id)
+  }
+
+  /// Mark the caller's transaction busy until the returned guard drops.
+  fn mark_transaction_busy(
+    &self,
+    transaction_id: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<BusyTransaction<'_>> {
+    self.with_transaction(transaction_id, ctx, |transaction| {
+      transaction.busy += 1;
+      Ok(())
+    })?;
+    Ok(BusyTransaction {
+      handles: &self.handles,
+      id: transaction_id.clone(),
+    })
+  }
+
+  /// Run `f` on the caller's live transaction `transaction_id`, marking it used.
+  ///
+  /// A transaction another principal began, or one that has expired, is
+  /// reported as not found, so a caller cannot probe for ids.
+  fn with_transaction<T>(
+    &self,
+    transaction_id: &Bytes,
+    ctx: &InterceptContext,
+    f: impl FnOnce(&mut Transaction) -> SqlResult<T>,
+  ) -> SqlResult<T> {
+    let limits = self.handles.limits();
+    let now = Instant::now();
+    let mut transactions = self.handles.transactions.write().unwrap();
+    let transaction = transactions
+      .get_mut(transaction_id)
+      .filter(|t| t.owner == ctx.principal && !t.is_expired(&limits, now))
+      .ok_or_else(|| {
+        SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
+      })?;
+    transaction.last_used = now;
+    f(transaction)
   }
 
   /// End a transaction (commit or rollback).
@@ -2960,85 +3351,108 @@ impl SqlEngine {
     transaction_id: &Bytes,
     action: EndTransaction,
   ) -> SqlResult<()> {
+    self
+      .end_transaction_with_context(transaction_id, action, &InterceptContext::default())
+      .await
+  }
+
+  /// End the caller's transaction (commit or rollback).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::TransactionNotFound`] when the caller holds no
+  /// transaction with that id, or an internal error when the store's hook fails.
+  pub async fn end_transaction_with_context(
+    &self,
+    transaction_id: &Bytes,
+    action: EndTransaction,
+    ctx: &InterceptContext,
+  ) -> SqlResult<()> {
     debug!(
         transaction_id = %String::from_utf8_lossy(transaction_id),
         action = ?action,
         "ending transaction"
     );
 
-    let (store_txn_id, commit) = {
-      let mut transactions = self.transactions.write().unwrap();
-      let transaction = transactions.get_mut(transaction_id).ok_or_else(|| {
-        SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-      })?;
+    if action == EndTransaction::Unspecified {
+      return Err(SqlError::InvalidTransactionAction(
+        "unspecified transaction action".to_string(),
+      ));
+    }
 
-      if !transaction.active {
-        return Err(SqlError::InvalidTransactionAction(
-          "transaction already ended".to_string(),
-        ));
-      }
-
-      let pending_count = transaction.pending_operations.len();
-      let total_records: i64 = transaction
-        .pending_operations
-        .iter()
-        .map(|op| op.record_count())
-        .sum();
-
-      match action {
-        EndTransaction::Commit => {
-          for op in &transaction.pending_operations {
-            match op {
-              PendingOperation::Insert {
-                path,
-                query,
-                record_count,
-              } => {
-                debug!(path = %path.display(), query = %query, record_count, "committing INSERT");
-              }
-              PendingOperation::Update {
-                path,
-                query,
-                record_count,
-              } => {
-                debug!(path = %path.display(), query = %query, record_count, "committing UPDATE");
-              }
-              PendingOperation::Delete {
-                path,
-                query,
-                record_count,
-              } => {
-                debug!(path = %path.display(), query = %query, record_count, "committing DELETE");
-              }
-            }
-          }
-          info!(
-              transaction_id = %String::from_utf8_lossy(transaction_id),
-              pending_operations = pending_count,
-              total_records_affected = total_records,
-              "transaction committed"
-          );
+    // Check and remove under one lock, so only one end acts on the transaction.
+    let transaction = {
+      let limits = self.handles.limits();
+      let now = Instant::now();
+      let mut transactions = self.handles.transactions.write().unwrap();
+      let entry = match transactions.entry(transaction_id.clone()) {
+        Entry::Occupied(entry)
+          if entry.get().owner == ctx.principal && !entry.get().is_expired(&limits, now) =>
+        {
+          entry
         }
-        EndTransaction::Rollback => {
-          info!(
-              transaction_id = %String::from_utf8_lossy(transaction_id),
-              pending_operations = pending_count,
-              total_records_discarded = total_records,
-              "transaction rolled back"
-          );
-        }
-        EndTransaction::Unspecified => {
-          return Err(SqlError::InvalidTransactionAction(
-            "unspecified transaction action".to_string(),
+        _ => {
+          return Err(SqlError::TransactionNotFound(
+            String::from_utf8_lossy(transaction_id).to_string(),
           ));
         }
+      };
+      if entry.get().busy > 0 {
+        return Err(SqlError::InvalidTransactionAction(
+          "transaction is busy".to_string(),
+        ));
       }
-
-      transaction.active = false;
-      let store_txn_id = transaction.store_transaction_id.clone();
-      transactions.remove(transaction_id);
-      (store_txn_id, matches!(action, EndTransaction::Commit))
+      entry.remove()
     };
+
+    let pending_count = transaction.pending_operations.len();
+    let total_records: i64 = transaction
+      .pending_operations
+      .iter()
+      .map(|op| op.record_count())
+      .sum();
+    if action == EndTransaction::Commit {
+      for op in &transaction.pending_operations {
+        match op {
+          PendingOperation::Insert {
+            path,
+            query,
+            record_count,
+          } => {
+            debug!(path = %path.display(), query = %query, record_count, "committing INSERT");
+          }
+          PendingOperation::Update {
+            path,
+            query,
+            record_count,
+          } => {
+            debug!(path = %path.display(), query = %query, record_count, "committing UPDATE");
+          }
+          PendingOperation::Delete {
+            path,
+            query,
+            record_count,
+          } => {
+            debug!(path = %path.display(), query = %query, record_count, "committing DELETE");
+          }
+        }
+      }
+      info!(
+          transaction_id = %String::from_utf8_lossy(transaction_id),
+          pending_operations = pending_count,
+          total_records_affected = total_records,
+          "transaction committed"
+      );
+    } else {
+      info!(
+          transaction_id = %String::from_utf8_lossy(transaction_id),
+          pending_operations = pending_count,
+          total_records_discarded = total_records,
+          "transaction rolled back"
+      );
+    }
+    let store_txn_id = transaction.store_transaction_id;
+    let commit = matches!(action, EndTransaction::Commit);
 
     // Call store hooks outside the lock.
     if commit {
@@ -3061,7 +3475,7 @@ impl SqlEngine {
   /// Get the count of pending operations in a transaction.
   #[cfg(test)]
   pub fn get_pending_operation_count(&self, transaction_id: &Bytes) -> SqlResult<usize> {
-    let transactions = self.transactions.read().unwrap();
+    let transactions = self.handles.transactions.read().unwrap();
     let transaction = transactions.get(transaction_id).ok_or_else(|| {
       SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
     })?;
@@ -3072,39 +3486,44 @@ impl SqlEngine {
   ///
   /// Returns a unique savepoint ID that can be used to rollback or release.
   pub fn begin_savepoint(&self, transaction_id: &Bytes, name: String) -> SqlResult<Bytes> {
-    let mut transactions = self.transactions.write().unwrap();
-    let transaction = transactions.get_mut(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
+    self.begin_savepoint_with_context(transaction_id, name, &InterceptContext::default())
+  }
 
-    if !transaction.active {
-      return Err(SqlError::InvalidTransactionAction(
-        "cannot create savepoint in inactive transaction".to_string(),
-      ));
-    }
+  /// Begin a savepoint within the caller's transaction.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::TransactionNotFound`] when the caller holds no
+  /// transaction with that id.
+  pub fn begin_savepoint_with_context(
+    &self,
+    transaction_id: &Bytes,
+    name: String,
+    ctx: &InterceptContext,
+  ) -> SqlResult<Bytes> {
+    self.with_transaction(transaction_id, ctx, |transaction| {
+      let savepoint_id = generate_handle(SAVEPOINT_PREFIX);
 
-    // Generate a unique savepoint ID
-    let savepoint_id = self.generate_handle();
+      // Record the current position in pending operations
+      let savepoint = Savepoint {
+        name: name.clone(),
+        operation_index: transaction.pending_operations.len(),
+      };
 
-    // Record the current position in pending operations
-    let savepoint = Savepoint {
-      name: name.clone(),
-      operation_index: transaction.pending_operations.len(),
-    };
+      transaction
+        .savepoints
+        .insert(savepoint_id.clone(), savepoint);
 
-    transaction
-      .savepoints
-      .insert(savepoint_id.clone(), savepoint);
+      info!(
+          transaction_id = %String::from_utf8_lossy(transaction_id),
+          savepoint_id = %String::from_utf8_lossy(&savepoint_id),
+          savepoint_name = %name,
+          operation_index = transaction.pending_operations.len(),
+          "savepoint created"
+      );
 
-    info!(
-        transaction_id = %String::from_utf8_lossy(transaction_id),
-        savepoint_id = %String::from_utf8_lossy(&savepoint_id),
-        savepoint_name = %name,
-        operation_index = transaction.pending_operations.len(),
-        "savepoint created"
-    );
-
-    Ok(savepoint_id)
+      Ok(savepoint_id)
+    })
   }
 
   /// End a savepoint (release or rollback).
@@ -3112,21 +3531,37 @@ impl SqlEngine {
   /// - Release: Removes the savepoint but keeps all operations since.
   /// - Rollback: Discards all operations since the savepoint was created.
   pub fn end_savepoint(&self, savepoint_id: &Bytes, action: EndSavepoint) -> SqlResult<()> {
-    let mut transactions = self.transactions.write().unwrap();
+    self.end_savepoint_with_context(savepoint_id, action, &InterceptContext::default())
+  }
 
-    // Find the transaction containing this savepoint
+  /// End a savepoint in one of the caller's transactions.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::SavepointNotFound`] when none of the caller's live
+  /// transactions holds that savepoint.
+  pub fn end_savepoint_with_context(
+    &self,
+    savepoint_id: &Bytes,
+    action: EndSavepoint,
+    ctx: &InterceptContext,
+  ) -> SqlResult<()> {
+    let limits = self.handles.limits();
+    let now = Instant::now();
+    let mut transactions = self.handles.transactions.write().unwrap();
+
+    // Find the caller's transaction containing this savepoint
     let transaction = transactions
       .values_mut()
-      .find(|t| t.savepoints.contains_key(savepoint_id))
+      .find(|t| {
+        t.owner == ctx.principal
+          && !t.is_expired(&limits, now)
+          && t.savepoints.contains_key(savepoint_id)
+      })
       .ok_or_else(|| {
         SqlError::SavepointNotFound(String::from_utf8_lossy(savepoint_id).to_string())
       })?;
-
-    if !transaction.active {
-      return Err(SqlError::InvalidTransactionAction(
-        "cannot end savepoint in inactive transaction".to_string(),
-      ));
-    }
+    transaction.last_used = now;
 
     let savepoint = transaction.savepoints.remove(savepoint_id).ok_or_else(|| {
       SqlError::SavepointNotFound(String::from_utf8_lossy(savepoint_id).to_string())
@@ -3180,7 +3615,7 @@ impl SqlEngine {
     &self,
     transaction_id: &Bytes,
   ) -> SqlResult<IsolationLevel> {
-    let transactions = self.transactions.read().unwrap();
+    let transactions = self.handles.transactions.read().unwrap();
     let transaction = transactions.get(transaction_id).ok_or_else(|| {
       SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
     })?;
@@ -3190,7 +3625,7 @@ impl SqlEngine {
   /// Get the count of savepoints in a transaction.
   #[cfg(test)]
   pub fn get_savepoint_count(&self, transaction_id: &Bytes) -> SqlResult<usize> {
-    let transactions = self.transactions.read().unwrap();
+    let transactions = self.handles.transactions.read().unwrap();
     let transaction = transactions.get(transaction_id).ok_or_else(|| {
       SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
     })?;
@@ -3813,6 +4248,414 @@ mod tests {
         batches: vec![batch],
       }))
     }
+  }
+
+  /// Parse a handle as its prefix and 128-bit random part.
+  fn handle_bits(handle: &Bytes, prefix: &str) -> u128 {
+    let hex = std::str::from_utf8(handle)
+      .unwrap()
+      .strip_prefix(prefix)
+      .unwrap();
+    assert_eq!(hex.len(), 32, "{hex}");
+    u128::from_str_radix(hex, 16).unwrap()
+  }
+
+  #[tokio::test]
+  async fn test_handles_are_random_and_not_sequential() {
+    let engine = create_test_engine().await;
+    let request = ActionCreatePreparedStatementRequest {
+      query: "SELECT 1".to_string(),
+      transaction_id: None,
+    };
+
+    let first = engine.create_prepared_statement(&request).await.unwrap();
+    let second = engine.create_prepared_statement(&request).await.unwrap();
+    let (a, b) = (
+      handle_bits(&first.handle, PREPARED_STATEMENT_PREFIX),
+      handle_bits(&second.handle, PREPARED_STATEMENT_PREFIX),
+    );
+    assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
+
+    let t1 = engine.begin_transaction().await.unwrap();
+    let t2 = engine.begin_transaction().await.unwrap();
+    let (a, b) = (
+      handle_bits(&t1, TRANSACTION_PREFIX),
+      handle_bits(&t2, TRANSACTION_PREFIX),
+    );
+    assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
+
+    let s1 = engine.begin_savepoint(&t1, "a".to_string()).unwrap();
+    let s2 = engine.begin_savepoint(&t1, "b".to_string()).unwrap();
+    let (a, b) = (
+      handle_bits(&s1, SAVEPOINT_PREFIX),
+      handle_bits(&s2, SAVEPOINT_PREFIX),
+    );
+    assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
+  }
+
+  #[tokio::test]
+  async fn test_prepared_statement_cap_is_per_principal() {
+    let mut engine = create_test_engine().await;
+    engine.set_handle_limits(HandleLimits {
+      max_prepared_statements_per_principal: 2,
+      ..HandleLimits::default()
+    });
+    let request = ActionCreatePreparedStatementRequest {
+      query: "SELECT 1".to_string(),
+      transaction_id: None,
+    };
+    let alice = as_user("alice");
+
+    let first = engine
+      .create_prepared_statement_with_context(&request, &alice)
+      .await
+      .unwrap();
+    engine
+      .create_prepared_statement_with_context(&request, &alice)
+      .await
+      .unwrap();
+    let err = engine
+      .create_prepared_statement_with_context(&request, &alice)
+      .await
+      .unwrap_err();
+    assert!(matches!(err, SqlError::ResourceExhausted(_)), "{err}");
+    assert_eq!(
+      tonic::Status::from(err).code(),
+      tonic::Code::ResourceExhausted
+    );
+
+    engine
+      .create_prepared_statement_with_context(&request, &as_user("bob"))
+      .await
+      .unwrap();
+
+    // Closing one frees a slot.
+    let close = ActionClosePreparedStatementRequest {
+      prepared_statement_handle: first.handle,
+    };
+    engine
+      .close_prepared_statement_with_context(&close, &alice)
+      .unwrap();
+    engine
+      .create_prepared_statement_with_context(&request, &alice)
+      .await
+      .unwrap();
+  }
+
+  /// A store that counts its transaction hooks, can fail `begin_transaction`,
+  /// and yields inside it so concurrent begins interleave.
+  #[derive(Default)]
+  struct HookStore {
+    inner: MemoryStore,
+    begins: std::sync::atomic::AtomicUsize,
+    commits: std::sync::atomic::AtomicUsize,
+    rollbacks: std::sync::atomic::AtomicUsize,
+    fail_begin: std::sync::atomic::AtomicBool,
+  }
+
+  impl HookStore {
+    fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+      counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl Store for HookStore {
+    async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<crate::Dataset>> {
+      self.inner.list(schema_filter).await
+    }
+    async fn get(&self, path: &DataPath) -> crate::Result<crate::Dataset> {
+      self.inner.get(path).await
+    }
+    async fn get_schema(&self, path: &DataPath) -> crate::Result<SchemaRef> {
+      self.inner.get_schema(path).await
+    }
+    async fn get_batches(&self, path: &DataPath) -> crate::Result<SendableRecordBatchStream> {
+      self.inner.get_batches(path).await
+    }
+    async fn put(
+      &self,
+      path: DataPath,
+      schema: SchemaRef,
+      batches: Vec<RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.put(path, schema, batches).await
+    }
+    async fn append_batches(
+      &self,
+      path: &DataPath,
+      batches: Vec<RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.append_batches(path, batches).await
+    }
+    async fn truncate(&self, path: &DataPath) -> crate::Result<()> {
+      self.inner.truncate(path).await
+    }
+    async fn update_schema(&self, path: &DataPath, schema: SchemaRef) -> crate::Result<()> {
+      self.inner.update_schema(path, schema).await
+    }
+    async fn contains(&self, path: &DataPath) -> crate::Result<bool> {
+      self.inner.contains(path).await
+    }
+    async fn remove(&self, path: &DataPath) -> crate::Result<()> {
+      self.inner.remove(path).await
+    }
+    async fn copy(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      self.inner.copy(src, dst).await
+    }
+    async fn rename(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      self.inner.rename(src, dst).await
+    }
+    async fn create_schema(&self, name: &str) -> crate::Result<()> {
+      self.inner.create_schema(name).await
+    }
+    async fn schema_exists(&self, name: &str) -> crate::Result<bool> {
+      self.inner.schema_exists(name).await
+    }
+    async fn drop_schema(&self, name: &str) -> crate::Result<bool> {
+      self.inner.drop_schema(name).await
+    }
+    async fn list_schemas(&self) -> crate::Result<Vec<String>> {
+      self.inner.list_schemas().await
+    }
+    async fn begin_transaction(&self) -> crate::Result<Bytes> {
+      use std::sync::atomic::Ordering;
+
+      tokio::task::yield_now().await;
+      if self.fail_begin.swap(false, Ordering::SeqCst) {
+        return Err(crate::Error::Internal("begin refused".to_string()));
+      }
+      let n = self.begins.fetch_add(1, Ordering::SeqCst);
+      Ok(Bytes::from(format!("store_{n}")))
+    }
+    async fn commit_transaction(&self, _id: &Bytes) -> crate::Result<()> {
+      self
+        .commits
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      Ok(())
+    }
+    async fn rollback_transaction(&self, _id: &Bytes) -> crate::Result<()> {
+      self
+        .rollbacks
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      Ok(())
+    }
+  }
+
+  async fn hook_engine(limits: HandleLimits) -> (Arc<SqlEngine>, Arc<HookStore>) {
+    let store = Arc::new(HookStore::default());
+    let mut engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    engine.set_handle_limits(limits);
+    (Arc::new(engine), store)
+  }
+
+  #[tokio::test]
+  async fn test_idle_handles_expire() {
+    let (engine, store) = hook_engine(HandleLimits {
+      max_prepared_statements_per_principal: 0,
+      max_transactions_per_principal: 1,
+      idle_timeout: Duration::from_millis(20),
+    })
+    .await;
+    let alice = as_user("alice");
+    let request = ActionCreatePreparedStatementRequest {
+      query: "SELECT 1".to_string(),
+      transaction_id: None,
+    };
+    let statement = engine
+      .create_prepared_statement_with_context(&request, &alice)
+      .await
+      .unwrap();
+    let transaction = engine
+      .begin_transaction_with_context(IsolationLevel::default(), &alice)
+      .await
+      .unwrap();
+
+    // The background sweep rolls the abandoned transaction back on its own.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(HookStore::count(&store.rollbacks), 1);
+    assert!(
+      engine
+        .handles
+        .prepared_statements
+        .read()
+        .unwrap()
+        .is_empty()
+    );
+    assert!(engine.handles.transactions.read().unwrap().is_empty());
+
+    let err = engine
+      .bind_parameters_with_context(&statement.handle, Vec::new(), &alice)
+      .unwrap_err();
+    assert!(matches!(err, SqlError::PreparedStatementNotFound(_)));
+    let err = engine
+      .begin_savepoint_with_context(&transaction, "sp".to_string(), &alice)
+      .unwrap_err();
+    assert!(matches!(err, SqlError::TransactionNotFound(_)));
+    engine
+      .begin_transaction_with_context(IsolationLevel::default(), &alice)
+      .await
+      .unwrap();
+  }
+
+  #[test]
+  fn test_sweep_interval_is_a_quarter_of_the_timeout_capped() {
+    let limits = |idle_timeout| HandleLimits {
+      idle_timeout,
+      ..HandleLimits::default()
+    };
+    assert_eq!(
+      sweep_interval(&limits(Duration::from_secs(8))),
+      Duration::from_secs(2)
+    );
+    assert_eq!(
+      sweep_interval(&limits(Duration::from_secs(3600))),
+      MAX_SWEEP_INTERVAL
+    );
+    assert_eq!(sweep_interval(&limits(Duration::ZERO)), MAX_SWEEP_INTERVAL);
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn test_concurrent_end_transaction_runs_one_store_hook() {
+    let (engine, store) = hook_engine(HandleLimits::default()).await;
+    let alice = as_user("alice");
+    for _ in 0..20 {
+      let transaction = engine
+        .begin_transaction_with_context(IsolationLevel::default(), &alice)
+        .await
+        .unwrap();
+      let barrier = Arc::new(tokio::sync::Barrier::new(2));
+      let end = |action| {
+        let (engine, barrier, transaction, alice) = (
+          engine.clone(),
+          barrier.clone(),
+          transaction.clone(),
+          alice.clone(),
+        );
+        tokio::spawn(async move {
+          barrier.wait().await;
+          engine
+            .end_transaction_with_context(&transaction, action, &alice)
+            .await
+        })
+      };
+      let (commit, rollback) =
+        tokio::join!(end(EndTransaction::Commit), end(EndTransaction::Rollback));
+      let ok = [commit.unwrap(), rollback.unwrap()]
+        .iter()
+        .filter(|r| r.is_ok())
+        .count();
+      assert_eq!(ok, 1);
+    }
+    assert_eq!(
+      HookStore::count(&store.commits) + HookStore::count(&store.rollbacks),
+      20
+    );
+  }
+
+  #[tokio::test]
+  async fn test_concurrent_begins_respect_the_cap() {
+    let (engine, store) = hook_engine(HandleLimits {
+      max_transactions_per_principal: 2,
+      ..HandleLimits::default()
+    })
+    .await;
+    let alice = as_user("alice");
+    let begin = || engine.begin_transaction_with_context(IsolationLevel::default(), &alice);
+
+    let results = futures::future::join_all((0..6).map(|_| begin())).await;
+
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(ok, 2);
+    assert!(
+      results
+        .iter()
+        .filter_map(|r| r.as_ref().err())
+        .all(|e| matches!(e, SqlError::ResourceExhausted(_)))
+    );
+    assert_eq!(HookStore::count(&store.begins), 2);
+  }
+
+  #[tokio::test]
+  async fn test_failed_begin_releases_the_slot() {
+    let (engine, store) = hook_engine(HandleLimits {
+      max_transactions_per_principal: 1,
+      ..HandleLimits::default()
+    })
+    .await;
+    let alice = as_user("alice");
+    store
+      .fail_begin
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let err = engine
+      .begin_transaction_with_context(IsolationLevel::default(), &alice)
+      .await
+      .unwrap_err();
+    assert!(matches!(err, SqlError::Internal(_)), "{err}");
+
+    engine
+      .begin_transaction_with_context(IsolationLevel::default(), &alice)
+      .await
+      .unwrap();
+  }
+
+  #[tokio::test]
+  async fn test_busy_transaction_neither_expires_nor_ends() {
+    let (engine, store) = hook_engine(HandleLimits {
+      idle_timeout: Duration::from_millis(20),
+      ..HandleLimits::default()
+    })
+    .await;
+    let alice = as_user("alice");
+    let transaction = engine
+      .begin_transaction_with_context(IsolationLevel::default(), &alice)
+      .await
+      .unwrap();
+
+    let busy = engine.mark_transaction_busy(&transaction, &alice).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let err = engine
+      .end_transaction_with_context(&transaction, EndTransaction::Commit, &alice)
+      .await
+      .unwrap_err();
+    assert!(
+      matches!(err, SqlError::InvalidTransactionAction(_)),
+      "{err}"
+    );
+    assert_eq!(HookStore::count(&store.rollbacks), 0);
+
+    drop(busy);
+    engine
+      .end_transaction_with_context(&transaction, EndTransaction::Commit, &alice)
+      .await
+      .unwrap();
+    assert_eq!(HookStore::count(&store.commits), 1);
+  }
+
+  #[tokio::test]
+  async fn test_update_refuses_another_principals_transaction() {
+    let engine = create_test_engine().await;
+    let transaction = engine
+      .begin_transaction_with_context(IsolationLevel::default(), &as_user("alice"))
+      .await
+      .unwrap();
+    let cmd = CommandStatementUpdate {
+      query: "INSERT INTO test.\"table\" VALUES (4, 40)".to_string(),
+      transaction_id: Some(transaction.clone()),
+    };
+
+    let err = engine
+      .execute_statement_update_with_context(&cmd, &as_user("bob"))
+      .await
+      .unwrap_err();
+    assert!(matches!(err, SqlError::TransactionNotFound(_)), "{err}");
+
+    engine
+      .execute_statement_update_with_context(&cmd, &as_user("alice"))
+      .await
+      .unwrap();
+    assert_eq!(engine.get_pending_operation_count(&transaction).unwrap(), 1);
   }
 
   fn as_user(name: &str) -> InterceptContext {
@@ -5072,12 +5915,11 @@ mod tests {
   async fn test_close_nonexistent_prepared_statement() {
     let engine = create_test_engine().await;
 
-    // Closing a non-existent statement should succeed (per Flight SQL spec)
+    // Closing a handle the caller does not hold succeeds and changes nothing.
     let request = ActionClosePreparedStatementRequest {
       prepared_statement_handle: bytes::Bytes::from("nonexistent"),
     };
 
-    // Should not error
     engine.close_prepared_statement(&request).unwrap();
   }
 
