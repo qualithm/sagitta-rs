@@ -3,6 +3,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use subtle::ConstantTimeEq;
+
+/// Random bytes in each token minted by [`InMemoryUserStore`].
+const TOKEN_BYTES: usize = 32;
+
 /// User access level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessLevel {
@@ -37,8 +46,16 @@ impl User {
 }
 
 /// Bearer token for authenticated sessions.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// `Debug` redacts the token value.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct AuthToken(String);
+
+impl std::fmt::Debug for AuthToken {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("AuthToken(<redacted>)")
+  }
+}
 
 impl AuthToken {
   /// Create a new auth token.
@@ -78,16 +95,34 @@ pub trait UserStore: Send + Sync {
   fn create_token(&self, user: &User) -> AuthToken;
 }
 
-/// In-memory [`UserStore`] for testing and development.
+/// In-memory [`UserStore`] for development and tests only.
 ///
-/// All credentials and tokens are held in memory and lost on restart.
-/// Tokens expire after `token_ttl_secs` seconds (default 3600).
-#[derive(Debug)]
+/// Passwords are kept in plaintext and compared in constant time; tokens are 32 random bytes
+/// from the OS CSPRNG, held in memory and lost on restart. Tokens expire after `token_ttl_secs`
+/// seconds (default 3600). For production, implement [`UserStore`] against an identity provider.
+/// `Debug` lists usernames and access levels and redacts passwords and tokens.
 pub struct InMemoryUserStore {
   users: HashMap<String, (String, AccessLevel)>,
   tokens: std::sync::RwLock<HashMap<AuthToken, (User, std::time::Instant)>>,
   /// Token time-to-live in seconds. Zero means tokens never expire.
   token_ttl_secs: u64,
+}
+
+impl std::fmt::Debug for InMemoryUserStore {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let mut users: Vec<(&str, AccessLevel)> = self
+      .users
+      .iter()
+      .map(|(name, (_, access))| (name.as_str(), *access))
+      .collect();
+    users.sort_unstable_by_key(|(name, _)| *name);
+    let token_count = self.tokens.read().map_or(0, |tokens| tokens.len());
+    f.debug_struct("InMemoryUserStore")
+      .field("users", &users)
+      .field("token_count", &token_count)
+      .field("token_ttl_secs", &self.token_ttl_secs)
+      .finish()
+  }
 }
 
 impl Default for InMemoryUserStore {
@@ -117,7 +152,9 @@ impl InMemoryUserStore {
     }
   }
 
-  /// Create user store with test users (admin and reader).
+  /// Create user store with the fixed test users `admin` and `reader`.
+  ///
+  /// Their passwords are public, so never use this outside development and tests.
   pub fn with_test_users() -> Self {
     let mut users = HashMap::new();
     users.insert(
@@ -154,18 +191,16 @@ impl InMemoryUserStore {
   }
 
   /// Generate and store a token for a user.
+  ///
+  /// The token is 32 bytes from the OS CSPRNG, URL-safe base64 encoded without padding.
+  ///
+  /// # Panics
+  ///
+  /// Panics if the OS random number generator fails.
   pub fn create_token(&self, user: &User) -> AuthToken {
-    // Simple token: base64(username:timestamp:random)
-    let token_data = format!(
-      "{}:{}:{}",
-      user.username,
-      std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs(),
-      rand_simple()
-    );
-    let token = AuthToken::new(base64_encode(&token_data));
+    let mut bytes = [0u8; TOKEN_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    let token = AuthToken::new(URL_SAFE_NO_PAD.encode(bytes));
 
     let mut tokens = self.tokens.write().unwrap();
     tokens.insert(token.clone(), (user.clone(), std::time::Instant::now()));
@@ -180,7 +215,7 @@ impl UserStore for InMemoryUserStore {
       .users
       .get(username)
       .and_then(|(stored_password, access)| {
-        if stored_password == password {
+        if bool::from(stored_password.as_bytes().ct_eq(password.as_bytes())) {
           Some(User::new(username, *access))
         } else {
           None
@@ -222,60 +257,6 @@ impl UserStore for Arc<InMemoryUserStore> {
   fn create_token(&self, user: &User) -> AuthToken {
     self.as_ref().create_token(user)
   }
-}
-
-/// Simple base64 encoding without external dependency.
-fn base64_encode(input: &str) -> String {
-  const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let bytes = input.as_bytes();
-  let mut result = String::new();
-
-  for chunk in bytes.chunks(3) {
-    let b0 = chunk[0] as usize;
-    let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-    let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-
-    result.push(ALPHABET[b0 >> 2] as char);
-    result.push(ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-
-    if chunk.len() > 1 {
-      result.push(ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
-    } else {
-      result.push('=');
-    }
-
-    if chunk.len() > 2 {
-      result.push(ALPHABET[b2 & 0x3f] as char);
-    } else {
-      result.push('=');
-    }
-  }
-
-  result
-}
-
-/// Simple random number generator (xorshift).
-fn rand_simple() -> u64 {
-  use std::cell::Cell;
-  use std::time::{SystemTime, UNIX_EPOCH};
-
-  thread_local! {
-      static STATE: Cell<u64> = Cell::new(
-          SystemTime::now()
-              .duration_since(UNIX_EPOCH)
-              .unwrap_or_default()
-              .as_nanos() as u64
-      );
-  }
-
-  STATE.with(|state| {
-    let mut x = state.get();
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    state.set(x);
-    x
-  })
 }
 
 #[cfg(test)]
@@ -394,6 +375,126 @@ mod tests {
     let store = Arc::new(InMemoryUserStore::with_test_users());
     let user = store.authenticate("admin", "admin123");
     assert!(user.is_some());
+  }
+
+  /// A password generated at runtime, so no literal credential reaches `authenticate`.
+  fn runtime_password() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+  }
+
+  fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap_or_default()
+      .as_secs()
+  }
+
+  #[test]
+  fn test_token_is_random_bytes_without_username_or_timestamp() {
+    let store = InMemoryUserStore::new();
+    let user = User::new("reader", AccessLevel::ReadOnly);
+    let before = unix_secs();
+    let token = store.create_token(&user);
+    let after = unix_secs();
+
+    let decoded = URL_SAFE_NO_PAD
+      .decode(token.as_str())
+      .expect("token is url-safe base64 without padding");
+    assert!(decoded.len() >= 32, "token carries {} bytes", decoded.len());
+
+    let text = String::from_utf8_lossy(&decoded);
+    assert!(!token.as_str().contains("reader"));
+    assert!(!text.contains("reader"));
+    for secs in before.saturating_sub(1)..=after + 1 {
+      assert!(!text.contains(&secs.to_string()));
+    }
+
+    let other = store.create_token(&user);
+    assert_ne!(token, other);
+  }
+
+  #[test]
+  fn test_token_forged_from_reader_token_is_rejected() {
+    use base64::engine::general_purpose::STANDARD;
+
+    fn xorshift(mut x: u64) -> u64 {
+      x ^= x << 13;
+      x ^= x >> 7;
+      x ^= x << 17;
+      x
+    }
+
+    let store = InMemoryUserStore::new();
+    let reader = store.create_token(&User::new("reader", AccessLevel::ReadOnly));
+
+    // The old scheme was base64("{username}:{unix_secs}:{xorshift state}"). Recover the state
+    // the way an attacker would; a random token yields no state, so take its first bytes.
+    let decoded = STANDARD
+      .decode(reader.as_str())
+      .or_else(|_| URL_SAFE_NO_PAD.decode(reader.as_str()))
+      .unwrap_or_default();
+    let state = String::from_utf8(decoded.clone())
+      .ok()
+      .and_then(|text| text.rsplit(':').next()?.parse::<u64>().ok())
+      .unwrap_or_else(|| {
+        let mut first = [0u8; 8];
+        let n = decoded.len().min(8);
+        first[..n].copy_from_slice(&decoded[..n]);
+        u64::from_le_bytes(first)
+      });
+    let next = xorshift(state);
+
+    let now = unix_secs();
+    let admin = store.create_token(&User::new("admin", AccessLevel::FullAccess));
+    for secs in now.saturating_sub(1)..=now + 1 {
+      let candidate = AuthToken::new(STANDARD.encode(format!("admin:{secs}:{next}")));
+      assert_ne!(candidate, admin);
+      assert!(store.user_for_token(&candidate).is_none());
+    }
+    assert!(store.user_for_token(&admin).unwrap().can_write());
+  }
+
+  #[test]
+  fn test_authenticate_rejects_near_miss_passwords() {
+    let password = runtime_password();
+    let mut store = InMemoryUserStore::new();
+    store.add_user("alice", &password, AccessLevel::ReadOnly);
+
+    assert!(store.authenticate("alice", &password).is_some());
+    assert!(
+      store
+        .authenticate("alice", &password[..password.len() - 1])
+        .is_none()
+    );
+    assert!(
+      store
+        .authenticate("alice", &format!("{password}x"))
+        .is_none()
+    );
+    let mut flipped = password.clone().into_bytes();
+    flipped[0] ^= 1;
+    let flipped = String::from_utf8(flipped).unwrap();
+    assert!(store.authenticate("alice", &flipped).is_none());
+    assert!(store.authenticate("alice", "").is_none());
+  }
+
+  #[test]
+  fn test_debug_redacts_passwords_and_tokens() {
+    let password = runtime_password();
+    let mut store = InMemoryUserStore::new();
+    store.add_user("alice", &password, AccessLevel::FullAccess);
+    let token = store.create_token(&User::new("alice", AccessLevel::FullAccess));
+
+    let store_debug = format!("{store:?}");
+    assert!(store_debug.contains("alice"));
+    assert!(!store_debug.contains(&password));
+    assert!(!store_debug.contains(token.as_str()));
+
+    let token_debug = format!("{token:?}");
+    assert!(!token_debug.contains(token.as_str()));
+    assert!(token_debug.contains("AuthToken"));
   }
 
   #[test]

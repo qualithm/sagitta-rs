@@ -172,9 +172,12 @@ pub struct SagittaService {
 impl SagittaService {
   /// Create a new Arrow Flight service with the given storage backend.
   ///
-  /// Uses default catalog/schema names and test users. For production use,
-  /// prefer `Sagitta` builder.
+  /// Uses default catalog/schema names and the fixed test users from
+  /// [`InMemoryUserStore::with_test_users`], whose passwords are public, and logs a warning that
+  /// it does. For development and tests only: otherwise use
+  /// [`with_user_store`](Self::with_user_store) or the `Sagitta` builder.
   pub async fn new(store: Arc<dyn Store>) -> Self {
+    warn!("sagitta_service_test_users_installed");
     Self::build(
       store,
       Arc::new(InMemoryUserStore::with_test_users()),
