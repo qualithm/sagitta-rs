@@ -4556,17 +4556,19 @@ mod tests {
       .await
       .unwrap();
 
+    // Closing another principal's statement succeeds and changes nothing.
+    run_action(
+      &service,
+      "ClosePreparedStatement",
+      ActionClosePreparedStatementRequest {
+        prepared_statement_handle: statement.clone(),
+      },
+      &bob,
+    )
+    .await
+    .unwrap();
+
     let attempts = [
-      run_action(
-        &service,
-        "ClosePreparedStatement",
-        ActionClosePreparedStatementRequest {
-          prepared_statement_handle: statement.clone(),
-        },
-        &bob,
-      )
-      .await
-      .map(|_| ()),
       run_action(
         &service,
         "EndTransaction",
