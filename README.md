@@ -92,7 +92,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[logging]` | `format`                         | `pretty`        | Log format (`pretty` or `json`)                                              |
 | `[server]`  | `shutdown_timeout_secs`          | `30`            | Graceful shutdown timeout                                                    |
 | `[server]`  | `tcp_keepalive_secs`             | `60`            | TCP keepalive interval (0 to disable)                                        |
-| `[server]`  | `max_connections`                | `0`             | Max concurrent connections (0 = unlimited)                                   |
+| `[server]`  | `max_connections`                | `0`             | Max concurrent connections (0 = unlimited); under TLS, counted from accept   |
 | `[server]`  | `max_connection_age_secs`        | `300`           | Seconds before GOAWAY makes a client reconnect (0 to disable)                |
 | `[server]`  | `max_decompressed_message_bytes` | `268435456`     | Most one compressed Arrow IPC message may decompress to                      |
 | `[server]`  | `max_decoded_stream_bytes`       | `0`             | Most one DoPut, DoExchange or parameter stream may decode to (0 = unlimited) |
@@ -101,7 +101,8 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[tls]`     | `ca_path`                        | —               | CA certificate for mTLS                                                      |
 | `[tls]`     | `client_auth_optional`           | `false`         | Allow missing client certs in mTLS                                           |
 | `[tls]`     | `cert_reload_interval_secs`      | `300`           | Certificate reload check interval (0 to disable)                             |
-| `[tls]`     | `tls_handshake_timeout_ms`       | `10000`         | Milliseconds a new connection has to finish its TLS handshake                |
+| `[tls]`     | `tls_handshake_timeout_ms`       | `10000`         | Milliseconds a new connection has to finish its TLS handshake (must be > 0)  |
+| `[tls]`     | `tls_max_pending_handshakes`     | `256`           | Most TLS handshakes in flight; at the cap accepting pauses (must be > 0)     |
 
 ### Error Handling
 
