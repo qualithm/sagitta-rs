@@ -63,16 +63,14 @@ impl ResolvesServerCert for ReloadingCertResolver {
 
 /// Install the ring crypto provider as the process default and return it.
 ///
-/// Tonic's `tls-ring` feature enables the same provider; installing is
-/// idempotent, and a conflicting pre-installed provider is a configuration
-/// error worth failing loudly on.
+/// Tonic's `tls-ring` feature enables the same provider. A provider already
+/// installed, by an embedder or a concurrent caller, is kept.
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
   if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
     return provider.clone();
   }
-  let provider = Arc::new(rustls::crypto::ring::default_provider());
-  rustls::crypto::CryptoProvider::install_default(Arc::unwrap_or_clone(provider))
-    .unwrap_or_else(|_| panic!("a conflicting crypto provider was installed concurrently"));
+  // Losing an install race to another caller leaves that caller's provider in place.
+  let _ = rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
   rustls::crypto::CryptoProvider::get_default()
     .expect("ring crypto provider installed above")
     .clone()
