@@ -209,6 +209,8 @@ struct PreparedStatement {
   bound_parameters: Option<Vec<Arc<RecordBatch>>>,
   /// Principal that created the statement; only it can use the handle.
   owner: Option<String>,
+  /// Handle of the interceptor result held at `GetFlightInfo` for `DoGet`.
+  held_interception: Option<Bytes>,
   /// When the statement was last used, for idle expiry.
   last_used: Instant,
 }
@@ -2728,12 +2730,18 @@ impl SqlEngine {
     let query_lower = query.trim().to_lowercase();
     let is_query = query_lower.starts_with("select");
 
-    // Validate the query and determine schema using DataFusion
+    // Validate the query and determine schema. A registered interceptor sees
+    // the query first, as the creating caller, and may refuse or claim it.
     let (dataset_schema, parameter_schema) = if is_query {
-      // For SELECT queries, use DataFusion to get the result schema
-      let df = self.plan_client_query(query).await?;
-
-      let schema = df.schema().inner().clone();
+      let schema = match self.intercept_query(ctx, query).await? {
+        Some(interception) => interception.schema,
+        None => self
+          .plan_client_query(query)
+          .await?
+          .schema()
+          .inner()
+          .clone(),
+      };
       let params = self.extract_parameter_schema(query);
       (Some(schema), params)
     } else if query_lower.starts_with("insert")
@@ -2765,6 +2773,7 @@ impl SqlEngine {
       parameter_schema: parameter_schema.clone(),
       bound_parameters: None,
       owner: ctx.principal.clone(),
+      held_interception: None,
       last_used: now,
     };
 
@@ -2914,14 +2923,27 @@ impl SqlEngine {
     let handle = cmd.prepared_statement_handle.clone();
     debug!(handle = %String::from_utf8_lossy(&handle), "executing prepared statement query");
 
-    let query = self.with_prepared_statement(&handle, ctx, |stmt| {
-      if !stmt.is_query {
-        return Err(SqlError::InvalidCommand(
-          "prepared statement is not a query".to_string(),
-        ));
-      }
-      Ok(stmt.query.clone())
-    })?;
+    let (query, _) = self.prepared_query(&handle, ctx, false)?;
+
+    // A registered interceptor sees the query as the redeeming caller. A
+    // claimed result is held for this caller's DoGet, as on the statement path.
+    if let Some(interception) = self.intercept_query(ctx, &query).await? {
+      let schema = interception.schema.clone();
+      let held = self.interceptions.insert(ctx, &query, interception);
+      self.with_prepared_statement(&handle, ctx, |stmt| {
+        stmt.held_interception = held;
+        Ok(())
+      })?;
+      info!(
+          handle = %String::from_utf8_lossy(&handle),
+          "prepared_statement_query_intercepted"
+      );
+      return Ok(QueryResult {
+        handle,
+        schema,
+        total_records: -1,
+      });
+    }
 
     // Use DataFusion to get the schema
     let df = self.plan_client_query(&query).await?;
@@ -2947,18 +2969,11 @@ impl SqlEngine {
     &self,
     handle: &Bytes,
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
-    debug!(handle = %String::from_utf8_lossy(handle), "getting prepared statement data via DataFusion");
+    debug!(handle = %String::from_utf8_lossy(handle), "getting prepared statement data");
 
-    let query = self.with_prepared_statement(handle, &InterceptContext::default(), |stmt| {
-      Ok(stmt.query.clone())
-    })?;
-
-    // Execute using DataFusion
-    let df = self.plan_client_query(&query).await?;
-
-    let schema = df.schema().inner().clone();
-    let batches = df
-      .collect()
+    // Collect the streaming path, so the interceptor applies here too.
+    let (schema, stream) = self.get_prepared_statement_data_stream(handle).await?;
+    let batches = datafusion::physical_plan::common::collect(stream.inner)
       .await
       .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
 
@@ -2994,15 +3009,31 @@ impl SqlEngine {
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
     debug!(handle = %String::from_utf8_lossy(handle), "getting prepared statement data stream via DataFusion");
 
-    let (query, bound) = self.with_prepared_statement(handle, ctx, |stmt| {
-      Ok((stmt.query.clone(), stmt.bound_parameters.clone()))
-    })?;
+    let (query, held) = self.prepared_query(handle, ctx, true)?;
 
-    let query = if let Some(ref params) = bound {
-      Self::substitute_parameters(&query, params)?
-    } else {
-      query
+    // Stream the result the interceptor produced for this caller at
+    // GetFlightInfo, if it is still held and the bound query is unchanged.
+    // Otherwise the interceptor runs again for the redeeming caller.
+    let held = held.and_then(|held| {
+      let decoded = decode_handle(std::str::from_utf8(&held).ok()?);
+      (decoded.query == query)
+        .then(|| self.interceptions.take(&decoded, ctx))
+        .flatten()
+    });
+    let interception = match held {
+      Some(held) => Some(held),
+      None => self.intercept_query(ctx, &query).await?,
     };
+    if let Some(interception) = interception {
+      let QueryInterception { schema, batches } = interception;
+      let stream = MemoryStream::try_new(batches, schema.clone(), None)
+        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+      info!(
+          handle = %String::from_utf8_lossy(handle),
+          "prepared_statement_data_intercepted"
+      );
+      return Ok((schema, QueryDataStream::new(Box::pin(stream))));
+    }
 
     // Execute using DataFusion
     let df = self.plan_client_query(&query).await?;
@@ -3056,11 +3087,22 @@ impl SqlEngine {
       Ok((stmt.query.clone(), stmt.bound_parameters.clone()))
     })?;
 
-    let query = if let Some(ref params) = bound {
-      Self::substitute_parameters(&query, params)?
-    } else {
-      query
-    };
+    let query = Self::bind_query(query, bound.as_deref())?;
+
+    // Give a registered interceptor first refusal on the bound statement, as
+    // the redeeming caller, exactly as on the statement update path.
+    if let Some(interceptor) = &self.interceptor
+      && let Some(record_count) = interceptor
+        .intercept_update_with_context(ctx, &query)
+        .await?
+    {
+      info!(
+          handle = %String::from_utf8_lossy(handle),
+          record_count,
+          "prepared_statement_update_intercepted"
+      );
+      return Ok(UpdateResult { record_count });
+    }
 
     // Execute the stored update via DataFusion
     let (path, record_count) = self.parse_and_execute_update_async(&query).await?;
@@ -3073,6 +3115,51 @@ impl SqlEngine {
     );
 
     Ok(UpdateResult { record_count })
+  }
+
+  /// Consult a registered interceptor for `query` as the caller in `ctx`.
+  async fn intercept_query(
+    &self,
+    ctx: &InterceptContext,
+    query: &str,
+  ) -> SqlResult<Option<QueryInterception>> {
+    match &self.interceptor {
+      Some(interceptor) => interceptor.intercept_query_with_context(ctx, query).await,
+      None => Ok(None),
+    }
+  }
+
+  /// The caller's prepared query `handle` with its bound parameters
+  /// substituted, and (when `take_held` is set) the handle of the interceptor
+  /// result held for it at `GetFlightInfo`, which is taken.
+  fn prepared_query(
+    &self,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+    take_held: bool,
+  ) -> SqlResult<(String, Option<Bytes>)> {
+    let (query, bound, held) = self.with_prepared_statement(handle, ctx, |stmt| {
+      if !stmt.is_query {
+        return Err(SqlError::InvalidCommand(
+          "prepared statement is not a query".to_string(),
+        ));
+      }
+      let held = if take_held {
+        stmt.held_interception.take()
+      } else {
+        None
+      };
+      Ok((stmt.query.clone(), stmt.bound_parameters.clone(), held))
+    })?;
+    Ok((Self::bind_query(query, bound.as_deref())?, held))
+  }
+
+  /// Substitute `bound` parameters into `query`, if any are bound.
+  fn bind_query(query: String, bound: Option<&[Arc<RecordBatch>]>) -> SqlResult<String> {
+    match bound {
+      Some(params) => Self::substitute_parameters(&query, params),
+      None => Ok(query),
+    }
   }
 
   /// Extract parameter schema from a query.
@@ -4796,6 +4883,343 @@ mod tests {
       assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
     }
     assert_eq!(interceptor.executions_of(sql), 2);
+  }
+
+  /// Interceptor that records every call, refuses queries from denied
+  /// principals and `DELETE` from anyone but `admin`, and answers queries on
+  /// the test table with a row-filtered result.
+  #[derive(Default)]
+  struct PolicyInterceptor {
+    denied: std::sync::Mutex<Vec<String>>,
+    seen: std::sync::Mutex<Vec<InterceptContext>>,
+  }
+
+  impl PolicyInterceptor {
+    fn deny(&self, principal: &str) {
+      self.denied.lock().unwrap().push(principal.to_string());
+    }
+
+    fn filtered() -> RecordBatch {
+      let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+      ]));
+      RecordBatch::try_new(
+        schema,
+        vec![
+          Arc::new(Int64Array::from(vec![1])),
+          Arc::new(Int64Array::from(vec![10])),
+        ],
+      )
+      .unwrap()
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl crate::interceptor::StatementInterceptor for PolicyInterceptor {
+    async fn intercept_update(&self, _sql: &str) -> SqlResult<Option<i64>> {
+      Ok(None)
+    }
+
+    async fn intercept_query(&self, _sql: &str) -> SqlResult<Option<QueryInterception>> {
+      Ok(None)
+    }
+
+    async fn intercept_query_with_context(
+      &self,
+      ctx: &InterceptContext,
+      sql: &str,
+    ) -> SqlResult<Option<QueryInterception>> {
+      self.seen.lock().unwrap().push(ctx.clone());
+      if let Some(principal) = &ctx.principal
+        && self.denied.lock().unwrap().contains(principal)
+      {
+        return Err(SqlError::InvalidCommand("permission denied".into()));
+      }
+      if !sql.contains("\"table\"") {
+        return Ok(None);
+      }
+      let batch = Self::filtered();
+      Ok(Some(QueryInterception {
+        schema: batch.schema(),
+        batches: vec![batch],
+      }))
+    }
+
+    async fn intercept_update_with_context(
+      &self,
+      ctx: &InterceptContext,
+      sql: &str,
+    ) -> SqlResult<Option<i64>> {
+      self.seen.lock().unwrap().push(ctx.clone());
+      if sql.starts_with("DELETE") && ctx.principal.as_deref() != Some("admin") {
+        return Err(SqlError::InvalidCommand("delete refused".into()));
+      }
+      Ok(None)
+    }
+  }
+
+  async fn policy_engine() -> (SqlEngine, Arc<PolicyInterceptor>) {
+    let mut engine = create_test_engine().await;
+    let interceptor = Arc::new(PolicyInterceptor::default());
+    engine.set_interceptor(interceptor.clone());
+    (engine, interceptor)
+  }
+
+  async fn prepare_as(engine: &SqlEngine, sql: &str, ctx: &InterceptContext) -> SqlResult<Bytes> {
+    let request = ActionCreatePreparedStatementRequest {
+      query: sql.to_string(),
+      transaction_id: None,
+    };
+    Ok(
+      engine
+        .create_prepared_statement_with_context(&request, ctx)
+        .await?
+        .handle,
+    )
+  }
+
+  async fn prepared_info(
+    engine: &SqlEngine,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<QueryResult> {
+    let cmd = CommandPreparedStatementQuery {
+      prepared_statement_handle: handle.clone(),
+    };
+    engine
+      .execute_prepared_statement_query_with_context(&cmd, ctx)
+      .await
+  }
+
+  async fn prepared_get(
+    engine: &SqlEngine,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<Vec<RecordBatch>> {
+    use futures::TryStreamExt;
+
+    let (_, stream) = engine
+      .get_prepared_statement_data_stream_with_context(handle, ctx)
+      .await?;
+    Ok(stream.try_collect().await.unwrap())
+  }
+
+  async fn prepared_update(
+    engine: &SqlEngine,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<UpdateResult> {
+    let cmd = CommandPreparedStatementUpdate {
+      prepared_statement_handle: handle.clone(),
+    };
+    engine
+      .execute_prepared_statement_update_with_context(&cmd, ctx)
+      .await
+  }
+
+  fn is_denied(result: SqlResult<impl std::fmt::Debug>) -> bool {
+    matches!(result, Err(SqlError::InvalidCommand(ref m)) if m == "permission denied")
+  }
+
+  const SELECT_TABLE: &str = "SELECT * FROM test.\"table\"";
+
+  #[tokio::test]
+  async fn test_prepared_query_denied_for_redeeming_caller() {
+    let (engine, interceptor) = policy_engine().await;
+    let bob = as_user("bob");
+    let alice = as_user("alice");
+
+    // Bob may create and run the statement while the interceptor allows him.
+    let handle = prepare_as(&engine, SELECT_TABLE, &bob).await.unwrap();
+    prepared_info(&engine, &handle, &bob).await.unwrap();
+    assert_eq!(prepared_get(&engine, &handle, &bob).await.unwrap().len(), 1);
+
+    // Once denied, every prepared path refuses him, the existing handle too.
+    interceptor.deny("bob");
+    assert!(is_denied(prepare_as(&engine, SELECT_TABLE, &bob).await));
+    assert!(is_denied(prepared_info(&engine, &handle, &bob).await));
+    assert!(is_denied(prepared_get(&engine, &handle, &bob).await));
+    // A query the interceptor would not claim is still checked.
+    assert!(is_denied(prepare_as(&engine, "SELECT 1", &bob).await));
+
+    // An allowed user is unaffected.
+    let handle = prepare_as(&engine, SELECT_TABLE, &alice).await.unwrap();
+    prepared_info(&engine, &handle, &alice).await.unwrap();
+    assert_eq!(
+      prepared_get(&engine, &handle, &alice).await.unwrap().len(),
+      1
+    );
+  }
+
+  #[tokio::test]
+  async fn test_prepared_query_rewrite_matches_statement_path() {
+    use futures::TryStreamExt;
+
+    let (engine, _) = policy_engine().await;
+    let alice = as_user("alice");
+
+    let cmd = CommandStatementQuery {
+      query: SELECT_TABLE.to_string(),
+      transaction_id: None,
+    };
+    let result = engine
+      .execute_statement_query_with_context(&cmd, &alice)
+      .await
+      .unwrap();
+    let ticket = TicketStatementQuery {
+      statement_handle: result.handle,
+    };
+    let (_, stream) = engine
+      .get_statement_query_data_stream_with_context(&ticket, &alice)
+      .await
+      .unwrap();
+    let statement: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+
+    // Held from GetFlightInfo, and produced afresh at DoGet.
+    let handle = prepare_as(&engine, SELECT_TABLE, &alice).await.unwrap();
+    let info = prepared_info(&engine, &handle, &alice).await.unwrap();
+    assert_eq!(info.schema, PolicyInterceptor::filtered().schema());
+    assert_eq!(engine.interceptions.len(), 1);
+    let held = prepared_get(&engine, &handle, &alice).await.unwrap();
+    assert_eq!(engine.interceptions.len(), 0);
+    let fresh = prepared_get(&engine, &handle, &alice).await.unwrap();
+
+    assert_eq!(statement, vec![PolicyInterceptor::filtered()]);
+    assert_eq!(held, statement);
+    assert_eq!(fresh, statement);
+
+    // The legacy collecting path is filtered too.
+    let handle = prepare_as(&engine, SELECT_TABLE, &InterceptContext::default())
+      .await
+      .unwrap();
+    let (_, batches) = engine.get_prepared_statement_data(&handle).await.unwrap();
+    assert_eq!(
+      batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+      1,
+      "{batches:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn test_prepared_update_refused_by_interceptor() {
+    let (engine, _) = policy_engine().await;
+    let alice = as_user("alice");
+    let refused = |r: SqlResult<UpdateResult>| matches!(r, Err(SqlError::InvalidCommand(ref m)) if m == "delete refused");
+
+    // Without bound parameters.
+    let plain = prepare_as(&engine, "DELETE FROM test.\"table\" WHERE id = 1", &alice)
+      .await
+      .unwrap();
+    assert!(refused(prepared_update(&engine, &plain, &alice).await));
+
+    // With bound parameters, checked after substitution.
+    let bound = prepare_as(&engine, "DELETE FROM test.\"table\" WHERE id = ?", &alice)
+      .await
+      .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Int64, false)]));
+    let params = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![2]))]).unwrap();
+    engine
+      .bind_parameters_with_context(&bound, vec![Arc::new(params)], &alice)
+      .unwrap();
+    assert!(refused(prepared_update(&engine, &bound, &alice).await));
+
+    let rows = |engine: &SqlEngine| {
+      let engine = engine.session_ctx();
+      async move {
+        engine
+          .sql(SELECT_TABLE)
+          .await
+          .unwrap()
+          .count()
+          .await
+          .unwrap()
+      }
+    };
+    assert_eq!(rows(&engine).await, 3);
+
+    // A permitted caller's update falls through to the engine.
+    let admin = as_user("admin");
+    let handle = prepare_as(&engine, "DELETE FROM test.\"table\" WHERE id = 1", &admin)
+      .await
+      .unwrap();
+    let result = prepared_update(&engine, &handle, &admin).await.unwrap();
+    assert_eq!(result.record_count, 1);
+  }
+
+  #[tokio::test]
+  async fn test_prepared_update_handled_by_interceptor() {
+    let mut engine = create_test_engine().await;
+    engine.set_interceptor(Arc::new(MarkerInterceptor));
+    let handle = prepare_as(
+      &engine,
+      "DELETE FROM test.\"table\" WHERE id = 1",
+      &InterceptContext::default(),
+    )
+    .await
+    .unwrap();
+    let cmd = CommandPreparedStatementUpdate {
+      prepared_statement_handle: handle,
+    };
+    let result = engine
+      .execute_prepared_statement_update(&cmd)
+      .await
+      .unwrap();
+    assert_eq!(result.record_count, 7);
+  }
+
+  #[tokio::test]
+  async fn test_prepared_paths_pass_the_callers_context() {
+    let (engine, interceptor) = policy_engine().await;
+    let alice = InterceptContext {
+      principal: Some("alice".to_string()),
+      read_only: true,
+    };
+
+    let query = prepare_as(&engine, SELECT_TABLE, &alice).await.unwrap();
+    prepared_info(&engine, &query, &alice).await.unwrap();
+    // The first DoGet streams the held result; the second runs the interceptor.
+    prepared_get(&engine, &query, &alice).await.unwrap();
+    prepared_get(&engine, &query, &alice).await.unwrap();
+    let update = prepare_as(&engine, "UPDATE test.\"table\" SET value = 1", &alice)
+      .await
+      .unwrap();
+    prepared_update(&engine, &update, &alice).await.unwrap();
+
+    let seen = interceptor.seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![alice; 4]);
+  }
+
+  #[tokio::test]
+  async fn test_prepared_do_get_refuses_an_update() {
+    let engine = create_test_engine().await;
+    let ctx = InterceptContext::default();
+    let handle = prepare_as(&engine, "DELETE FROM test.\"table\" WHERE id = 1", &ctx)
+      .await
+      .unwrap();
+    let err = prepared_get(&engine, &handle, &ctx).await.unwrap_err();
+    assert!(matches!(err, SqlError::InvalidCommand(_)), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_prepared_held_result_skipped_after_rebinding() {
+    let (engine, interceptor) = policy_engine().await;
+    let alice = as_user("alice");
+    let handle = prepare_as(&engine, "SELECT * FROM test.\"table\" WHERE id = ?", &alice)
+      .await
+      .unwrap();
+    let bind = |v: i64| {
+      let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Int64, false)]));
+      let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![v]))]).unwrap();
+      engine.bind_parameters_with_context(&handle, vec![Arc::new(batch)], &alice)
+    };
+    bind(1).unwrap();
+    prepared_info(&engine, &handle, &alice).await.unwrap();
+    bind(2).unwrap();
+    prepared_get(&engine, &handle, &alice).await.unwrap();
+
+    // Create, GetFlightInfo, and DoGet again for the rebound query.
+    assert_eq!(interceptor.seen.lock().unwrap().len(), 3);
   }
 
   #[tokio::test]
