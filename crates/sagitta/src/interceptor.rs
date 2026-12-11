@@ -45,6 +45,20 @@ pub struct InterceptContext {
 /// An interceptor lets an embedder own dialect extensions and custom execution
 /// without forking the engine. Each method returns `Ok(None)` to fall through
 /// to the engine's built-in behavior, or `Ok(Some(..))` to short-circuit it.
+///
+/// Prepared statements are intercepted the same way as ad-hoc statements, so
+/// an interceptor is a complete authorization point for Flight SQL:
+///
+/// - `CreatePreparedStatement` consults
+///   [`intercept_query_with_context`](Self::intercept_query_with_context) for a
+///   query as the creating caller, so a refusal fails the create.
+/// - `GetFlightInfo` and `DoGet` on a prepared query consult it again as the
+///   redeeming caller, with bound parameters substituted. A result produced at
+///   `GetFlightInfo` is held for that caller's `DoGet`, as for an ad-hoc query.
+/// - `DoPut(CommandPreparedStatementUpdate)` consults
+///   [`intercept_update_with_context`](Self::intercept_update_with_context)
+///   with bound parameters substituted, before the engine runs the update. An
+///   update is not consulted at create, since handling it would execute it.
 #[async_trait]
 pub trait StatementInterceptor: Send + Sync {
   /// Consulted before default update (DML/DDL) handling.
