@@ -46,7 +46,8 @@ async fn main() -> anyhow::Result<()> {
   // Storage — pre-populated MemoryStore with test fixtures.
   let store: Arc<dyn Store> = Arc::new(MemoryStore::with_test_fixtures());
 
-  // Users — one admin and one read-only account.
+  // Users — one admin and one read-only account. InMemoryUserStore is for development and
+  // tests only; implement UserStore against an identity provider in production.
   let mut users = InMemoryUserStore::new();
   users.add_user("alice", "alice-secret", AccessLevel::FullAccess);
   users.add_user("bob", "bob-readonly", AccessLevel::ReadOnly);

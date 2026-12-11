@@ -48,7 +48,9 @@ The server listens on `0.0.0.0:50051` by default.
 
 ## Usage
 
-Add `sagitta` as a dependency and use `Sagitta` to build a custom server:
+Add `sagitta` as a dependency and use `Sagitta` to build a custom server. `InMemoryUserStore` is
+for development and tests only: it keeps plaintext passwords in memory. In production, implement
+`UserStore` against your identity provider.
 
 ```rust
 use std::sync::Arc;
