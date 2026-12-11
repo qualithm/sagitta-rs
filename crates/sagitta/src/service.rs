@@ -4676,6 +4676,117 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_prepared_paths_reach_the_interceptor_as_the_caller() {
+    use crate::interceptor::{QueryInterception, StatementInterceptor};
+    use crate::sql::{SqlError, SqlResult};
+    use arrow_array::Int64Array;
+    use arrow_flight::sql::{CommandPreparedStatementUpdate, ProstMessageExt};
+    use arrow_schema::{DataType, Field, Schema};
+
+    /// Records every context it sees and refuses every `DELETE`.
+    #[derive(Default)]
+    struct Recorder {
+      seen: std::sync::Mutex<Vec<InterceptContext>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StatementInterceptor for Recorder {
+      async fn intercept_update(&self, _sql: &str) -> SqlResult<Option<i64>> {
+        Ok(None)
+      }
+      async fn intercept_query(&self, _sql: &str) -> SqlResult<Option<QueryInterception>> {
+        Ok(None)
+      }
+      async fn intercept_query_with_context(
+        &self,
+        ctx: &InterceptContext,
+        _sql: &str,
+      ) -> SqlResult<Option<QueryInterception>> {
+        self.seen.lock().unwrap().push(ctx.clone());
+        Ok(None)
+      }
+      async fn intercept_update_with_context(
+        &self,
+        ctx: &InterceptContext,
+        sql: &str,
+      ) -> SqlResult<Option<i64>> {
+        self.seen.lock().unwrap().push(ctx.clone());
+        if sql.starts_with("DELETE") {
+          return Err(SqlError::InvalidCommand("delete refused".into()));
+        }
+        Ok(None)
+      }
+    }
+
+    let (service, _, bob, _) = service_with_principals(HandleLimits::default()).await;
+    let recorder = Arc::new(Recorder::default());
+    let service = service.with_interceptor(recorder.clone());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch =
+      arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![7]))])
+        .unwrap();
+    service
+      .store
+      .put(
+        crate::DataPath::new(vec!["test".to_string(), "table".to_string()]),
+        schema,
+        vec![batch],
+      )
+      .await
+      .unwrap();
+
+    // CreatePreparedStatement, GetFlightInfo and DoGet on a prepared query.
+    let query = prepare(&service, "SELECT 1 AS p", &bob).await.unwrap();
+    service
+      .get_flight_info(token_request(
+        FlightDescriptor::new_cmd(
+          CommandPreparedStatementQuery {
+            prepared_statement_handle: query.clone(),
+          }
+          .as_any()
+          .encode_to_vec(),
+        ),
+        &bob,
+      ))
+      .await
+      .unwrap();
+    assert!(do_get_prepared(&service, &query, &bob).await.unwrap() > 0);
+
+    // DoPut(CommandPreparedStatementUpdate) is refused, with and without
+    // bound parameters.
+    let delete = prepare(&service, "DELETE FROM test.\"table\" WHERE id = ?", &bob)
+      .await
+      .unwrap();
+    let update = || -> bytes::Bytes {
+      CommandPreparedStatementUpdate {
+        prepared_statement_handle: delete.clone(),
+      }
+      .as_any()
+      .encode_to_vec()
+      .into()
+    };
+    let err = service
+      .do_put_cmd(update(), &caller("bob"))
+      .await
+      .unwrap_err();
+    assert!(err.message().contains("delete refused"), "{err}");
+    bind_parameter(&service, &delete, &caller("bob"))
+      .await
+      .unwrap();
+    let err = service
+      .do_put_cmd(update(), &caller("bob"))
+      .await
+      .unwrap_err();
+    assert!(err.message().contains("delete refused"), "{err}");
+
+    // Every prepared path saw the authenticated caller.
+    assert_eq!(
+      recorder.seen.lock().unwrap().clone(),
+      vec![caller("bob"); 5]
+    );
+  }
+
+  #[tokio::test]
   async fn test_handle_caps_return_resource_exhausted() {
     let limits = HandleLimits {
       max_prepared_statements_per_principal: 1,
