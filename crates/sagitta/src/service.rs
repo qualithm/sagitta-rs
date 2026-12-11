@@ -4359,16 +4359,19 @@ mod tests {
     crate::AuthToken,
     crate::AuthToken,
   ) {
-    let mut users = InMemoryUserStore::with_test_users();
-    users.add_user("bob", "bob123", AccessLevel::FullAccess);
+    let principals = [
+      ("admin", AccessLevel::FullAccess),
+      ("bob", AccessLevel::FullAccess),
+      ("reader", AccessLevel::ReadOnly),
+    ]
+    .map(|(name, access)| (name, format!("{:032x}", rand::random::<u128>()), access));
+    let mut users = InMemoryUserStore::new();
+    for (name, password, access) in &principals {
+      users.add_user(name, password, *access);
+    }
     let users = Arc::new(users);
-    let token =
-      |name: &str, password: &str| users.create_token(&users.authenticate(name, password).unwrap());
-    let (admin, bob, reader) = (
-      token("admin", "admin123"),
-      token("bob", "bob123"),
-      token("reader", "reader123"),
-    );
+    let [admin, bob, reader] = principals
+      .map(|(name, password, _)| users.create_token(&users.authenticate(name, &password).unwrap()));
     let service =
       SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), users.clone())
         .await
