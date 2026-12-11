@@ -3424,6 +3424,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",

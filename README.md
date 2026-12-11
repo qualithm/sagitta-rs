@@ -101,6 +101,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[tls]`     | `ca_path`                        | —               | CA certificate for mTLS                                                      |
 | `[tls]`     | `client_auth_optional`           | `false`         | Allow missing client certs in mTLS                                           |
 | `[tls]`     | `cert_reload_interval_secs`      | `300`           | Certificate reload check interval (0 to disable)                             |
+| `[tls]`     | `tls_handshake_timeout_ms`       | `10000`         | Milliseconds a new connection has to finish its TLS handshake                |
 
 ### Error Handling
 

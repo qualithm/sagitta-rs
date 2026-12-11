@@ -6,11 +6,12 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{InMemoryUserStore, UserStore};
 use crate::{MemoryStore, Store};
 use arrow_flight::flight_service_server::FlightServiceServer;
+use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -317,7 +318,14 @@ impl Sagitta {
 
       let router = server.add_service(FlightServiceServer::new(service));
       let listener = TcpListener::bind(addr).await?;
-      let incoming = TlsIncoming::new(listener, acceptor, max_connections);
+      let incoming = TlsIncoming::new(
+        listener,
+        acceptor,
+        max_connections,
+        Duration::from_millis(tls_config.tls_handshake_timeout_ms),
+        (config.server.tcp_keepalive_secs > 0)
+          .then(|| Duration::from_secs(config.server.tcp_keepalive_secs)),
+      );
       router
         .serve_with_incoming_shutdown(incoming, shutdown_signal)
         .await?;
@@ -367,23 +375,34 @@ fn transport(server: &ServerConfig) -> Server {
 // TLS incoming stream with hot-reloaded identity
 // ---------------------------------------------------------------------------
 
-/// A [`TcpListener`] incoming stream that completes the TLS handshake per
-/// accepted connection using an acceptor whose certificate identity is
-/// hot-reloaded from disk.
+/// The shortest gap between two handshake-failure warnings; failures in between are counted and
+/// reported with the next warning.
+const HANDSHAKE_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+type TlsConn = tokio_rustls::server::TlsStream<LimitedStream>;
+
+/// Why a TLS handshake did not complete.
+enum HandshakeFailure {
+  /// The handshake itself failed, e.g. a missing or invalid client certificate under mTLS.
+  Failed(io::Error),
+  /// The peer did not finish the handshake in time.
+  TimedOut,
+}
+
+type Handshake =
+  Pin<Box<dyn Future<Output = (SocketAddr, Result<TlsConn, HandshakeFailure>)> + Send>>;
+
+/// A [`TcpListener`] incoming stream that runs each accepted connection's TLS handshake
+/// concurrently and under a timeout, using an acceptor whose certificate identity is hot-reloaded
+/// from disk. A slow, silent or failing peer never holds up the others.
 struct TlsIncoming {
   listener: TcpListener,
   acceptor: tokio_rustls::TlsAcceptor,
   semaphore: Option<Arc<Semaphore>>,
-  state: TlsIncomingState,
-}
-
-enum TlsIncomingState {
-  Idle,
-  Handshaking {
-    handshake: Pin<
-      Box<dyn Future<Output = io::Result<tokio_rustls::server::TlsStream<LimitedStream>>> + Send>,
-    >,
-  },
+  handshake_timeout: Duration,
+  keepalive: Option<Duration>,
+  handshakes: FuturesUnordered<Handshake>,
+  warnings: WarnLimiter,
 }
 
 impl TlsIncoming {
@@ -391,59 +410,120 @@ impl TlsIncoming {
     listener: TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
     max_connections: usize,
+    handshake_timeout: Duration,
+    keepalive: Option<Duration>,
   ) -> Self {
     Self {
       listener,
       acceptor,
       semaphore: (max_connections > 0).then(|| Arc::new(Semaphore::new(max_connections))),
-      state: TlsIncomingState::Idle,
+      handshake_timeout,
+      keepalive,
+      handshakes: FuturesUnordered::new(),
+      warnings: WarnLimiter::new(HANDSHAKE_WARN_INTERVAL),
+    }
+  }
+
+  /// Start the handshake for a freshly accepted socket, or drop the socket when the connection
+  /// limit is reached so the client retries.
+  fn start_handshake(&mut self, stream: TcpStream, peer_addr: SocketAddr) {
+    // The permit is taken at accept and rides the TLS stream, so a pending handshake counts
+    // against the limit and the permit is released when tonic closes the connection.
+    let stream = match &self.semaphore {
+      None => LimitedStream::unlimited(stream),
+      Some(semaphore) => match semaphore.clone().try_acquire_owned() {
+        Ok(permit) => LimitedStream::from_parts(stream, permit),
+        Err(_) => return,
+      },
+    };
+    if let Some(keepalive) = self.keepalive
+      && let Err(error) = socket2::SockRef::from(&stream.inner)
+        .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(keepalive))
+    {
+      tracing::debug!(%peer_addr, %error, "tcp_keepalive_failed");
+    }
+    let acceptor = self.acceptor.clone();
+    let timeout = self.handshake_timeout;
+    self.handshakes.push(Box::pin(async move {
+      let result = match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
+        Ok(Ok(tls_stream)) => Ok(tls_stream),
+        Ok(Err(error)) => Err(HandshakeFailure::Failed(error)),
+        Err(_) => Err(HandshakeFailure::TimedOut),
+      };
+      (peer_addr, result)
+    }));
+  }
+
+  fn log_failure(&mut self, peer_addr: SocketAddr, failure: &HandshakeFailure) {
+    let Some(suppressed) = self.warnings.admit(Instant::now()) else {
+      return;
+    };
+    match failure {
+      HandshakeFailure::Failed(error) => {
+        tracing::warn!(%peer_addr, %error, suppressed, "tls_handshake_failed");
+      }
+      HandshakeFailure::TimedOut => {
+        let timeout_ms = u64::try_from(self.handshake_timeout.as_millis()).unwrap_or(u64::MAX);
+        tracing::warn!(%peer_addr, timeout_ms, suppressed, "tls_handshake_timed_out");
+      }
     }
   }
 }
 
 impl Stream for TlsIncoming {
-  type Item = io::Result<tokio_rustls::server::TlsStream<LimitedStream>>;
+  type Item = io::Result<TlsConn>;
 
-  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+
+    // Accept everything the listener has ready, so new connections start their handshakes
+    // while earlier ones are still pending.
     loop {
-      match &mut self.state {
-        TlsIncomingState::Idle => match self.listener.poll_accept(cx) {
-          Poll::Pending => return Poll::Pending,
-          Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
-          Poll::Ready(Ok((stream, _))) => {
-            // Bound concurrent connections the same way [`LimitedIncoming`]
-            // does: without a permit the socket is dropped and the client
-            // retries; with one, the permit rides the TLS stream and is
-            // released when tonic closes the connection.
-            let permit = match &self.semaphore {
-              None => None,
-              Some(semaphore) => match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => continue,
-              },
-            };
-            let stream = match permit {
-              Some(permit) => LimitedStream::from_parts(stream, permit),
-              None => LimitedStream::unlimited(stream),
-            };
-            let acceptor = self.acceptor.clone();
-            self.state = TlsIncomingState::Handshaking {
-              handshake: Box::pin(async move { acceptor.accept(stream).await }),
-            };
-          }
-        },
-        TlsIncomingState::Handshaking { handshake } => {
-          let result = std::task::ready!(handshake.as_mut().poll(cx));
-          self.state = TlsIncomingState::Idle;
-          match result {
-            Ok(tls_stream) => return Poll::Ready(Some(Ok(tls_stream))),
-            Err(e) => {
-              // A failed handshake (e.g. a missing/invalid client cert under
-              // mTLS) must not take the listener down: log and keep accepting.
-              tracing::debug!(error = %e, "tls handshake failed");
-            }
-          }
-        }
+      match this.listener.poll_accept(cx) {
+        Poll::Ready(Ok((stream, peer_addr))) => this.start_handshake(stream, peer_addr),
+        Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
+        Poll::Pending => break,
+      }
+    }
+
+    // A failed or timed-out handshake is logged and dropped; it never ends the stream.
+    loop {
+      match Pin::new(&mut this.handshakes).poll_next(cx) {
+        Poll::Ready(Some((_, Ok(tls_stream)))) => return Poll::Ready(Some(Ok(tls_stream))),
+        Poll::Ready(Some((peer_addr, Err(failure)))) => this.log_failure(peer_addr, &failure),
+        Poll::Ready(None) | Poll::Pending => return Poll::Pending,
+      }
+    }
+  }
+}
+
+/// Lets one warning through per interval and counts the ones it holds back.
+struct WarnLimiter {
+  interval: Duration,
+  last: Option<Instant>,
+  suppressed: u64,
+}
+
+impl WarnLimiter {
+  fn new(interval: Duration) -> Self {
+    Self {
+      interval,
+      last: None,
+      suppressed: 0,
+    }
+  }
+
+  /// Whether to warn at `now`: `Some` with the count held back since the last warning, or `None`
+  /// to hold this one back.
+  fn admit(&mut self, now: Instant) -> Option<u64> {
+    match self.last {
+      Some(last) if now.duration_since(last) < self.interval => {
+        self.suppressed += 1;
+        None
+      }
+      _ => {
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
       }
     }
   }
@@ -666,12 +746,13 @@ mod tests {
       ca_path: None,
       client_auth_optional: false,
       cert_reload_interval_secs: 0,
+      tls_handshake_timeout_ms: 10_000,
     };
     let resolver =
       crate::tls_reload::ReloadingCertResolver::from_paths(&tls.cert_path, &tls.key_path).unwrap();
     let rustls_config = crate::tls_reload::reloading_server_config(&tls, resolver.clone()).unwrap();
     let acceptor = crate::tls_reload::reloading_acceptor(rustls_config);
-    let mut incoming = TlsIncoming::new(listener, acceptor, 0);
+    let mut incoming = TlsIncoming::new(listener, acceptor, 0, Duration::from_secs(10), None);
 
     // A 1s watcher would keep the test fast enough while still exercising the
     // file-watch path rather than a manual resolver.replace. Resolver is
@@ -707,6 +788,312 @@ mod tests {
     assert_ne!(before, after);
 
     server.abort();
+  }
+
+  /// A CA plus a server identity for `localhost` and a client identity it signed.
+  struct TestPki {
+    ca_path: String,
+    cert_path: String,
+    key_path: String,
+    ca_pem: String,
+    client_cert_pem: String,
+    client_key_pem: String,
+  }
+
+  fn write_pki(dir: &std::path::Path) -> TestPki {
+    use rcgen::{
+      BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    };
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let issue = |purpose: ExtendedKeyUsagePurpose| {
+      let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+      params.extended_key_usages = vec![purpose];
+      let key = KeyPair::generate().unwrap();
+      let cert = params.signed_by(&key, &issuer).unwrap();
+      (cert.pem(), key.serialize_pem())
+    };
+    let (server_cert, server_key) = issue(ExtendedKeyUsagePurpose::ServerAuth);
+    let (client_cert_pem, client_key_pem) = issue(ExtendedKeyUsagePurpose::ClientAuth);
+
+    let write = |name: &str, pem: &str| {
+      let path = dir.join(name);
+      std::fs::write(&path, pem).unwrap();
+      path.to_str().unwrap().to_string()
+    };
+    TestPki {
+      ca_path: write("ca.crt", &ca_cert.pem()),
+      cert_path: write("tls.crt", &server_cert),
+      key_path: write("tls.key", &server_key),
+      ca_pem: ca_cert.pem(),
+      client_cert_pem,
+      client_key_pem,
+    }
+  }
+
+  /// Serve Flight over TLS (mTLS when `mtls`) on an ephemeral port.
+  async fn serve_tls(pki: &TestPki, mtls: bool, handshake_timeout: Duration) -> SocketAddr {
+    let tls = crate::config::TlsConfig {
+      cert_path: pki.cert_path.clone(),
+      key_path: pki.key_path.clone(),
+      ca_path: mtls.then(|| pki.ca_path.clone()),
+      client_auth_optional: false,
+      cert_reload_interval_secs: 0,
+      tls_handshake_timeout_ms: 0,
+    };
+    let resolver =
+      crate::tls_reload::ReloadingCertResolver::from_paths(&tls.cert_path, &tls.key_path).unwrap();
+    let rustls_config = crate::tls_reload::reloading_server_config(&tls, resolver).unwrap();
+    let acceptor = crate::tls_reload::reloading_acceptor(rustls_config);
+
+    let service = SagittaService::build(
+      Arc::new(MemoryStore::new()),
+      Arc::new(InMemoryUserStore::new()),
+      "default",
+      "public",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = TlsIncoming::new(listener, acceptor, 4, handshake_timeout, None);
+    let router = transport(&ServerConfig::default()).add_service(FlightServiceServer::new(service));
+    tokio::spawn(router.serve_with_incoming(incoming));
+    addr
+  }
+
+  /// Open a Flight client over TLS, presenting the client identity when `mtls`.
+  async fn tls_flight_client(
+    addr: SocketAddr,
+    pki: &TestPki,
+    mtls: bool,
+  ) -> arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel> {
+    use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+
+    let mut tls = ClientTlsConfig::new()
+      .domain_name("localhost")
+      .ca_certificate(Certificate::from_pem(&pki.ca_pem));
+    if mtls {
+      tls = tls.identity(Identity::from_pem(
+        &pki.client_cert_pem,
+        &pki.client_key_pem,
+      ));
+    }
+    let channel = tonic::transport::Endpoint::from_shared(format!("https://{addr}"))
+      .unwrap()
+      .tls_config(tls)
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+  }
+
+  /// Hold one TCP connection open without a ClientHello and assert a second client still
+  /// completes its handshake and a Flight call.
+  async fn assert_handshake_beside_idle_connection(mtls: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = write_pki(dir.path());
+    let addr = serve_tls(&pki, mtls, Duration::from_secs(60)).await;
+
+    let _idle = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+      let mut client = tls_flight_client(addr, &pki, mtls).await;
+      list_actions(&mut client).await;
+    })
+    .await
+    .expect("an idle connection stalled the second client's handshake");
+  }
+
+  #[tokio::test]
+  async fn test_idle_connection_does_not_stall_tls_handshake() {
+    assert_handshake_beside_idle_connection(false).await;
+  }
+
+  #[tokio::test]
+  async fn test_idle_connection_does_not_stall_mtls_handshake() {
+    assert_handshake_beside_idle_connection(true).await;
+  }
+
+  /// A listener on an ephemeral port with a self-signed `first` identity, whose accepted
+  /// connections report whether TCP keepalive is on and are then drained.
+  struct TlsListener {
+    addr: SocketAddr,
+    cert_path: std::path::PathBuf,
+    keepalive_rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
+    server: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+  }
+
+  async fn spawn_tls_listener(handshake_timeout: Duration, max_connections: usize) -> TlsListener {
+    use futures::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("tls.crt");
+    let key_path = dir.path().join("tls.key");
+    write_self_signed(&cert_path, &key_path, "first");
+    let tls = crate::config::TlsConfig {
+      cert_path: cert_path.to_str().unwrap().to_string(),
+      key_path: key_path.to_str().unwrap().to_string(),
+      ca_path: None,
+      client_auth_optional: false,
+      cert_reload_interval_secs: 0,
+      tls_handshake_timeout_ms: 0,
+    };
+    let resolver =
+      crate::tls_reload::ReloadingCertResolver::from_paths(&tls.cert_path, &tls.key_path).unwrap();
+    let rustls_config = crate::tls_reload::reloading_server_config(&tls, resolver).unwrap();
+    let acceptor = crate::tls_reload::reloading_acceptor(rustls_config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut incoming = TlsIncoming::new(
+      listener,
+      acceptor,
+      max_connections,
+      handshake_timeout,
+      Some(Duration::from_secs(60)),
+    );
+    let (keepalive_tx, keepalive_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+      while let Some(conn) = incoming.next().await {
+        let mut stream = conn.unwrap();
+        let keepalive = socket2::SockRef::from(&stream.get_ref().0.inner)
+          .keepalive()
+          .unwrap();
+        keepalive_tx.send(keepalive).unwrap();
+        let mut buf = [0u8; 256];
+        let _ = stream.read(&mut buf).await;
+        let _ = stream.shutdown().await;
+      }
+    });
+    TlsListener {
+      addr,
+      cert_path,
+      keepalive_rx,
+      server,
+      _dir: dir,
+    }
+  }
+
+  /// Read from `stream` until the server closes it, returning how long that took.
+  async fn time_until_closed(stream: &mut TcpStream) -> Duration {
+    use tokio::io::AsyncReadExt;
+
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 256];
+    loop {
+      match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("the server never closed the connection")
+      {
+        Ok(0) | Err(_) => return started.elapsed(),
+        Ok(_) => {}
+      }
+    }
+  }
+
+  /// A connection that never sends a ClientHello is closed once the handshake timeout passes,
+  /// and the listener keeps serving, with TCP keepalive on the accepted socket.
+  #[tokio::test]
+  async fn test_silent_connection_closed_after_handshake_timeout() {
+    let mut listener = spawn_tls_listener(Duration::from_millis(200), 0).await;
+
+    let mut silent = TcpStream::connect(listener.addr).await.unwrap();
+    assert!(time_until_closed(&mut silent).await >= Duration::from_millis(150));
+
+    presented_cert(listener.addr, &listener.cert_path, "first").await;
+    assert!(
+      listener.keepalive_rx.recv().await.unwrap(),
+      "accepted socket has no keepalive"
+    );
+    listener.server.abort();
+  }
+
+  /// A malformed handshake is dropped at once, not held until the timeout, and the listener keeps
+  /// serving.
+  #[tokio::test]
+  async fn test_malformed_handshake_is_dropped() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = spawn_tls_listener(Duration::from_secs(60), 0).await;
+
+    // The second failure lands inside the warning interval and is held back.
+    for _ in 0..2 {
+      let mut malformed = TcpStream::connect(listener.addr).await.unwrap();
+      malformed
+        .write_all(b"GET / HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+      assert!(time_until_closed(&mut malformed).await < Duration::from_secs(5));
+    }
+
+    presented_cert(listener.addr, &listener.cert_path, "first").await;
+    listener.server.abort();
+  }
+
+  /// A connection past `max_connections` is dropped, the pending handshake holding its permit.
+  #[tokio::test]
+  async fn test_connection_over_limit_is_dropped() {
+    let listener = spawn_tls_listener(Duration::from_secs(60), 1).await;
+
+    let _holding = TcpStream::connect(listener.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut over = TcpStream::connect(listener.addr).await.unwrap();
+    time_until_closed(&mut over).await;
+    listener.server.abort();
+  }
+
+  /// `Sagitta::serve` with a `[tls]` section answers Flight calls over TLS.
+  #[tokio::test]
+  async fn test_serve_with_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = write_pki(dir.path());
+    let addr = TcpListener::bind("127.0.0.1:0")
+      .await
+      .unwrap()
+      .local_addr()
+      .unwrap();
+    let config = Config::parse_toml(&format!(
+      r#"
+        listen_addr = "{addr}"
+        [tls]
+        cert_path = "{}"
+        key_path = "{}"
+      "#,
+      pki.cert_path, pki.key_path
+    ))
+    .unwrap();
+    let server = tokio::spawn(Sagitta::builder().config(config).serve());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(addr).await.is_err() {
+      assert!(
+        tokio::time::Instant::now() < deadline,
+        "server never listened"
+      );
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut client = tls_flight_client(addr, &pki, false).await;
+    list_actions(&mut client).await;
+    server.abort();
+  }
+
+  #[test]
+  fn test_warn_limiter_holds_back_and_counts() {
+    let mut limiter = WarnLimiter::new(Duration::from_secs(10));
+    let start = Instant::now();
+    assert_eq!(limiter.admit(start), Some(0));
+    assert_eq!(limiter.admit(start + Duration::from_secs(1)), None);
+    assert_eq!(limiter.admit(start + Duration::from_secs(9)), None);
+    assert_eq!(limiter.admit(start + Duration::from_secs(10)), Some(2));
+    assert_eq!(limiter.admit(start + Duration::from_secs(11)), None);
   }
 
   /// Connect with a client that trusts whatever `ca_cert_path` currently holds

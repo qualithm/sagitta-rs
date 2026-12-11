@@ -65,10 +65,19 @@ pub struct TlsConfig {
   /// certificate without a restart. 0 disables reloading. Defaults to 300.
   #[serde(default = "default_cert_reload_interval_secs")]
   pub cert_reload_interval_secs: u64,
+
+  /// Milliseconds an accepted connection has to complete its TLS handshake before it is closed.
+  /// Defaults to 10000.
+  #[serde(default = "default_tls_handshake_timeout_ms")]
+  pub tls_handshake_timeout_ms: u64,
 }
 
 fn default_cert_reload_interval_secs() -> u64 {
   300
+}
+
+fn default_tls_handshake_timeout_ms() -> u64 {
+  10_000
 }
 
 /// Logging configuration.
@@ -315,6 +324,7 @@ mod tests {
     assert_eq!(tls.cert_path, "/path/to/cert.pem");
     assert_eq!(tls.key_path, "/path/to/key.pem");
     assert!(tls.ca_path.is_none());
+    assert_eq!(tls.tls_handshake_timeout_ms, 10_000);
   }
 
   #[test]
@@ -409,6 +419,7 @@ mod tests {
             key_path = "/certs/key.pem"
             ca_path = "/certs/ca.pem"
             client_auth_optional = true
+            tls_handshake_timeout_ms = 2500
         "#;
 
     let config = Config::parse_toml(toml).unwrap();
@@ -422,5 +433,6 @@ mod tests {
     let tls = config.tls.unwrap();
     assert_eq!(tls.cert_path, "/certs/server.pem");
     assert!(tls.client_auth_optional);
+    assert_eq!(tls.tls_handshake_timeout_ms, 2500);
   }
 }

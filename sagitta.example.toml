@@ -39,3 +39,6 @@ max_decoded_stream_bytes = 0
 # # Optional: CA certificate for mTLS (client certificate validation)
 # # ca_path = "certs/ca.crt"
 # # client_auth_optional = false
+#
+# # Milliseconds a new connection has to finish its TLS handshake before it is closed
+# # tls_handshake_timeout_ms = 10000
