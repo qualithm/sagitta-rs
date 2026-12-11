@@ -19,7 +19,8 @@ format = "pretty"
 shutdown_timeout_secs = 30
 # TCP keepalive interval in seconds (0 to disable)
 tcp_keepalive_secs = 60
-# Maximum concurrent connections (0 for unlimited)
+# Maximum concurrent connections (0 for unlimited); under TLS a connection counts from accept, so
+# one still handshaking holds a slot until it finishes or times out
 max_connections = 0
 # Seconds before the server sends GOAWAY so a client reconnects, letting a per-connection
 # balancer spread clients over replicas; calls in flight finish first (0 to disable)
@@ -39,3 +40,8 @@ max_decoded_stream_bytes = 0
 # # Optional: CA certificate for mTLS (client certificate validation)
 # # ca_path = "certs/ca.crt"
 # # client_auth_optional = false
+#
+# # Milliseconds a new connection has to finish its TLS handshake before it is closed (> 0)
+# # tls_handshake_timeout_ms = 10000
+# # Most TLS handshakes in flight at once; at the cap accepting pauses until one finishes (> 0)
+# # tls_max_pending_handshakes = 256

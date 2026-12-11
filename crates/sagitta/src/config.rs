@@ -65,10 +65,28 @@ pub struct TlsConfig {
   /// certificate without a restart. 0 disables reloading. Defaults to 300.
   #[serde(default = "default_cert_reload_interval_secs")]
   pub cert_reload_interval_secs: u64,
+
+  /// Milliseconds an accepted connection has to complete its TLS handshake before it is closed.
+  /// Must be greater than 0. Defaults to 10000.
+  #[serde(default = "default_tls_handshake_timeout_ms")]
+  pub tls_handshake_timeout_ms: u64,
+
+  /// Most TLS handshakes in flight at once; at the cap the server stops accepting until one
+  /// finishes. Must be greater than 0. Defaults to 256.
+  #[serde(default = "default_tls_max_pending_handshakes")]
+  pub tls_max_pending_handshakes: usize,
 }
 
 fn default_cert_reload_interval_secs() -> u64 {
   300
+}
+
+fn default_tls_handshake_timeout_ms() -> u64 {
+  10_000
+}
+
+fn default_tls_max_pending_handshakes() -> usize {
+  256
 }
 
 /// Logging configuration.
@@ -113,7 +131,8 @@ pub struct ServerConfig {
   #[serde(default = "default_tcp_keepalive_secs")]
   pub tcp_keepalive_secs: u64,
 
-  /// Maximum concurrent connections (0 for unlimited).
+  /// Maximum concurrent connections (0 for unlimited). Under TLS a connection counts from accept,
+  /// so one still handshaking holds a slot until it finishes or times out.
   #[serde(default)]
   pub max_connections: usize,
 
@@ -237,18 +256,35 @@ impl Config {
   /// Returns an error if the file cannot be read or contains invalid TOML.
   pub fn from_file(path: &str) -> anyhow::Result<Self> {
     let content = std::fs::read_to_string(path)?;
-    let config: Config = toml::from_str(&content)?;
-    Ok(config)
+    Self::parse_toml(&content)
   }
 
   /// Parse configuration from a TOML string.
   ///
   /// # Errors
   ///
-  /// Returns an error if the string contains invalid TOML.
+  /// Returns an error if the string contains invalid TOML or an invalid setting.
   pub fn parse_toml(content: &str) -> anyhow::Result<Self> {
     let config: Config = toml::from_str(content)?;
+    config.validate()?;
     Ok(config)
+  }
+
+  /// Check settings that parse but cannot work.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0.
+  pub fn validate(&self) -> anyhow::Result<()> {
+    if let Some(tls) = &self.tls {
+      if tls.tls_handshake_timeout_ms == 0 {
+        anyhow::bail!("tls.tls_handshake_timeout_ms must be greater than 0");
+      }
+      if tls.tls_max_pending_handshakes == 0 {
+        anyhow::bail!("tls.tls_max_pending_handshakes must be greater than 0");
+      }
+    }
+    Ok(())
   }
 }
 
@@ -315,6 +351,36 @@ mod tests {
     assert_eq!(tls.cert_path, "/path/to/cert.pem");
     assert_eq!(tls.key_path, "/path/to/key.pem");
     assert!(tls.ca_path.is_none());
+    assert_eq!(tls.tls_handshake_timeout_ms, 10_000);
+    assert_eq!(tls.tls_max_pending_handshakes, 256);
+  }
+
+  #[test]
+  fn test_zero_tls_handshake_settings_are_rejected() {
+    for setting in ["tls_handshake_timeout_ms", "tls_max_pending_handshakes"] {
+      let toml = format!(
+        r#"
+            [tls]
+            cert_path = "/path/to/cert.pem"
+            key_path = "/path/to/key.pem"
+            {setting} = 0
+        "#
+      );
+      let error = Config::parse_toml(&toml).unwrap_err().to_string();
+      assert!(error.contains(setting), "{error}");
+    }
+  }
+
+  #[test]
+  fn test_from_file_validates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sagitta.toml");
+    std::fs::write(
+      &path,
+      "[tls]\ncert_path = \"c\"\nkey_path = \"k\"\ntls_handshake_timeout_ms = 0\n",
+    )
+    .unwrap();
+    assert!(Config::from_file(path.to_str().unwrap()).is_err());
   }
 
   #[test]
@@ -409,6 +475,8 @@ mod tests {
             key_path = "/certs/key.pem"
             ca_path = "/certs/ca.pem"
             client_auth_optional = true
+            tls_handshake_timeout_ms = 2500
+            tls_max_pending_handshakes = 64
         "#;
 
     let config = Config::parse_toml(toml).unwrap();
@@ -422,5 +490,7 @@ mod tests {
     let tls = config.tls.unwrap();
     assert_eq!(tls.cert_path, "/certs/server.pem");
     assert!(tls.client_auth_optional);
+    assert_eq!(tls.tls_handshake_timeout_ms, 2500);
+    assert_eq!(tls.tls_max_pending_handshakes, 64);
   }
 }
