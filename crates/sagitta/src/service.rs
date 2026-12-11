@@ -39,11 +39,15 @@ use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
 use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, MetadataQuery};
 use crate::sql::{
-  EndSavepoint, HandleLimits, IsolationLevel, SqlEngine, create_metadata_ticket,
-  create_prepared_statement_result, create_prepared_statement_ticket, create_statement_ticket,
+  EndSavepoint, HandleLimits, IsolationLevel, SqlEngine, create_prepared_statement_result,
 };
+use crate::ticket::{PathTicket, TicketKind, decode_ticket, ticket};
 
 type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+/// Record batches on their way to the FlightData encoder.
+type BoxedRecordBatchStream =
+  Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch, FlightError>> + Send + 'static>>;
 
 /// Custom action handler for extending the server with application-specific
 /// DoAction RPCs.
@@ -380,8 +384,9 @@ impl SagittaService {
     // Create flight descriptor from path
     let descriptor = FlightDescriptor::new_path(stored.path.segments().to_vec());
 
-    // Create ticket for data retrieval (serialised path)
-    let ticket = Ticket::new(stored.path.segments().join("/").into_bytes());
+    let ticket = ticket(TicketKind::Path(PathTicket {
+      segments: stored.path.segments().to_vec(),
+    }));
 
     // Create endpoint (empty location = same server)
     let endpoint = FlightEndpoint::new().with_ticket(ticket);
@@ -789,18 +794,35 @@ impl SagittaService {
   ) -> Result<Response<FlightInfo>, Status> {
     let command = SqlEngine::parse_command(&cmd)?;
 
+    if let Some(query) = MetadataQuery::from_command(&command) {
+      debug!(type_url = %command.type_url(), "metadata command");
+      let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
+      let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
+
+      // DoGet runs the command again from the ticket, so it keeps every filter.
+      let ticket = ticket(TicketKind::MetadataCmd(cmd.clone()));
+      let info = FlightInfo::new()
+        .try_with_schema(&schema)
+        .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
+        .with_descriptor(FlightDescriptor::new_cmd(cmd))
+        .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
+        .with_total_records(total_records)
+        .with_total_bytes(-1);
+
+      info!(total_records, "returning metadata info");
+      return Ok(Response::new(info));
+    }
+
     match command {
       Command::CommandStatementQuery(query_cmd) => {
-        debug!(query = %query_cmd.query, "CommandStatementQuery");
+        debug!("CommandStatementQuery");
 
         let result = self
           .sql_engine
           .execute_statement_query_with_context(&query_cmd, ctx)
           .await?;
 
-        // Create ticket with statement handle
-        let ticket_bytes = create_statement_ticket(result.handle);
-        let ticket = Ticket::new(ticket_bytes);
+        let ticket = ticket(TicketKind::Statement(result.handle));
 
         // Create CMD descriptor for the response
         let response_descriptor = FlightDescriptor::new_cmd(cmd);
@@ -815,7 +837,7 @@ impl SagittaService {
           .with_total_records(result.total_records)
           .with_total_bytes(-1);
 
-        info!(query = %query_cmd.query, "returning statement query info");
+        info!("returning statement query info");
 
         Ok(Response::new(info))
       }
@@ -828,9 +850,7 @@ impl SagittaService {
           .execute_prepared_statement_query_with_context(&prepared_cmd, ctx)
           .await?;
 
-        // Create ticket with prepared statement handle
-        let ticket_bytes = create_prepared_statement_ticket(result.handle.clone());
-        let ticket = Ticket::new(ticket_bytes);
+        let ticket = ticket(TicketKind::Prepared(result.handle.clone()));
 
         // Create CMD descriptor for the response
         let response_descriptor = FlightDescriptor::new_cmd(cmd);
@@ -850,353 +870,6 @@ impl SagittaService {
             total_records = result.total_records,
             "returning prepared statement query info"
         );
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetCatalogs(_catalogs_cmd) => {
-        debug!("CommandGetCatalogs");
-
-        let query = MetadataQuery::GetCatalogs;
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning catalogs info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetDbSchemas(schemas_cmd) => {
-        debug!(
-            catalog = ?schemas_cmd.catalog,
-            filter = ?schemas_cmd.db_schema_filter_pattern,
-            "CommandGetDbSchemas"
-        );
-
-        let query = MetadataQuery::GetDbSchemas {
-          catalog: schemas_cmd.catalog.clone(),
-          schema_filter_pattern: schemas_cmd.db_schema_filter_pattern.clone(),
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning db schemas info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetTables(tables_cmd) => {
-        debug!(
-            catalog = ?tables_cmd.catalog,
-            db_schema_filter = ?tables_cmd.db_schema_filter_pattern,
-            table_name_filter = ?tables_cmd.table_name_filter_pattern,
-            table_types = ?tables_cmd.table_types,
-            include_schema = tables_cmd.include_schema,
-            "CommandGetTables"
-        );
-
-        let query = MetadataQuery::GetTables {
-          catalog: tables_cmd.catalog.clone(),
-          db_schema_filter_pattern: tables_cmd.db_schema_filter_pattern.clone(),
-          table_name_filter_pattern: tables_cmd.table_name_filter_pattern.clone(),
-          table_types: tables_cmd.table_types.clone(),
-          include_schema: tables_cmd.include_schema,
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning tables info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetTableTypes(_table_types_cmd) => {
-        debug!("CommandGetTableTypes");
-
-        let query = MetadataQuery::GetTableTypes;
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning table types info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetPrimaryKeys(pk_cmd) => {
-        debug!(table = %pk_cmd.table, "CommandGetPrimaryKeys");
-
-        let query = MetadataQuery::GetPrimaryKeys {
-          catalog: pk_cmd.catalog.clone(),
-          db_schema: pk_cmd.db_schema.clone(),
-          table: pk_cmd.table.clone(),
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning primary keys info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetExportedKeys(ek_cmd) => {
-        debug!(table = %ek_cmd.table, "CommandGetExportedKeys");
-
-        let query = MetadataQuery::GetExportedKeys {
-          catalog: ek_cmd.catalog.clone(),
-          db_schema: ek_cmd.db_schema.clone(),
-          table: ek_cmd.table.clone(),
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning exported keys info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetImportedKeys(ik_cmd) => {
-        debug!(table = %ik_cmd.table, "CommandGetImportedKeys");
-
-        let query = MetadataQuery::GetImportedKeys {
-          catalog: ik_cmd.catalog.clone(),
-          db_schema: ik_cmd.db_schema.clone(),
-          table: ik_cmd.table.clone(),
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning imported keys info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetCrossReference(cr_cmd) => {
-        debug!(
-            pk_table = %cr_cmd.pk_table,
-            fk_table = %cr_cmd.fk_table,
-            "CommandGetCrossReference"
-        );
-
-        let query = MetadataQuery::GetCrossReference {
-          pk_catalog: cr_cmd.pk_catalog.clone(),
-          pk_db_schema: cr_cmd.pk_db_schema.clone(),
-          pk_table: cr_cmd.pk_table.clone(),
-          fk_catalog: cr_cmd.fk_catalog.clone(),
-          fk_db_schema: cr_cmd.fk_db_schema.clone(),
-          fk_table: cr_cmd.fk_table.clone(),
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning cross reference info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetSqlInfo(sql_info_cmd) => {
-        debug!(info_codes = ?sql_info_cmd.info, "CommandGetSqlInfo");
-
-        let query = MetadataQuery::GetSqlInfo {
-          info: sql_info_cmd.info.clone(),
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning sql info");
-
-        Ok(Response::new(info))
-      }
-      Command::CommandGetXdbcTypeInfo(xdbc_cmd) => {
-        debug!(data_type = ?xdbc_cmd.data_type, "CommandGetXdbcTypeInfo");
-
-        let query = MetadataQuery::GetXdbcTypeInfo {
-          data_type: xdbc_cmd.data_type,
-        };
-        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-        // Create ticket with metadata handle
-        let handle = query.to_handle();
-        let ticket_bytes = create_metadata_ticket(handle);
-        let ticket = Ticket::new(ticket_bytes);
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
-        let endpoint = FlightEndpoint::new().with_ticket(ticket);
-
-        let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-
-        let info = FlightInfo::new()
-          .try_with_schema(&schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
-          .with_endpoint(endpoint)
-          .with_total_records(total_records)
-          .with_total_bytes(-1);
-
-        info!(total_records, "returning xdbc type info");
 
         Ok(Response::new(info))
       }
@@ -1289,60 +962,58 @@ impl SagittaService {
     }
   }
 
-  /// Handle do_get for Flight SQL statement queries.
-  async fn do_get_statement_query(
+  /// Stream what a `DoGet` ticket names.
+  async fn do_get_ticket(
     &self,
-    ticket: &TicketStatementQuery,
+    kind: TicketKind,
     ctx: &InterceptContext,
   ) -> Result<BoxedFlightStream<FlightData>, Status> {
-    let handle = &ticket.statement_handle;
-    let handle_str = String::from_utf8_lossy(handle);
-
-    // Check if this is a metadata handle (starts with "meta_")
-    // Metadata queries return materialized results since they're always small
-    if MetadataEngine::is_metadata_handle(handle) {
-      debug!(handle = %handle_str, "getting metadata query data");
-      let query = MetadataQuery::from_handle(handle).ok_or_else(|| {
-        Status::invalid_argument(format!("invalid metadata handle: {handle_str}"))
-      })?;
-      let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
-
-      info!(batch_count = batches.len(), "streaming metadata query data");
-
-      // Create stream of RecordBatch results
-      let batch_stream = futures::stream::iter(batches.into_iter().map(|b| Ok(b.as_ref().clone())));
-
-      // Encode as FlightData stream with schema first
-      let flight_stream = FlightDataEncoderBuilder::new()
-        .with_schema(schema)
-        .build(batch_stream)
-        .map(|result| result.map_err(|e| Status::internal(format!("encoding error: {e}"))));
-
-      return Ok(Box::pin(flight_stream));
-    }
-
-    // For user queries (statement and prepared statement), use streaming
-    // to avoid loading large result sets into memory
-    let (schema, data_stream) = if handle_str.starts_with("ps_") {
-      debug!(handle = %handle_str, "getting prepared statement data stream");
-      self
-        .sql_engine
-        .get_prepared_statement_data_stream_with_context(handle, ctx)
-        .await?
-    } else {
-      debug!(handle = %handle_str, "getting statement query data stream");
-      self
-        .sql_engine
-        .get_statement_query_data_stream_with_context(ticket, ctx)
-        .await?
+    let (schema, stream): (_, BoxedRecordBatchStream) = match kind {
+      TicketKind::Statement(handle) => {
+        debug!("do_get: statement");
+        let ticket = TicketStatementQuery {
+          statement_handle: handle,
+        };
+        let (schema, stream) = self
+          .sql_engine
+          .get_statement_query_data_stream_with_context(&ticket, ctx)
+          .await?;
+        (schema, Box::pin(stream))
+      }
+      TicketKind::Prepared(handle) => {
+        debug!(handle = %String::from_utf8_lossy(&handle), "do_get: prepared statement");
+        let (schema, stream) = self
+          .sql_engine
+          .get_prepared_statement_data_stream_with_context(&handle, ctx)
+          .await?;
+        (schema, Box::pin(stream))
+      }
+      TicketKind::MetadataCmd(cmd) => {
+        let command = SqlEngine::parse_command(&cmd)?;
+        let query = MetadataQuery::from_command(&command)
+          .ok_or_else(|| Status::invalid_argument("invalid ticket"))?;
+        debug!(type_url = %command.type_url(), "do_get: metadata");
+        // Metadata results are small, so they are materialised.
+        let (schema, batches) = self.metadata_engine.execute_metadata_query(&query).await?;
+        let batches = batches.into_iter().map(|b| Ok(b.as_ref().clone()));
+        (schema, Box::pin(futures::stream::iter(batches)))
+      }
+      TicketKind::Path(path) => {
+        let path = DataPath::new(path.segments);
+        debug!(path = %path.display(), "do_get: path");
+        let schema = self.store.get_schema(&path).await.map_err(Status::from)?;
+        let batches = self.store.get_batches(&path).await.map_err(Status::from)?;
+        let batches = batches.map_err(|e| FlightError::ExternalError(Box::new(e)));
+        (schema, Box::pin(batches))
+      }
     };
 
-    info!("streaming query data");
+    info!("streaming data");
 
-    // Encode the streaming data as FlightData stream with schema first
+    // Encode as FlightData with the schema first
     let flight_stream = FlightDataEncoderBuilder::new()
       .with_schema(schema)
-      .build(data_stream)
+      .build(stream)
       .map(|result| result.map_err(|e| Status::internal(format!("encoding error: {e}"))));
 
     Ok(Box::pin(flight_stream))
@@ -1610,39 +1281,10 @@ impl FlightServiceTrait for SagittaService {
       let user = self.authenticate_request(&request)?;
       let ticket = request.into_inner();
 
-      // Try to parse as TicketStatementQuery (Flight SQL)
-      if let Ok(stmt_ticket) = TicketStatementQuery::decode(ticket.ticket.as_ref()) {
-        debug!("do_get: TicketStatementQuery");
-        let ctx = Self::intercept_context(&user);
-        let stream = self.do_get_statement_query(&stmt_ticket, &ctx).await?;
-        return Ok(Response::new(stream));
-      }
-
-      // Fall back to PATH-based ticket (path encoded as "segment1/segment2/...")
-      let path_str = String::from_utf8(ticket.ticket.to_vec())
-        .map_err(|_| Status::invalid_argument("invalid ticket encoding"))?;
-
-      let segments: Vec<String> = path_str.split('/').map(String::from).collect();
-      let path = DataPath::new(segments);
-
-      debug!(path = %path.display(), "do_get");
-
-      // Get schema and batches from store
-      let schema = self.store.get_schema(&path).await.map_err(Status::from)?;
-      let batch_stream = self.store.get_batches(&path).await.map_err(Status::from)?;
-
-      info!(path = %path.display(), "streaming data");
-
-      // Map datafusion errors to flight errors
-      let record_stream = batch_stream.map_err(|e| FlightError::ExternalError(Box::new(e)));
-
-      // Encode as FlightData stream with schema first
-      let flight_stream = FlightDataEncoderBuilder::new()
-        .with_schema(schema)
-        .build(record_stream)
-        .map(|result| result.map_err(|e| Status::internal(format!("encoding error: {e}"))));
-
-      Ok(Response::new(Box::pin(flight_stream)))
+      let kind = decode_ticket(&ticket.ticket)?;
+      let ctx = Self::intercept_context(&user);
+      let stream = self.do_get_ticket(kind, &ctx).await?;
+      Ok(Response::new(stream))
     }
     .await;
     crate::rpc_metrics::record_rpc("do_get", start, result.is_ok());
@@ -2075,6 +1717,13 @@ mod tests {
   use super::*;
   use arrow_flight::BasicAuth;
   use prost::Message;
+
+  /// The ticket that streams the dataset at `segments`.
+  fn path_ticket(segments: &[&str]) -> Ticket {
+    ticket(TicketKind::Path(PathTicket {
+      segments: segments.iter().map(|s| s.to_string()).collect(),
+    }))
+  }
 
   fn encode_basic_auth(username: &str, password: &str) -> bytes::Bytes {
     let auth = BasicAuth {
@@ -2803,7 +2452,7 @@ mod tests {
     let (service, _, token) = service_with_auth(store).await;
 
     // Create ticket from path
-    let ticket = Ticket::new("test/integers".as_bytes().to_vec());
+    let ticket = path_ticket(&["test", "integers"]);
     let response = service.do_get(token_request(ticket, &token)).await.unwrap();
     let stream = response.into_inner();
 
@@ -2828,7 +2477,7 @@ mod tests {
     let store = Arc::new(MemoryStore::with_test_fixtures());
     let (service, _, token) = service_with_auth(store).await;
 
-    let ticket = Ticket::new("test/integers".as_bytes().to_vec());
+    let ticket = path_ticket(&["test", "integers"]);
     let response = service.do_get(token_request(ticket, &token)).await.unwrap();
     let mut stream = response.into_inner();
 
@@ -2850,7 +2499,7 @@ mod tests {
     let store = Arc::new(MemoryStore::with_test_fixtures());
     let (service, _, token) = service_with_auth(store).await;
 
-    let ticket = Ticket::new("test/empty".as_bytes().to_vec());
+    let ticket = path_ticket(&["test", "empty"]);
     let response = service.do_get(token_request(ticket, &token)).await.unwrap();
     let stream = response.into_inner();
 
@@ -2872,7 +2521,7 @@ mod tests {
     let store = Arc::new(MemoryStore::with_test_fixtures());
     let (service, _, token) = service_with_auth(store).await;
 
-    let ticket = Ticket::new("nonexistent/path".as_bytes().to_vec());
+    let ticket = path_ticket(&["nonexistent", "path"]);
     let result = service.do_get(token_request(ticket, &token)).await;
 
     // Should return error before stream creation
@@ -2880,6 +2529,106 @@ mod tests {
       Ok(_) => panic!("expected NotFound error"),
       Err(status) => assert_eq!(status.code(), tonic::Code::NotFound),
     }
+  }
+
+  /// DoGet `ticket` and count the rows it streams.
+  async fn do_get_rows(
+    service: &SagittaService,
+    ticket: Ticket,
+    token: &crate::AuthToken,
+  ) -> Result<usize, Status> {
+    use arrow_flight::decode::FlightRecordBatchStream;
+    use arrow_flight::error::FlightError;
+
+    let stream = service
+      .do_get(token_request(ticket, token))
+      .await?
+      .into_inner();
+    let stream = stream.map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
+    let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(stream)
+      .try_collect()
+      .await
+      .map_err(|e| Status::internal(e.to_string()))?;
+    Ok(batches.iter().map(|b| b.num_rows()).sum())
+  }
+
+  #[tokio::test]
+  async fn test_datasets_whose_names_decode_as_protobuf_stream_through_their_ticket() {
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema};
+
+    let store = Arc::new(crate::MemoryStore::new());
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+    )
+    .unwrap();
+    // Old routing: a raw path ticket for either of these decoded as an empty
+    // TicketStatementQuery and ran as SQL. Path tickets now travel in the
+    // envelope, dispatched by kind.
+    let paths = [vec!["users"], vec!["x", "hp"]];
+    for path in &paths {
+      store
+        .put(
+          DataPath::from(path.clone()),
+          schema.clone(),
+          vec![batch.clone()],
+        )
+        .await
+        .unwrap();
+    }
+    let (service, _, token) = service_with_auth(store).await;
+
+    for path in paths {
+      let segments = path.iter().map(|s| s.to_string()).collect();
+      let info = service
+        .get_flight_info(token_request(FlightDescriptor::new_path(segments), &token))
+        .await
+        .unwrap()
+        .into_inner();
+      let ticket = info.endpoint[0].ticket.clone().unwrap();
+      let rows = do_get_rows(&service, ticket, &token).await.unwrap();
+      assert_eq!(rows, 3, "{path:?}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_do_get_refuses_bytes_that_are_not_a_ticket() {
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    for raw in ["test/integers", "users", "SELECT 1"] {
+      let err = do_get_rows(&service, Ticket::new(raw.as_bytes().to_vec()), &token)
+        .await
+        .unwrap_err();
+      assert_eq!(err.code(), tonic::Code::InvalidArgument, "{raw}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_metadata_ticket_keeps_the_commands_filters() {
+    use arrow_flight::sql::{CommandGetSqlInfo, ProstMessageExt, SqlInfo};
+
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    let mut rows = Vec::new();
+    for info in [vec![], vec![SqlInfo::FlightSqlServerName as u32]] {
+      let cmd = CommandGetSqlInfo { info };
+      let descriptor = FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
+      let info = service
+        .get_flight_info(token_request(descriptor, &token))
+        .await
+        .unwrap()
+        .into_inner();
+      let ticket = info.endpoint[0].ticket.clone().unwrap();
+      let streamed = do_get_rows(&service, ticket, &token).await.unwrap();
+      assert_eq!(streamed as i64, info.total_records);
+      rows.push(streamed);
+    }
+    assert_eq!(rows[1], 1);
+    assert!(rows[0] > rows[1]);
   }
 
   struct EchoIngestStore {
@@ -3414,7 +3163,7 @@ mod tests {
       .unwrap();
 
     // Get data back
-    let ticket = Ticket::new("roundtrip".as_bytes().to_vec());
+    let ticket = path_ticket(&["roundtrip"]);
     let response = service.do_get(token_request(ticket, &token)).await.unwrap();
     let stream = response
       .into_inner()
@@ -4484,7 +4233,7 @@ mod tests {
     handle: &bytes::Bytes,
     token: &crate::AuthToken,
   ) -> Result<usize, Status> {
-    let ticket = Ticket::new(create_prepared_statement_ticket(handle.clone()));
+    let ticket = ticket(TicketKind::Prepared(handle.clone()));
     let response = service.do_get(token_request(ticket, token)).await?;
     let frames: Vec<FlightData> = response.into_inner().try_collect().await?;
     Ok(frames.len())
