@@ -160,4 +160,21 @@ mod tests {
     };
     assert!(decode_ticket(&any.encode_to_vec()).is_err());
   }
+
+  #[test]
+  fn test_non_ascii_and_truncated_bytes_are_refused_without_panic() {
+    let valid = ticket(TicketKind::Statement(Bytes::from_static(&[7; 16])));
+    for len in 0..valid.ticket.len() {
+      assert!(decode_ticket(&valid.ticket[..len]).is_err(), "prefix {len}");
+    }
+    let samples: [Vec<u8>; 4] = [
+      "é".repeat(16).into_bytes(),
+      "abcdefghijklmnoé/users".as_bytes().to_vec(),
+      vec![0xff; 40],
+      vec![0x0a, 0xff, 0xfe, 0xc3, 0x28],
+    ];
+    for bytes in &samples {
+      assert!(decode_ticket(bytes).is_err(), "{bytes:?}");
+    }
+  }
 }
