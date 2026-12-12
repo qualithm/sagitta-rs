@@ -132,6 +132,17 @@ impl From<SqlError> for tonic::Status {
   }
 }
 
+/// The store path a SQL table name names, refusing a segment
+/// [`DataPath::try_new`] refuses.
+fn checked_path(segments: Vec<String>) -> SqlResult<DataPath> {
+  DataPath::try_new(segments).map_err(|e| match e {
+    crate::Error::InvalidRequest(msg) => {
+      SqlError::InvalidCommand(format!("invalid table name: {msg}"))
+    }
+    other => SqlError::Internal(other.to_string()),
+  })
+}
+
 /// Result of executing a SQL query via `CommandStatementQuery`.
 #[derive(Debug)]
 pub struct QueryResult {
@@ -613,13 +624,13 @@ impl SqlEngine {
   ///
   /// Returns the qualified name: `schema.table` or just `table` for default schema.
   #[allow(dead_code)]
-  fn path_to_table_name(&self, path: &DataPath) -> String {
+  fn path_to_table_name(&self, path: &DataPath) -> Option<String> {
     let (_, schema, table) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema);
+      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)?;
     if schema == self.default_schema {
-      table
+      Some(table)
     } else {
-      format!("{schema}.{table}")
+      Some(format!("{schema}.{table}"))
     }
   }
 
@@ -860,7 +871,7 @@ impl SqlEngine {
       self.add_pending_operation(txn_id, query, &path, record_count, ctx)?;
       info!(
           query = %query,
-          path = %path.display(),
+          path = %path,
           record_count,
           transaction_id = %String::from_utf8_lossy(txn_id),
           "update buffered in transaction"
@@ -868,7 +879,7 @@ impl SqlEngine {
     } else {
       info!(
           query = %query,
-          path = %path.display(),
+          path = %path,
           record_count,
           "update executed (auto-commit)"
       );
@@ -990,7 +1001,7 @@ impl SqlEngine {
             }
 
             info!(
-                path = %path.display(),
+                path = %path,
                 record_count,
                 "INSERT executed via DataFusion"
             );
@@ -1021,7 +1032,7 @@ impl SqlEngine {
             self.register_table_in_catalog(&path).await;
 
             info!(
-                path = %path.display(),
+                path = %path,
                 record_count,
                 "CTAS executed via DataFusion"
             );
@@ -1033,12 +1044,12 @@ impl SqlEngine {
               .store
               .get(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.display()))?;
+              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
             let schema = self
               .store
               .get_schema(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.display()))?;
+              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
 
             let has_filter = self.plan_has_filter(input);
 
@@ -1090,7 +1101,7 @@ impl SqlEngine {
             };
 
             info!(
-                path = %path.display(),
+                path = %path,
                 record_count,
                 "UPDATE executed via DataFusion"
             );
@@ -1102,12 +1113,12 @@ impl SqlEngine {
               .store
               .get(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.display()))?;
+              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
             let schema = self
               .store
               .get_schema(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.display()))?;
+              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
             let old_count = info.total_records as i64;
 
             let has_filter = self.plan_has_filter(input);
@@ -1121,7 +1132,7 @@ impl SqlEngine {
                 .map_err(|e| SqlError::Internal(e.to_string()))?;
 
               info!(
-                  path = %path.display(),
+                  path = %path,
                   record_count = old_count,
                   "DELETE (all rows) executed via DataFusion"
               );
@@ -1137,7 +1148,7 @@ impl SqlEngine {
               .ok_or_else(|| {
                 SqlError::Internal("could not extract WHERE clause from DELETE plan".to_string())
               })?;
-            let qualified = self.qualified_table_sql(&path);
+            let qualified = self.qualified_table_sql(&path)?;
 
             // A row whose predicate is NULL does not match, so it survives.
             let surviving_query =
@@ -1162,7 +1173,7 @@ impl SqlEngine {
               .map_err(|e| SqlError::Internal(e.to_string()))?;
 
             info!(
-                path = %path.display(),
+                path = %path,
                 record_count = deleted_count,
                 "DELETE executed via DataFusion"
             );
@@ -1174,7 +1185,7 @@ impl SqlEngine {
               .store
               .get(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.display()))?;
+              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
             let old_count = info.total_records as i64;
 
             self
@@ -1184,7 +1195,7 @@ impl SqlEngine {
               .map_err(|e| SqlError::Internal(e.to_string()))?;
 
             info!(
-                path = %path.display(),
+                path = %path,
                 record_count = old_count,
                 "TRUNCATE executed via DataFusion"
             );
@@ -1217,13 +1228,13 @@ impl SqlEngine {
         {
           if create.if_not_exists {
             info!(
-                path = %path.display(),
+                path = %path,
                 "CREATE TABLE IF NOT EXISTS: table already exists, skipping"
             );
             return Ok((path, 0));
           }
           if !create.or_replace {
-            return Err(SqlError::TableAlreadyExists(path.display()));
+            return Err(SqlError::TableAlreadyExists(path.to_string()));
           }
           // Remove existing table for OR REPLACE
           self
@@ -1261,7 +1272,7 @@ impl SqlEngine {
         self.register_table_in_catalog(&path).await;
 
         info!(
-            path = %path.display(),
+            path = %path,
             record_count,
             "CREATE TABLE executed"
         );
@@ -1281,12 +1292,12 @@ impl SqlEngine {
         {
           if *if_exists {
             info!(
-                path = %path.display(),
+                path = %path,
                 "DROP TABLE IF EXISTS: table does not exist, skipping"
             );
             return Ok((path, 0));
           }
-          return Err(SqlError::TableNotFound(path.display()));
+          return Err(SqlError::TableNotFound(path.to_string()));
         }
 
         // Remove the table
@@ -1298,7 +1309,7 @@ impl SqlEngine {
 
         self.deregister_table_from_catalog(&path);
 
-        info!(path = %path.display(), "DROP TABLE executed");
+        info!(path = %path, "DROP TABLE executed");
 
         Ok((path, 0))
       }
@@ -1437,8 +1448,11 @@ impl SqlEngine {
   /// Used after CREATE TABLE or ALTER TABLE to make the new table visible
   /// to queries without rebuilding the entire catalog.
   async fn register_table_in_catalog(&self, path: &DataPath) {
-    let (_, schema_name, table_name) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema);
+    let Some((_, schema_name, table_name)) =
+      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)
+    else {
+      return;
+    };
     let table_ref = TableReference::Partial {
       schema: schema_name.into(),
       table: table_name.into(),
@@ -1453,8 +1467,11 @@ impl SqlEngine {
   ///
   /// Used after DROP TABLE.
   fn deregister_table_from_catalog(&self, path: &DataPath) {
-    let (_, schema_name, table_name) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema);
+    let Some((_, schema_name, table_name)) =
+      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)
+    else {
+      return;
+    };
     let table_ref = TableReference::Partial {
       schema: schema_name.into(),
       table: table_name.into(),
@@ -1489,17 +1506,22 @@ impl SqlEngine {
       } => vec![catalog.to_string(), schema.to_string(), table.to_string()],
     };
 
-    Ok(DataPath::new(segments))
+    checked_path(segments)
   }
 
   /// Build a SQL-safe qualified table name from a DataPath.
-  fn qualified_table_sql(&self, path: &DataPath) -> String {
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::TableNotFound`] for a path with no SQL table.
+  fn qualified_table_sql(&self, path: &DataPath) -> SqlResult<String> {
     let (_, schema, table) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema);
+      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)
+        .ok_or_else(|| SqlError::TableNotFound(path.to_string()))?;
     if schema == self.default_schema {
-      format!("\"{}\".\"{}\"", self.default_schema, table)
+      Ok(format!("\"{}\".\"{}\"", self.default_schema, table))
     } else {
-      format!("\"{}\".\"{}\"", schema, table)
+      Ok(format!("\"{}\".\"{}\"", schema, table))
     }
   }
 
@@ -1629,7 +1651,7 @@ impl SqlEngine {
       .store
       .get_schema(&path)
       .await
-      .map_err(|_| SqlError::TableNotFound(path.display()))?;
+      .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
 
     // Get current batches
     let current_batches: Vec<Arc<RecordBatch>> = {
@@ -1673,7 +1695,7 @@ impl SqlEngine {
 
     self.register_table_in_catalog(&path).await;
 
-    info!(path = %path.display(), "ALTER TABLE executed");
+    info!(path = %path, "ALTER TABLE executed");
 
     Ok((path, 0))
   }
@@ -1988,15 +2010,15 @@ impl SqlEngine {
       .store
       .get_schema(&target_path)
       .await
-      .map_err(|_| SqlError::TableNotFound(target_path.display()))?;
+      .map_err(|_| SqlError::TableNotFound(target_path.to_string()))?;
     self
       .store
       .get_schema(&source_path)
       .await
-      .map_err(|_| SqlError::TableNotFound(source_path.display()))?;
+      .map_err(|_| SqlError::TableNotFound(source_path.to_string()))?;
 
-    let target_sql = self.qualified_table_sql(&target_path);
-    let source_sql = self.qualified_table_sql(&source_path);
+    let target_sql = self.qualified_table_sql(&target_path)?;
+    let source_sql = self.qualified_table_sql(&source_path)?;
     let t_alias = target_alias.unwrap_or("_t");
     let s_alias = source_alias.unwrap_or("_s");
 
@@ -2152,7 +2174,7 @@ impl SqlEngine {
       .map_err(|e| SqlError::Internal(e.to_string()))?;
 
     info!(
-        target = %target_path.display(),
+        target = %target_path,
         record_count = affected_count,
         "MERGE executed"
     );
@@ -2184,8 +2206,8 @@ impl SqlEngine {
       .store
       .get_schema(&path)
       .await
-      .map_err(|_| SqlError::TableNotFound(path.display()))?;
-    let target_qualified = self.qualified_table_sql(&path);
+      .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
+    let target_qualified = self.qualified_table_sql(&path)?;
 
     // Parse column list from the original query (after table name)
     let rest = &original[into_pos + 6 + table_end..];
@@ -2390,7 +2412,7 @@ impl SqlEngine {
       .map_err(|e| SqlError::Internal(e.to_string()))?;
 
     info!(
-        path = %path.display(),
+        path = %path,
         record_count = affected_count,
         "UPSERT executed"
     );
@@ -2555,7 +2577,7 @@ impl SqlEngine {
       return Err(SqlError::SyntaxError("invalid table name".to_string()));
     }
 
-    Ok(DataPath::new(segments))
+    checked_path(segments)
   }
 
   /// Parse a simple SELECT query to extract table path.
@@ -2724,7 +2746,7 @@ impl SqlEngine {
         .store
         .get_schema(&path)
         .await
-        .map_err(|_| SqlError::TableNotFound(path.display()))?;
+        .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
 
       let params = self.extract_parameter_schema(query);
       (None, params)
@@ -3079,7 +3101,7 @@ impl SqlEngine {
 
     info!(
         handle = %String::from_utf8_lossy(handle),
-        path = %path.display(),
+        path = %path,
         record_count,
         "prepared statement update executed"
     );
@@ -3476,21 +3498,21 @@ impl SqlEngine {
             query,
             record_count,
           } => {
-            debug!(path = %path.display(), query = %query, record_count, "committing INSERT");
+            debug!(path = %path, query = %query, record_count, "committing INSERT");
           }
           PendingOperation::Update {
             path,
             query,
             record_count,
           } => {
-            debug!(path = %path.display(), query = %query, record_count, "committing UPDATE");
+            debug!(path = %path, query = %query, record_count, "committing UPDATE");
           }
           PendingOperation::Delete {
             path,
             query,
             record_count,
           } => {
-            debug!(path = %path.display(), query = %query, record_count, "committing DELETE");
+            debug!(path = %path, query = %query, record_count, "committing DELETE");
           }
         }
       }
@@ -6771,6 +6793,81 @@ mod tests {
     // Verify the table was created
     let path = DataPath::new(vec!["new_table".to_string()]);
     assert!(store.contains(&path).await.unwrap());
+  }
+
+  #[tokio::test]
+  async fn test_sql_refuses_invalid_table_name_segments() {
+    let store = create_test_store().await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let before = store.list(None).await.unwrap().len();
+
+    for name in [
+      "\"a/b\"",
+      "\"..\"",
+      "\".\"",
+      "\"a\\b\"",
+      "\"a\u{202e}b\"",
+      "\"a\u{1}b\"",
+      "myschema.\"..\"",
+    ] {
+      for query in [
+        format!("CREATE TABLE {name} AS SELECT 1 as id"),
+        format!("CREATE TABLE {name} (id INT)"),
+      ] {
+        let cmd = CommandStatementUpdate {
+          query: query.clone(),
+          transaction_id: None,
+        };
+        match engine.execute_statement_update(&cmd).await {
+          Err(SqlError::InvalidCommand(msg)) => {
+            assert!(msg.contains("invalid table name"), "{query}: {msg}")
+          }
+          other => panic!("{query}: expected InvalidCommand, got {other:?}"),
+        }
+      }
+      // A name that cannot be created names no table to write to or drop.
+      for query in [
+        format!("INSERT INTO {name} VALUES (1)"),
+        format!("DROP TABLE {name}"),
+      ] {
+        let cmd = CommandStatementUpdate {
+          query: query.clone(),
+          transaction_id: None,
+        };
+        match engine.execute_statement_update(&cmd).await {
+          Err(SqlError::InvalidCommand(_) | SqlError::TableNotFound(_)) => {}
+          other => panic!("{query}: expected a refusal, got {other:?}"),
+        }
+      }
+    }
+
+    // An empty quoted identifier is refused, by the parser or the path check.
+    let cmd = CommandStatementUpdate {
+      query: "CREATE TABLE \"\" AS SELECT 1 as id".to_string(),
+      transaction_id: None,
+    };
+    assert!(engine.execute_statement_update(&cmd).await.is_err());
+
+    assert_eq!(store.list(None).await.unwrap().len(), before);
+  }
+
+  #[tokio::test]
+  async fn test_parse_table_name_refuses_invalid_segments() {
+    let store = create_test_store().await;
+    let engine = SqlEngine::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    for name in ["s.a/b", "s.a\\b", "s.a\u{200b}b", "s.a\u{7}b"] {
+      assert!(
+        matches!(
+          engine.parse_table_name(name),
+          Err(SqlError::InvalidCommand(_))
+        ),
+        "{name:?}"
+      );
+    }
+    assert_eq!(
+      engine.parse_table_name("s.t").unwrap().segments(),
+      &["s".to_string(), "t".to_string()]
+    );
   }
 
   #[tokio::test]

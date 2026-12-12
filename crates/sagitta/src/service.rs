@@ -437,10 +437,10 @@ impl SagittaService {
       .ok_or_else(|| Status::invalid_argument("first message must contain descriptor"))?;
 
     let path = descriptor
-      .to_data_path()
+      .to_data_path()?
       .ok_or_else(|| Status::invalid_argument("only PATH descriptors are supported"))?;
 
-    debug!(path = %path.display(), "do_exchange");
+    debug!(path = %path, "do_exchange");
 
     // Check exchange mode based on path
     let segments = path.segments();
@@ -455,7 +455,7 @@ impl SagittaService {
     match mode {
       "echo" => {
         // Echo mode: decode incoming data and return it back
-        info!(path = %path.display(), "echo exchange");
+        info!(path = %path, "echo exchange");
 
         // Reconstruct stream with first message prepended
         let first_stream = futures::stream::once(async { Ok(first) });
@@ -485,7 +485,7 @@ impl SagittaService {
           .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
         info!(
-            path = %path.display(),
+            path = %path,
             batch_count = batches.len(),
             "echoing data"
         );
@@ -515,7 +515,7 @@ impl SagittaService {
           ));
         };
 
-        info!(path = %path.display(), data_path = %data_path.display(), "store exchange");
+        info!(path = %path, data_path = %data_path, "store exchange");
 
         // Reconstruct stream with first message prepended
         let first_stream = futures::stream::once(async { Ok(first) });
@@ -550,7 +550,7 @@ impl SagittaService {
           .map_err(Status::from)?;
 
         info!(
-            data_path = %data_path.display(),
+            data_path = %data_path,
             total_records,
             "store exchange: data written"
         );
@@ -621,10 +621,10 @@ impl SagittaService {
     }
 
     let path = descriptor
-      .to_data_path()
+      .to_data_path()?
       .ok_or_else(|| Status::invalid_argument("descriptor must be PATH or CMD type"))?;
 
-    debug!(path = %path.display(), "do_put");
+    debug!(path = %path, "do_put");
 
     // Capture the first message's app_metadata to forward to the store as
     // opaque request metadata before the message is consumed by the decoder.
@@ -665,7 +665,7 @@ impl SagittaService {
     if batches.is_empty() {
       return Err(Status::invalid_argument(format!(
         "do_put stream for {} contained a schema but no record batches; refusing a zero-row ingest",
-        path.display()
+        path
       )));
     }
 
@@ -681,7 +681,7 @@ impl SagittaService {
       .map_err(Status::from)?;
 
     info!(
-        path = %path.display(),
+        path = %path,
         batch_count,
         total_records,
         "ingested dataset"
@@ -999,8 +999,8 @@ impl SagittaService {
         (schema, Box::pin(futures::stream::iter(batches)))
       }
       TicketKind::Path(path) => {
-        let path = DataPath::new(path.segments);
-        debug!(path = %path.display(), "do_get: path");
+        let path = DataPath::try_new(path.segments)?;
+        debug!(path = %path, "do_get: path");
         let schema = self.store.get_schema(&path).await.map_err(Status::from)?;
         let batches = self.store.get_batches(&path).await.map_err(Status::from)?;
         let batches = batches.map_err(|e| FlightError::ExternalError(Box::new(e)));
@@ -1143,7 +1143,7 @@ impl FlightServiceTrait for SagittaService {
           stored_datasets
             .into_iter()
             .filter(|f| {
-              let path_str = f.path.display();
+              let path_str = f.path.to_string();
               path_str.starts_with(filter) || path_str.contains(filter)
             })
             .collect()
@@ -1185,17 +1185,17 @@ impl FlightServiceTrait for SagittaService {
 
       // Handle PATH descriptors (regular datasets)
       let path = descriptor
-        .to_data_path()
+        .to_data_path()?
         .ok_or_else(|| Status::invalid_argument("descriptor must have path or cmd"))?;
 
-      debug!(path = %path.display(), "get_flight_info");
+      debug!(path = %path, "get_flight_info");
 
       // Look up dataset in store
       let stored = self.store.get(&path).await.map_err(Status::from)?;
 
       let info = self.dataset_to_info(stored)?;
 
-      info!(path = %path.display(), "returning dataset info");
+      info!(path = %path, "returning dataset info");
 
       Ok(Response::new(info))
     }
@@ -1221,10 +1221,10 @@ impl FlightServiceTrait for SagittaService {
     } else {
       // Handle PATH descriptors (regular datasets)
       let path = descriptor
-        .to_data_path()
+        .to_data_path()?
         .ok_or_else(|| Status::invalid_argument("descriptor must have path or cmd"))?;
 
-      debug!(path = %path.display(), "poll_flight_info");
+      debug!(path = %path, "poll_flight_info");
 
       let stored = self.store.get(&path).await.map_err(Status::from)?;
       self.dataset_to_info(stored)?
@@ -1251,10 +1251,10 @@ impl FlightServiceTrait for SagittaService {
 
     // Extract path from descriptor
     let path = descriptor
-      .to_data_path()
+      .to_data_path()?
       .ok_or_else(|| Status::invalid_argument("only PATH descriptors are supported"))?;
 
-    debug!(path = %path.display(), "get_schema");
+    debug!(path = %path, "get_schema");
 
     // Look up schema in store
     let schema = self.store.get_schema(&path).await.map_err(Status::from)?;
@@ -1268,7 +1268,7 @@ impl FlightServiceTrait for SagittaService {
         Status::internal(format!("failed to encode schema: {e}"))
       })?;
 
-    info!(path = %path.display(), "returning schema");
+    info!(path = %path, "returning schema");
 
     Ok(Response::new(result))
   }
@@ -2359,6 +2359,208 @@ mod tests {
     assert_eq!(status.code(), tonic::Code::NotFound);
   }
 
+  /// Segments every client-sent path is refused for, one per rule.
+  const INVALID_PATH_SEGMENTS: &[&str] = &[
+    "",
+    ".",
+    "..",
+    "sales/2024",
+    "a\\b",
+    "a\0b",
+    "a\nb",
+    "\u{202e}b",
+    "a\u{200b}b",
+  ];
+
+  /// A descriptor whose second segment is `bad`.
+  fn bad_descriptor(bad: &str) -> FlightDescriptor {
+    FlightDescriptor::new_path(vec!["test".to_string(), bad.to_string()])
+  }
+
+  #[tokio::test]
+  async fn test_get_flight_info_refuses_invalid_segments() {
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    for bad in INVALID_PATH_SEGMENTS {
+      let status = service
+        .get_flight_info(token_request(bad_descriptor(bad), &token))
+        .await
+        .unwrap_err();
+      assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
+      assert!(
+        status.message().contains("path segment 1"),
+        "{bad:?}: {status}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_poll_flight_info_and_get_schema_refuse_invalid_segments() {
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    for bad in INVALID_PATH_SEGMENTS {
+      let status = service
+        .poll_flight_info(token_request(bad_descriptor(bad), &token))
+        .await
+        .unwrap_err();
+      assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
+      let status = service
+        .get_schema(token_request(bad_descriptor(bad), &token))
+        .await
+        .unwrap_err();
+      assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_do_put_refuses_invalid_segments() {
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::StreamExt;
+
+    let store = Arc::new(crate::MemoryStore::new());
+    let service = SagittaService::new(store.clone()).await;
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+
+    for bad in INVALID_PATH_SEGMENTS {
+      let batch = arrow_array::RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![1]))],
+      )
+      .unwrap();
+      let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+        .with_schema(schema.clone())
+        .with_flight_descriptor(Some(bad_descriptor(bad)))
+        .build(futures::stream::once(async move { Ok(batch) }))
+        .map(|r| r.unwrap())
+        .collect()
+        .await;
+      let status = service
+        .do_put_inner(
+          futures::stream::iter(flight_data.into_iter().map(Ok)),
+          &InterceptContext::default(),
+        )
+        .await
+        .unwrap_err();
+      assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
+      assert!(
+        status.message().contains("path segment 1"),
+        "{bad:?}: {status}"
+      );
+    }
+    assert!(store.list(None).await.unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn test_do_get_refuses_path_tickets_with_invalid_segments() {
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    for bad in INVALID_PATH_SEGMENTS {
+      let status = match service
+        .do_get(token_request(path_ticket(&["test", bad]), &token))
+        .await
+      {
+        Ok(_) => panic!("{bad:?}: a ticket with an invalid segment was served"),
+        Err(status) => status,
+      };
+      assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
+      assert!(
+        status.message().contains("path segment 1"),
+        "{bad:?}: {status}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_do_exchange_refuses_invalid_segments() {
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::StreamExt;
+
+    let store = Arc::new(crate::MemoryStore::new());
+    let service = SagittaService::new(store.clone()).await;
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+
+    for bad in INVALID_PATH_SEGMENTS {
+      let descriptor = FlightDescriptor::new_path(vec![
+        "exchange".to_string(),
+        "store".to_string(),
+        bad.to_string(),
+      ]);
+      let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+        .with_schema(schema.clone())
+        .with_flight_descriptor(Some(descriptor))
+        .build(futures::stream::empty::<
+          Result<arrow_array::RecordBatch, FlightError>,
+        >())
+        .map(|r| r.unwrap())
+        .collect()
+        .await;
+      let status = service
+        .do_exchange_inner(futures::stream::iter(flight_data.into_iter().map(Ok)))
+        .await
+        .unwrap_err();
+      assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
+      assert!(
+        status.message().contains("path segment 2"),
+        "{bad:?}: {status}"
+      );
+    }
+    assert!(store.list(None).await.unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn test_slash_segment_cannot_reach_the_split_dataset() {
+    // `["sales/2024"]` would once share the `sales/2024` path ticket of
+    // `["sales", "2024"]`; it is refused instead of resolving to it.
+    let store = Arc::new(crate::MemoryStore::new());
+    let schema = Arc::new(arrow_schema::Schema::empty());
+    store
+      .put(DataPath::from(vec!["sales", "2024"]), schema, vec![])
+      .await
+      .unwrap();
+    let (service, _, token) = service_with_auth(store).await;
+
+    let descriptor = FlightDescriptor::new_path(vec!["sales/2024".to_string()]);
+    let status = service
+      .get_flight_info(token_request(descriptor, &token))
+      .await
+      .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    let status = match service
+      .do_get(token_request(path_ticket(&["sales/2024"]), &token))
+      .await
+    {
+      Ok(_) => panic!("a crafted ticket with a '/' segment was served"),
+      Err(status) => status,
+    };
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+  }
+
+  #[tokio::test]
+  async fn test_path_ticket_carries_segments_as_a_list() {
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    let descriptor = FlightDescriptor::new_path(vec!["test".to_string(), "integers".to_string()]);
+    let info = service
+      .get_flight_info(token_request(descriptor, &token))
+      .await
+      .unwrap()
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.as_ref().unwrap();
+    assert_eq!(
+      decode_ticket(&ticket.ticket).unwrap(),
+      TicketKind::Path(PathTicket {
+        segments: vec!["test".to_string(), "integers".to_string()],
+      })
+    );
+  }
+
   #[tokio::test]
   async fn test_get_flight_info_cmd_not_supported() {
     use crate::MemoryStore;
@@ -2894,7 +3096,7 @@ mod tests {
       if principal == self.refused {
         return Err(crate::Error::PermissionDenied(format!(
           "`{principal}` lacks `write:{}`",
-          path.display()
+          path
         )));
       }
       self
