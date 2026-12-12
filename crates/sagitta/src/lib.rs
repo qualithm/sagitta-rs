@@ -17,6 +17,7 @@ mod server;
 mod service;
 mod sql;
 mod statement_cache;
+mod statement_log;
 mod store;
 mod ticket;
 mod tls_reload;
