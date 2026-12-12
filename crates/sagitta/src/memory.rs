@@ -521,7 +521,7 @@ impl Store for MemoryStore {
 
     let entry = datasets
       .get(path)
-      .ok_or_else(|| Error::NotFound(path.display()))?;
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
     Ok(Dataset {
       path: path.clone(),
@@ -542,7 +542,7 @@ impl Store for MemoryStore {
 
     let entry = datasets
       .get(path)
-      .ok_or_else(|| Error::NotFound(path.display()))?;
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
     Ok(entry.schema.clone())
   }
@@ -556,7 +556,7 @@ impl Store for MemoryStore {
 
       let entry = datasets
         .get(path)
-        .ok_or_else(|| Error::NotFound(path.display()))?;
+        .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
       (entry.schema.clone(), entry.batches.clone())
     };
@@ -581,7 +581,7 @@ impl Store for MemoryStore {
 
     let entry = datasets
       .get_mut(path)
-      .ok_or_else(|| Error::NotFound(path.display()))?;
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
     for batch in batches {
       entry.batches.push(Arc::new(batch));
@@ -598,7 +598,7 @@ impl Store for MemoryStore {
 
     let entry = datasets
       .get_mut(path)
-      .ok_or_else(|| Error::NotFound(path.display()))?;
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
     entry.batches.clear();
 
@@ -613,7 +613,7 @@ impl Store for MemoryStore {
 
     let entry = datasets
       .get_mut(path)
-      .ok_or_else(|| Error::NotFound(path.display()))?;
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
     entry.schema = schema;
 
@@ -637,7 +637,7 @@ impl Store for MemoryStore {
 
     datasets
       .remove(path)
-      .ok_or_else(|| Error::NotFound(path.display()))?;
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
     Ok(())
   }
@@ -651,7 +651,7 @@ impl Store for MemoryStore {
 
       let entry = datasets
         .get(src)
-        .ok_or_else(|| Error::NotFound(src.display()))?;
+        .ok_or_else(|| Error::NotFound(src.to_string()))?;
 
       (entry.schema.clone(), entry.batches.clone())
     };
@@ -674,7 +674,7 @@ impl Store for MemoryStore {
 
     let entry = datasets
       .remove(src)
-      .ok_or_else(|| Error::NotFound(src.display()))?;
+      .ok_or_else(|| Error::NotFound(src.to_string()))?;
 
     datasets.insert(dst, entry);
 

@@ -474,12 +474,15 @@ impl MetadataEngine {
     // Add schemas from table paths
     if let Ok(datasets) = self.store.list(None).await {
       for dataset in &datasets {
-        let (_, schema_name, _) = crate::catalog::StoreCatalog::path_to_catalog_schema_table(
-          &dataset.path,
-          &self.catalog_name,
-          &self.default_schema,
-        );
-        schema_set.insert(schema_name);
+        if let Some((_, schema_name, _)) =
+          crate::catalog::StoreCatalog::path_to_catalog_schema_table(
+            &dataset.path,
+            &self.catalog_name,
+            &self.default_schema,
+          )
+        {
+          schema_set.insert(schema_name);
+        }
       }
     }
 
@@ -558,11 +561,13 @@ impl MetadataEngine {
     let mut table_schemas: Vec<Vec<u8>> = Vec::new();
 
     for dataset in &datasets {
-      let (cat, schema, table) = StoreCatalog::path_to_catalog_schema_table(
+      let Some((cat, schema, table)) = StoreCatalog::path_to_catalog_schema_table(
         &dataset.path,
         &self.catalog_name,
         &self.default_schema,
-      );
+      ) else {
+        continue;
+      };
       catalog_names.push(Some(cat));
       schema_names.push(Some(schema));
       table_names.push(table);
