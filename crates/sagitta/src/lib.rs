@@ -17,12 +17,16 @@ mod server;
 mod service;
 mod sql;
 mod statement_cache;
+mod statement_log;
 mod store;
 mod ticket;
 mod tls_reload;
 mod types;
 
-pub use auth::{AccessLevel, AuthToken, InMemoryUserStore, User, UserStore};
+pub use auth::{
+  AccessLevel, AuthToken, InMemoryUserStore, TEST_ADMIN_PASSWORD_ENV, TEST_READER_PASSWORD_ENV,
+  User, UserStore,
+};
 pub use config::{Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig};
 pub use error::{Error, Result};
 pub use extension::{SessionExtension, SharedSessionExtension};
@@ -32,7 +36,7 @@ pub use interceptor::{
 pub use ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 pub use memory::MemoryStore;
 pub use server::Sagitta;
-pub use service::{CustomAction, SagittaService};
+pub use service::{CustomAction, SagittaService, SagittaServiceBuilder};
 pub use sql::{
   DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
   DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL, HandleLimits, SqlError, SqlResult, read_only_sql_options,

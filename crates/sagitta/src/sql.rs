@@ -42,6 +42,7 @@ use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
 use crate::statement_cache::StatementCache;
+use crate::statement_log::{statement_fingerprint, statement_kind};
 
 /// Column an UPDATE projects to record whether a row matched its predicate.
 const UPDATE_MATCH_COLUMN: &str = "__sagitta_update_match";
@@ -702,7 +703,13 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<QueryResult> {
     let query = &cmd.query;
-    debug!("executing statement query");
+    let started = Instant::now();
+    let statement_fingerprint = statement_fingerprint(query);
+    let statement_kind = statement_kind(query);
+    debug!(
+      statement_kind,
+      statement_fingerprint, "statement_query_started"
+    );
 
     // A registered interceptor may claim the query. It produces the whole
     // result now, so hold it for this caller's DoGet rather than running the
@@ -712,7 +719,12 @@ impl SqlEngine {
     {
       let schema = interception.schema.clone();
       let handle = self.statements.insert(ctx, query, Some(interception))?;
-      info!("query schema resolved by interceptor");
+      info!(
+        statement_kind,
+        statement_fingerprint,
+        duration_ms = started.elapsed().as_millis(),
+        "query_intercepted"
+      );
       return Ok(QueryResult {
         handle,
         schema,
@@ -729,7 +741,12 @@ impl SqlEngine {
     let handle = self.statements.insert(ctx, query, None)?;
 
     // Total records is unknown until execution (-1 per Flight SQL spec)
-    info!("query validated with DataFusion");
+    info!(
+      statement_kind,
+      statement_fingerprint,
+      duration_ms = started.elapsed().as_millis(),
+      "query_validated"
+    );
 
     Ok(QueryResult {
       handle,
@@ -785,7 +802,13 @@ impl SqlEngine {
       .get(&ticket.statement_handle, ctx)
       .ok_or_else(|| SqlError::StatementNotFound("unknown or expired handle".to_string()))?;
 
-    debug!("executing statement query data stream via DataFusion");
+    let started = Instant::now();
+    let statement_fingerprint = statement_fingerprint(&query);
+    let statement_kind = statement_kind(&query);
+    debug!(
+      statement_kind,
+      statement_fingerprint, "query_stream_requested"
+    );
 
     // Stream the result the interceptor produced for this caller at
     // GetFlightInfo. Without one (never held, expired, already streamed, or
@@ -799,7 +822,12 @@ impl SqlEngine {
       let QueryInterception { schema, batches } = interception;
       let stream = MemoryStream::try_new(batches, schema.clone(), None)
         .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      info!("query data produced by interceptor");
+      info!(
+        statement_kind,
+        statement_fingerprint,
+        duration_ms = started.elapsed().as_millis(),
+        "query_data_intercepted"
+      );
       return Ok((schema, QueryDataStream::new(Box::pin(stream))));
     }
 
@@ -814,7 +842,12 @@ impl SqlEngine {
       .await
       .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
 
-    info!("query streaming started via DataFusion");
+    info!(
+      statement_kind,
+      statement_fingerprint,
+      duration_ms = started.elapsed().as_millis(),
+      "query_stream_started"
+    );
 
     Ok((schema, QueryDataStream::new(stream)))
   }
@@ -842,7 +875,15 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<UpdateResult> {
     let query = &cmd.query;
-    debug!(query = %query, transaction_id = ?cmd.transaction_id, "executing statement update");
+    let started = Instant::now();
+    let statement_fingerprint = statement_fingerprint(query);
+    let statement_kind = statement_kind(query);
+    debug!(
+      statement_kind,
+      statement_fingerprint,
+      in_transaction = cmd.transaction_id.is_some(),
+      "statement_update_started"
+    );
 
     // Give a registered interceptor first refusal on the statement. A handled
     // statement reports its own affected-row count and bypasses the default
@@ -852,7 +893,13 @@ impl SqlEngine {
         .intercept_update_with_context(ctx, query)
         .await?
     {
-      info!(query = %query, record_count, "update handled by interceptor");
+      info!(
+        statement_kind,
+        statement_fingerprint,
+        record_count,
+        duration_ms = started.elapsed().as_millis(),
+        "update_intercepted"
+      );
       return Ok(UpdateResult { record_count });
     }
 
@@ -870,18 +917,22 @@ impl SqlEngine {
     if let Some(ref txn_id) = cmd.transaction_id {
       self.add_pending_operation(txn_id, query, &path, record_count, ctx)?;
       info!(
-          query = %query,
-          path = %path,
-          record_count,
-          transaction_id = %String::from_utf8_lossy(txn_id),
-          "update buffered in transaction"
+        statement_kind,
+        statement_fingerprint,
+        path = %path,
+        record_count,
+        transaction_id = %String::from_utf8_lossy(txn_id),
+        duration_ms = started.elapsed().as_millis(),
+        "update_buffered"
       );
     } else {
       info!(
-          query = %query,
-          path = %path,
-          record_count,
-          "update executed (auto-commit)"
+        statement_kind,
+        statement_fingerprint,
+        path = %path,
+        record_count,
+        duration_ms = started.elapsed().as_millis(),
+        "update_executed"
       );
     }
 
@@ -2717,7 +2768,13 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<CreatePreparedStatementResult> {
     let query = &request.query;
-    debug!(query = %query, "creating prepared statement");
+    let started = Instant::now();
+    let statement_fingerprint = statement_fingerprint(query);
+    let statement_kind = statement_kind(query);
+    debug!(
+      statement_kind,
+      statement_fingerprint, "prepared_statement_create_started"
+    );
 
     let query_lower = query.trim().to_lowercase();
     let is_query = query_lower.starts_with("select");
@@ -2789,10 +2846,12 @@ impl SqlEngine {
     }
 
     info!(
-        handle = %String::from_utf8_lossy(&handle),
-        query = %query,
-        is_query,
-        "prepared statement created"
+      handle = %String::from_utf8_lossy(&handle),
+      statement_kind,
+      statement_fingerprint,
+      is_query,
+      duration_ms = started.elapsed().as_millis(),
+      "prepared_statement_created"
     );
 
     Ok(CreatePreparedStatementResult {
@@ -2824,7 +2883,7 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<()> {
     let handle = &request.prepared_statement_handle;
-    debug!(handle = %String::from_utf8_lossy(handle), "closing prepared statement");
+    debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_close_started");
 
     let mut statements = self.handles.prepared_statements.write().unwrap();
     if statements
@@ -2832,7 +2891,7 @@ impl SqlEngine {
       .is_some_and(|s| s.owner == ctx.principal)
     {
       statements.remove(handle);
-      info!(handle = %String::from_utf8_lossy(handle), "prepared statement closed");
+      info!(handle = %String::from_utf8_lossy(handle), "prepared_statement_closed");
     }
     Ok(())
   }
@@ -2864,7 +2923,7 @@ impl SqlEngine {
     debug!(
         handle = %String::from_utf8_lossy(handle),
         batch_count = parameters.len(),
-        "binding parameters to prepared statement"
+        "prepared_statement_bind_started"
     );
 
     let total_rows: usize = parameters.iter().map(|b| b.num_rows()).sum();
@@ -2876,7 +2935,7 @@ impl SqlEngine {
     info!(
         handle = %String::from_utf8_lossy(handle),
         total_rows,
-        "parameters bound to prepared statement"
+        "prepared_statement_parameters_bound"
     );
 
     Ok(())
@@ -2913,7 +2972,7 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<QueryResult> {
     let handle = cmd.prepared_statement_handle.clone();
-    debug!(handle = %String::from_utf8_lossy(&handle), "executing prepared statement query");
+    debug!(handle = %String::from_utf8_lossy(&handle), "prepared_statement_query_started");
 
     let (query, _) = self.prepared_query(&handle, ctx, false)?;
 
@@ -2947,7 +3006,7 @@ impl SqlEngine {
 
     info!(
         handle = %String::from_utf8_lossy(&handle),
-        "prepared statement query validated"
+        "prepared_statement_query_validated"
     );
 
     Ok(QueryResult {
@@ -2964,7 +3023,7 @@ impl SqlEngine {
     &self,
     handle: &Bytes,
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
-    debug!(handle = %String::from_utf8_lossy(handle), "getting prepared statement data");
+    debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_data_requested");
 
     // Collect the streaming path, so the interceptor applies here too.
     let (schema, stream) = self.get_prepared_statement_data_stream(handle).await?;
@@ -3002,7 +3061,7 @@ impl SqlEngine {
     handle: &Bytes,
     ctx: &InterceptContext,
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
-    debug!(handle = %String::from_utf8_lossy(handle), "getting prepared statement data stream via DataFusion");
+    debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_stream_requested");
 
     let (query, held) = self.prepared_query(handle, ctx, true)?;
 
@@ -3040,7 +3099,7 @@ impl SqlEngine {
 
     info!(
         handle = %String::from_utf8_lossy(handle),
-        "prepared statement query streaming started via DataFusion"
+        "prepared_statement_stream_started"
     );
 
     Ok((schema, QueryDataStream::new(stream)))
@@ -3068,7 +3127,7 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<UpdateResult> {
     let handle = &cmd.prepared_statement_handle;
-    debug!(handle = %String::from_utf8_lossy(handle), "executing prepared statement update");
+    debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_update_started");
 
     let (query, bound) = self.with_prepared_statement(handle, ctx, |stmt| {
       if stmt.is_query {
@@ -3103,7 +3162,7 @@ impl SqlEngine {
         handle = %String::from_utf8_lossy(handle),
         path = %path,
         record_count,
-        "prepared statement update executed"
+        "prepared_statement_update_executed"
     );
 
     Ok(UpdateResult { record_count })
@@ -3376,7 +3435,7 @@ impl SqlEngine {
     info!(
         transaction_id = %String::from_utf8_lossy(&id),
         isolation_level = %isolation_level,
-        "transaction started"
+        "transaction_started"
     );
 
     Ok(id)
@@ -3450,7 +3509,7 @@ impl SqlEngine {
     debug!(
         transaction_id = %String::from_utf8_lossy(transaction_id),
         action = ?action,
-        "ending transaction"
+        "transaction_end_started"
     );
 
     if action == EndTransaction::Unspecified {
@@ -3498,21 +3557,36 @@ impl SqlEngine {
             query,
             record_count,
           } => {
-            debug!(path = %path, query = %query, record_count, "committing INSERT");
+            debug!(
+              path = %path,
+              statement_fingerprint = statement_fingerprint(query),
+              record_count,
+              "pending_insert_committed"
+            );
           }
           PendingOperation::Update {
             path,
             query,
             record_count,
           } => {
-            debug!(path = %path, query = %query, record_count, "committing UPDATE");
+            debug!(
+              path = %path,
+              statement_fingerprint = statement_fingerprint(query),
+              record_count,
+              "pending_update_committed"
+            );
           }
           PendingOperation::Delete {
             path,
             query,
             record_count,
           } => {
-            debug!(path = %path, query = %query, record_count, "committing DELETE");
+            debug!(
+              path = %path,
+              statement_fingerprint = statement_fingerprint(query),
+              record_count,
+              "pending_delete_committed"
+            );
           }
         }
       }
@@ -3520,14 +3594,14 @@ impl SqlEngine {
           transaction_id = %String::from_utf8_lossy(transaction_id),
           pending_operations = pending_count,
           total_records_affected = total_records,
-          "transaction committed"
+          "transaction_committed"
       );
     } else {
       info!(
           transaction_id = %String::from_utf8_lossy(transaction_id),
           pending_operations = pending_count,
           total_records_discarded = total_records,
-          "transaction rolled back"
+          "transaction_rolled_back"
       );
     }
     let store_txn_id = transaction.store_transaction_id;
