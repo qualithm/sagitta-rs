@@ -596,4 +596,12 @@ mod tests {
     cache.discard(&handle);
     assert_eq!(cache.len(), 0);
   }
+
+  #[test]
+  fn test_handle_id_refuses_non_ascii_and_wrong_length_bytes() {
+    assert!(handle_id("é".repeat(8).as_bytes()).is_some());
+    assert_eq!(handle_id("abcdefghijklmnoé".as_bytes()), None);
+    assert_eq!(handle_id(&[0xff; 17]), None);
+    assert_eq!(handle_id(&[]), None);
+  }
 }
