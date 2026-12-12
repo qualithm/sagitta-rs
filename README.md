@@ -30,7 +30,7 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 ```toml
 # Cargo.toml
 [dependencies]
-sagitta = "0.6"
+sagitta = "0.7"
 ```
 
 ## Quick Start

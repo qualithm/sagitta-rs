@@ -7,7 +7,6 @@ mod catalog;
 mod config;
 mod error;
 mod extension;
-mod interception_cache;
 mod interceptor;
 mod ipc_guard;
 mod memory;
@@ -17,7 +16,9 @@ mod rpc_metrics;
 mod server;
 mod service;
 mod sql;
+mod statement_cache;
 mod store;
+mod ticket;
 mod tls_reload;
 mod types;
 
