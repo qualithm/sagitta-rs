@@ -347,16 +347,25 @@ impl SagittaService {
 
   /// Create a service whose users are the insecure test users `admin` and `reader`.
   ///
-  /// Their passwords are public, so anyone can sign in as them, and the service logs a warning
-  /// naming them. Only for tests and local development, behind the `test-fixtures` feature.
+  /// Their passwords come from [`TEST_ADMIN_PASSWORD_ENV`](crate::TEST_ADMIN_PASSWORD_ENV) and
+  /// [`TEST_READER_PASSWORD_ENV`](crate::TEST_READER_PASSWORD_ENV); a user whose variable is
+  /// unset or empty is not installed. The service logs a warning that test users are
+  /// installed. Only for tests and local development, behind the `test-fixtures` feature.
   #[cfg(any(test, feature = "test-fixtures"))]
   pub async fn new_with_insecure_test_users(store: Arc<dyn Store>) -> Self {
+    Self::with_insecure_test_users(store, InMemoryUserStore::with_insecure_test_users()).await
+  }
+
+  /// The service behind [`new_with_insecure_test_users`](Self::new_with_insecure_test_users),
+  /// over an already built store of test users.
+  #[cfg(any(test, feature = "test-fixtures"))]
+  async fn with_insecure_test_users(store: Arc<dyn Store>, users: InMemoryUserStore) -> Self {
     warn!(
-      users = ?crate::auth::INSECURE_TEST_USERS.map(|(username, _, _)| username),
+      installed = users.user_count(),
       "sagitta_service_test_users_installed"
     );
     Self::builder(store)
-      .user_store(Arc::new(InMemoryUserStore::with_insecure_test_users()))
+      .user_store(Arc::new(users))
       .build()
       .await
   }
@@ -5644,7 +5653,7 @@ mod tests {
     (service, password)
   }
 
-  /// The public constructor installs no users, so the insecure test users cannot sign in.
+  /// The public constructors install no users, so the insecure test users cannot sign in.
   #[tokio::test]
   async fn test_public_constructor_refuses_insecure_test_users() {
     let services = [
@@ -5658,30 +5667,58 @@ mod tests {
       .await,
     ];
     for service in &services {
-      for (username, password, _) in crate::auth::INSECURE_TEST_USERS {
+      for (index, (username, _, _)) in crate::auth::INSECURE_TEST_USERS.iter().enumerate() {
+        let password = random_password();
         let err = service
           .authorize_handshake(
             &auth_metadata(Some(&basic_header(&format!("{username}:{password}")))),
             &[],
           )
           .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{username}");
+        assert_eq!(
+          err.code(),
+          tonic::Code::Unauthenticated,
+          "test user {index}"
+        );
       }
     }
   }
 
-  /// The insecure constructor does install the test users.
+  /// The insecure constructor installs the test users with the passwords from their variables.
   #[tokio::test]
   async fn test_insecure_constructor_installs_test_users() {
+    let passwords = [random_password(), random_password()];
+    let users = InMemoryUserStore::insecure_test_users_from(|variable| {
+      crate::auth::INSECURE_TEST_USERS
+        .iter()
+        .position(|(_, user_variable, _)| *user_variable == variable)
+        .map(|index| passwords[index].clone())
+    });
     let service =
-      SagittaService::new_with_insecure_test_users(Arc::new(crate::MemoryStore::new())).await;
-    for (username, password, _) in crate::auth::INSECURE_TEST_USERS {
+      SagittaService::with_insecure_test_users(Arc::new(crate::MemoryStore::new()), users).await;
+    for (index, (username, _, _)) in crate::auth::INSECURE_TEST_USERS.iter().enumerate() {
       assert!(
         service
           .user_store
-          .authenticate(username, password)
+          .authenticate(username, &passwords[index])
           .is_some(),
-        "{username}"
+        "test user {index}"
+      );
+    }
+  }
+
+  /// The insecure constructor reads the variables, and never accepts a password it did not read.
+  #[tokio::test]
+  async fn test_insecure_constructor_reads_environment() {
+    let service =
+      SagittaService::new_with_insecure_test_users(Arc::new(crate::MemoryStore::new())).await;
+    for (index, (username, _, _)) in crate::auth::INSECURE_TEST_USERS.iter().enumerate() {
+      assert!(
+        service
+          .user_store
+          .authenticate(username, &random_password())
+          .is_none(),
+        "test user {index}"
       );
     }
   }

@@ -31,6 +31,14 @@ impl CustomAction for ReverseAction {
   }
 }
 
+/// Read a password from `variable`, failing with a message naming it when unset or empty.
+fn password_from_env(variable: &str) -> anyhow::Result<String> {
+  match std::env::var(variable) {
+    Ok(password) if !password.is_empty() => Ok(password),
+    _ => anyhow::bail!("set {variable} to the password for this example's user"),
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Entrypoint
 // ---------------------------------------------------------------------------
@@ -46,11 +54,20 @@ async fn main() -> anyhow::Result<()> {
   // Storage — pre-populated MemoryStore with test fixtures.
   let store: Arc<dyn Store> = Arc::new(MemoryStore::with_test_fixtures());
 
-  // Users — one admin and one read-only account. InMemoryUserStore is for development and
-  // tests only; implement UserStore against an identity provider in production.
+  // Users — one admin and one read-only account, with passwords from the environment.
+  // InMemoryUserStore is for development and tests only; implement UserStore against an
+  // identity provider in production.
   let mut users = InMemoryUserStore::new();
-  users.add_user("alice", "alice-secret", AccessLevel::FullAccess);
-  users.add_user("bob", "bob-readonly", AccessLevel::ReadOnly);
+  users.add_user(
+    "alice",
+    &password_from_env("ALICE_PASSWORD")?,
+    AccessLevel::FullAccess,
+  );
+  users.add_user(
+    "bob",
+    &password_from_env("BOB_PASSWORD")?,
+    AccessLevel::ReadOnly,
+  );
   let user_store: Arc<dyn UserStore> = Arc::new(users);
 
   // Configuration — override the defaults for this example.

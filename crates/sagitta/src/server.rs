@@ -284,11 +284,12 @@ impl Sagitta {
 
     let user_store: Arc<dyn UserStore> = self.user_store.unwrap_or_else(|| {
       if config.enable_test_fixtures {
+        let users = InMemoryUserStore::insecure_test_users();
         warn!(
-          users = ?crate::auth::INSECURE_TEST_USERS.map(|(username, _, _)| username),
+          installed = users.user_count(),
           "test_fixture_users_installed"
         );
-        Arc::new(InMemoryUserStore::insecure_test_users())
+        Arc::new(users)
       } else {
         Arc::new(InMemoryUserStore::new())
       }
@@ -1424,9 +1425,6 @@ mod tests {
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("WARN"), "{logs}");
     assert!(logs.contains("test_fixture_users_installed"), "{logs}");
-    for (username, _, _) in crate::auth::INSECURE_TEST_USERS {
-      assert!(logs.contains(username), "{logs}");
-    }
   }
 
   #[test]
