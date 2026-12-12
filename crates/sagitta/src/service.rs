@@ -1137,7 +1137,7 @@ impl SagittaService {
 
     match command {
       Command::CommandStatementQuery(query_cmd) => {
-        debug!("CommandStatementQuery");
+        debug!("statement_query_info_requested");
 
         let result = self
           .sql_engine
@@ -1159,7 +1159,10 @@ impl SagittaService {
           .with_total_records(result.total_records)
           .with_total_bytes(-1);
 
-        info!("returning statement query info");
+        info!(
+          total_records = result.total_records,
+          "statement_query_info_returned"
+        );
 
         Ok(Response::new(info))
       }
@@ -1223,7 +1226,9 @@ impl SagittaService {
 
     match command {
       Command::CommandStatementUpdate(update_cmd) => {
-        debug!(query = %update_cmd.query, "CommandStatementUpdate");
+        let started = Instant::now();
+        let statement_fingerprint = crate::statement_log::statement_fingerprint(&update_cmd.query);
+        debug!(statement_fingerprint, "statement_update_received");
 
         let result = self
           .sql_engine
@@ -1237,9 +1242,10 @@ impl SagittaService {
         let app_metadata = update_result.encode_to_vec().into();
 
         info!(
-            query = %update_cmd.query,
-            record_count = result.record_count,
-            "statement update executed"
+          statement_fingerprint,
+          record_count = result.record_count,
+          duration_ms = started.elapsed().as_millis(),
+          "statement_update_completed"
         );
 
         Ok(PutResult { app_metadata })
@@ -1262,7 +1268,7 @@ impl SagittaService {
         info!(
             handle = %String::from_utf8_lossy(handle),
             record_count = result.record_count,
-            "prepared statement update executed"
+            "prepared_statement_update_completed"
         );
 
         Ok(PutResult { app_metadata })
@@ -4940,6 +4946,224 @@ mod tests {
     let response = service.do_get(token_request(ticket, token)).await?;
     let frames: Vec<FlightData> = response.into_inner().try_collect().await?;
     Ok(frames.len())
+  }
+
+  /// A `tracing` layer that keeps every event's message and fields as text.
+  #[derive(Clone, Default)]
+  struct CapturedEvents(Arc<std::sync::Mutex<Vec<String>>>);
+
+  impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedEvents {
+    fn on_event(
+      &self,
+      event: &tracing::Event<'_>,
+      _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+      struct Fields(String);
+      impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+          self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+      }
+      let mut fields = Fields(event.metadata().target().to_string());
+      event.record(&mut fields);
+      self.0.lock().unwrap().push(fields.0);
+    }
+  }
+
+  /// No event, at any level, on the query, stream, update, transaction, prepared statement
+  /// or DoExchange paths carries a literal from the SQL or data.
+  #[tokio::test]
+  async fn test_statement_events_never_carry_sql_literals() {
+    use arrow_flight::sql::{
+      CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate,
+      ProstMessageExt,
+    };
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let sentinel = format!("sentinel{:032x}", rand::random::<u128>());
+    let captured = CapturedEvents::default();
+    let subscriber = tracing_subscriber::registry()
+      .with(captured.clone())
+      .with(tracing_subscriber::filter::LevelFilter::TRACE);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (service, _, token) =
+      service_with_auth(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
+    let admin = caller("admin");
+    let update = |query: String, transaction_id: Option<bytes::Bytes>| -> bytes::Bytes {
+      CommandStatementUpdate {
+        query,
+        transaction_id,
+      }
+      .as_any()
+      .encode_to_vec()
+      .into()
+    };
+
+    // Query and stream.
+    let command = CommandStatementQuery {
+      query: format!("SELECT * FROM test.strings WHERE name <> '{sentinel}'"),
+      transaction_id: None,
+    };
+    let info = service
+      .get_flight_info(token_request(
+        FlightDescriptor::new_cmd(command.as_any().encode_to_vec()),
+        &token,
+      ))
+      .await
+      .unwrap()
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let frames: Vec<FlightData> = service
+      .do_get(token_request(ticket, &token))
+      .await
+      .unwrap()
+      .into_inner()
+      .try_collect()
+      .await
+      .unwrap();
+    assert!(!frames.is_empty());
+
+    // An update outside a transaction, then one inside a committed transaction.
+    let insert = format!("INSERT INTO test.strings VALUES (1000, '{sentinel}')");
+    service
+      .do_put_cmd(update(insert, None), &admin)
+      .await
+      .unwrap();
+    let transaction_id = begin_transaction(&service, &token).await.unwrap();
+    let in_transaction = format!("UPDATE test.strings SET name = '{sentinel}' WHERE id = 1");
+    service
+      .do_put_cmd(update(in_transaction, Some(transaction_id.clone())), &admin)
+      .await
+      .unwrap();
+    run_action(
+      &service,
+      "EndTransaction",
+      ActionEndTransactionRequest {
+        transaction_id,
+        action: EndTransaction::Commit as i32,
+      },
+      &token,
+    )
+    .await
+    .unwrap();
+
+    // Prepared query and update.
+    let query = prepare(
+      &service,
+      &format!("SELECT id FROM test.strings WHERE name = '{sentinel}'"),
+      &token,
+    )
+    .await
+    .unwrap();
+    do_get_prepared(&service, &query, &token).await.unwrap();
+    let delete = prepare(
+      &service,
+      &format!("DELETE FROM test.strings WHERE name = '{sentinel}'"),
+      &token,
+    )
+    .await
+    .unwrap();
+    service
+      .do_put_cmd(
+        CommandPreparedStatementUpdate {
+          prepared_statement_handle: delete,
+        }
+        .as_any()
+        .encode_to_vec()
+        .into(),
+        &admin,
+      )
+      .await
+      .unwrap();
+
+    // DoExchange echoes data that carries the sentinel.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "name",
+      arrow_schema::DataType::Utf8,
+      false,
+    )]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::StringArray::from(vec![
+        sentinel.clone(),
+      ]))],
+    )
+    .unwrap();
+    let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(FlightDescriptor::new_path(vec![
+        "exchange".to_string(),
+        "echo".to_string(),
+      ])))
+      .build(futures::stream::iter([Ok(batch)]))
+      .try_collect()
+      .await
+      .unwrap();
+    service
+      .do_exchange_inner(futures::stream::iter(flight_data.into_iter().map(Ok)))
+      .await
+      .unwrap();
+
+    let events = captured.0.lock().unwrap();
+    for name in [
+      "query_validated",
+      "query_stream_started",
+      "update_executed",
+      "update_buffered",
+      "pending_update_committed",
+      "prepared_statement_created",
+      "prepared_statement_stream_started",
+      "prepared_statement_update_executed",
+      "statement_update_completed",
+    ] {
+      let event = events
+        .iter()
+        .find(|event| event.contains(&format!("message={name}")))
+        .unwrap_or_else(|| panic!("no {name} event in {events:#?}"));
+      if name != "prepared_statement_stream_started" && name != "prepared_statement_update_executed"
+      {
+        assert!(event.contains("statement_fingerprint="), "{event}");
+      }
+    }
+    let leaks: Vec<&String> = events
+      .iter()
+      .filter(|event| event.contains(&sentinel))
+      .collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+  }
+
+  /// No `tracing` macro in this crate's source records a `query` or `sql` value, which would
+  /// log SQL text.
+  #[test]
+  fn test_no_log_field_records_sql_text() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+      let path = entry.unwrap().path();
+      let source = std::fs::read_to_string(&path).unwrap();
+      let mut in_macro = false;
+      for (number, line) in source.lines().enumerate() {
+        let line = line.trim();
+        in_macro |= ["trace!(", "debug!(", "info!(", "warn!(", "error!("]
+          .iter()
+          .any(|name| line.contains(name));
+        // Outside string literals, a field named `query` or `sql`, or a value read from one.
+        let records_sql = line.split('"').step_by(2).any(|code| {
+          code
+            .split(|c: char| c == ',' || c == '(' || c == '=' || c.is_whitespace())
+            .map(|token| token.trim_start_matches(['%', '?', '&']))
+            .any(|token| matches!(token.rsplit('.').next(), Some("query" | "sql")))
+        });
+        if in_macro && records_sql {
+          offenders.push(format!("{}:{}: {line}", path.display(), number + 1));
+        }
+        if line.ends_with(");") {
+          in_macro = false;
+        }
+      }
+    }
+    assert!(offenders.is_empty(), "{offenders:#?}");
   }
 
   fn caller(name: &str) -> InterceptContext {
