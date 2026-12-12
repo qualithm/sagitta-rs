@@ -33,6 +33,8 @@ impl StoreCatalog {
   /// - `["table"]` → `{catalog}.{schema}.table`
   /// - `["schema", "table"]` → `{catalog}.schema.table`
   /// - `["catalog", "schema", "table"]` → `catalog.schema.table`
+  ///
+  /// A path of four or more segments has no SQL table and is left out.
   pub async fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
     let mut catalog_schemas: HashMap<String, HashMap<String, Vec<(String, DataPath)>>> =
       HashMap::new();
@@ -40,8 +42,11 @@ impl StoreCatalog {
     // Group tables by catalog and schema
     if let Ok(datasets) = store.list(None).await {
       for dataset in datasets {
-        let (cat, schema, table) =
-          Self::path_to_catalog_schema_table(&dataset.path, catalog_name, default_schema);
+        let Some((cat, schema, table)) =
+          Self::path_to_catalog_schema_table(&dataset.path, catalog_name, default_schema)
+        else {
+          continue;
+        };
 
         catalog_schemas
           .entry(cat)
@@ -114,33 +119,24 @@ impl StoreCatalog {
   /// - `["table"]` → `(catalog_name, default_schema, "table")`
   /// - `["schema", "table"]` → `(catalog_name, "schema", "table")`
   /// - `["catalog", "schema", "table"]` → `("catalog", "schema", "table")`
+  ///
+  /// An empty path, or one of four or more segments, has no SQL table and
+  /// maps to `None`: joining the extra segments into one table name would let
+  /// two paths share a table.
   pub fn path_to_catalog_schema_table(
     path: &DataPath,
     catalog_name: &str,
     default_schema: &str,
-  ) -> (String, String, String) {
-    let segments = path.segments();
-    match segments.len() {
-      0 => (
+  ) -> Option<(String, String, String)> {
+    match path.segments() {
+      [table] => Some((
         catalog_name.to_string(),
         default_schema.to_string(),
-        "unknown".to_string(),
-      ),
-      1 => (
-        catalog_name.to_string(),
-        default_schema.to_string(),
-        segments[0].clone(),
-      ),
-      2 => (
-        catalog_name.to_string(),
-        segments[0].clone(),
-        segments[1].clone(),
-      ),
-      _ => (
-        segments[0].clone(),
-        segments[1].clone(),
-        segments[2..].join("_"),
-      ),
+        table.clone(),
+      )),
+      [schema, table] => Some((catalog_name.to_string(), schema.clone(), table.clone())),
+      [catalog, schema, table] => Some((catalog.clone(), schema.clone(), table.clone())),
+      _ => None,
     }
   }
 }
@@ -204,7 +200,10 @@ impl StoreSchema {
     for prefix in &self.lookup_prefixes {
       let mut segments = prefix.clone();
       segments.push(name.to_string());
-      let path = DataPath::from(segments);
+      // A name no client could have written is not in the store.
+      let Ok(path) = DataPath::try_new(segments) else {
+        return Ok(None);
+      };
       let exists = self
         .store
         .contains(&path)
@@ -247,7 +246,7 @@ impl SchemaProvider for StoreSchema {
     // Finally ask the store, which may hold a table created since this schema
     // was built, e.g. by another node sharing the same backing catalog
     if let Some(path) = self.lookup_in_store(name).await? {
-      debug!(table = %name, path = %path.display(), "resolved table from store");
+      debug!(table = %name, path = %path, "resolved table from store");
       let provider = StoreTableProvider::new(self.store.clone(), path).await?;
       return Ok(Some(Arc::new(provider)));
     }
@@ -370,7 +369,8 @@ mod tests {
       &DataPath::from(vec!["users"]),
       DEFAULT_CATALOG,
       DEFAULT_SCHEMA,
-    );
+    )
+    .unwrap();
     assert_eq!(cat, "default");
     assert_eq!(schema, "public");
     assert_eq!(table, "users");
@@ -380,7 +380,8 @@ mod tests {
       &DataPath::from(vec!["myschema", "users"]),
       DEFAULT_CATALOG,
       DEFAULT_SCHEMA,
-    );
+    )
+    .unwrap();
     assert_eq!(cat, "default");
     assert_eq!(schema, "myschema");
     assert_eq!(table, "users");
@@ -390,10 +391,87 @@ mod tests {
       &DataPath::from(vec!["mycat", "myschema", "orders"]),
       DEFAULT_CATALOG,
       DEFAULT_SCHEMA,
-    );
+    )
+    .unwrap();
     assert_eq!(cat, "mycat");
     assert_eq!(schema, "myschema");
     assert_eq!(table, "orders");
+
+    // No segments: no table
+    assert_eq!(
+      StoreCatalog::path_to_catalog_schema_table(
+        &DataPath::new(vec![]),
+        DEFAULT_CATALOG,
+        DEFAULT_SCHEMA,
+      ),
+      None
+    );
+  }
+
+  #[test]
+  fn test_four_segment_path_does_not_share_a_table_with_underscore_name() {
+    let joined = StoreCatalog::path_to_catalog_schema_table(
+      &DataPath::from(vec!["c", "s", "a", "b"]),
+      DEFAULT_CATALOG,
+      DEFAULT_SCHEMA,
+    );
+    let underscored = StoreCatalog::path_to_catalog_schema_table(
+      &DataPath::from(vec!["c", "s", "a_b"]),
+      DEFAULT_CATALOG,
+      DEFAULT_SCHEMA,
+    );
+    assert_eq!(joined, None);
+    assert_eq!(
+      underscored,
+      Some(("c".to_string(), "s".to_string(), "a_b".to_string()))
+    );
+    assert_ne!(joined, underscored);
+  }
+
+  #[tokio::test]
+  async fn test_four_segment_path_is_not_a_sql_table() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    for (segments, value) in [
+      (vec!["c", "s", "a", "b"], 1_i64),
+      (vec!["c", "s", "a_b"], 2),
+    ] {
+      let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(arrow_array::Int64Array::from(vec![value]))],
+      )
+      .unwrap();
+      store
+        .put(DataPath::from(segments), schema.clone(), vec![batch])
+        .await
+        .unwrap();
+    }
+
+    let catalog = StoreCatalog::new(store, "c", "s").await;
+    let s = catalog.schema("s").unwrap();
+    assert_eq!(s.table_names(), vec!["a_b".to_string()]);
+    let table = s.table("a_b").await.unwrap().unwrap();
+    let plan = table
+      .scan(
+        &datafusion::prelude::SessionContext::new().state(),
+        None,
+        &[],
+        None,
+      )
+      .await
+      .unwrap();
+    let batches = datafusion::physical_plan::collect(
+      plan,
+      datafusion::prelude::SessionContext::new().task_ctx(),
+    )
+    .await
+    .unwrap();
+    let values = batches[0]
+      .column(0)
+      .as_any()
+      .downcast_ref::<arrow_array::Int64Array>()
+      .unwrap();
+    assert_eq!(values.value(0), 2);
   }
 
   #[tokio::test]
