@@ -39,9 +39,9 @@ use tracing::{debug, info, warn};
 
 use crate::catalog::StoreCatalog;
 use crate::extension::SharedSessionExtension;
-use crate::interception_cache::{InterceptionCache, decode_handle};
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
+use crate::statement_cache::StatementCache;
 
 /// Column an UPDATE projects to record whether a row matched its predicate.
 const UPDATE_MATCH_COLUMN: &str = "__sagitta_update_match";
@@ -73,6 +73,10 @@ pub enum SqlError {
   /// Table already exists.
   #[error("table already exists: {0}")]
   TableAlreadyExists(String),
+
+  /// Statement handle unknown or expired.
+  #[error("statement not found: {0}")]
+  StatementNotFound(String),
 
   /// Prepared statement not found.
   #[error("prepared statement not found: {0}")]
@@ -115,6 +119,7 @@ impl From<SqlError> for tonic::Status {
       SqlError::SyntaxError(msg) => tonic::Status::invalid_argument(msg),
       SqlError::TableNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::TableAlreadyExists(msg) => tonic::Status::already_exists(msg),
+      SqlError::StatementNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::PreparedStatementNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::TransactionNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::SavepointNotFound(msg) => tonic::Status::not_found(msg),
@@ -510,7 +515,7 @@ pub struct SqlEngine {
   handles: Arc<Handles>,
   sweeper: Option<tokio::task::JoinHandle<()>>,
   interceptor: Option<SharedInterceptor>,
-  interceptions: InterceptionCache,
+  statements: StatementCache,
 }
 
 impl Drop for SqlEngine {
@@ -543,7 +548,7 @@ impl SqlEngine {
       handles,
       sweeper,
       interceptor: None,
-      interceptions: InterceptionCache::default(),
+      statements: StatementCache::default(),
     }
   }
 
@@ -686,7 +691,7 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<QueryResult> {
     let query = &cmd.query;
-    debug!(query = %query, "executing statement query");
+    debug!("executing statement query");
 
     // A registered interceptor may claim the query. It produces the whole
     // result now, so hold it for this caller's DoGet rather than running the
@@ -695,11 +700,8 @@ impl SqlEngine {
       && let Some(interception) = interceptor.intercept_query_with_context(ctx, query).await?
     {
       let schema = interception.schema.clone();
-      let handle = self
-        .interceptions
-        .insert(ctx, query, interception)
-        .unwrap_or_else(|| self.create_query_handle(query));
-      info!(query = %query, "query schema resolved by interceptor");
+      let handle = self.statements.insert(ctx, query, Some(interception))?;
+      info!("query schema resolved by interceptor");
       return Ok(QueryResult {
         handle,
         schema,
@@ -712,14 +714,11 @@ impl SqlEngine {
 
     let schema = df.schema().inner().clone();
 
-    // Create a handle that encodes the query
-    let handle = self.create_query_handle(query);
+    // The handle names the query held here; it never carries the SQL.
+    let handle = self.statements.insert(ctx, query, None)?;
 
     // Total records is unknown until execution (-1 per Flight SQL spec)
-    info!(
-        query = %query,
-        "query validated with DataFusion"
-    );
+    info!("query validated with DataFusion");
 
     Ok(QueryResult {
       handle,
@@ -730,38 +729,21 @@ impl SqlEngine {
 
   /// Get data for a statement query ticket.
   ///
-  /// Executes the query using DataFusion and returns results.
+  /// Collects [`get_statement_query_data_stream`](Self::get_statement_query_data_stream).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::StatementNotFound`] when the ticket's handle is
+  /// unknown or expired.
   pub async fn get_statement_query_data(
     &self,
     ticket: &TicketStatementQuery,
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
-    let handle = std::str::from_utf8(&ticket.statement_handle)
-      .map_err(|_| SqlError::InvalidCommand("invalid query handle".to_string()))?;
-    let query = decode_handle(handle).query;
-
-    debug!(query = %query, "executing statement query data via DataFusion");
-
-    // Execute the query using DataFusion
-    let df = self.plan_client_query(query).await?;
-
-    let schema = df.schema().inner().clone();
-    let batches = df
-      .collect()
+    let (schema, stream) = self.get_statement_query_data_stream(ticket).await?;
+    let batches = datafusion::physical_plan::common::collect(stream.inner)
       .await
       .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-
-    // Convert to Arc<RecordBatch>
-    let batches: Vec<Arc<RecordBatch>> = batches.into_iter().map(Arc::new).collect();
-
-    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-    info!(
-        query = %query,
-        total_rows,
-        batch_count = batches.len(),
-        "query executed via DataFusion"
-    );
-
-    Ok((schema, batches))
+    Ok((schema, batches.into_iter().map(Arc::new).collect()))
   }
 
   /// Get a streaming data source for a statement query ticket.
@@ -787,35 +769,31 @@ impl SqlEngine {
     ticket: &TicketStatementQuery,
     ctx: &InterceptContext,
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
-    let handle = &ticket.statement_handle;
-    let handle = std::str::from_utf8(handle)
-      .map_err(|_| SqlError::InvalidCommand("invalid query handle".to_string()))?;
-    let decoded = decode_handle(handle);
-    let query = decoded.query;
+    let (query, held) = self
+      .statements
+      .get(&ticket.statement_handle, ctx)
+      .ok_or_else(|| SqlError::StatementNotFound("unknown or expired handle".to_string()))?;
 
-    debug!(query = %query, "executing statement query data stream via DataFusion");
+    debug!("executing statement query data stream via DataFusion");
 
     // Stream the result the interceptor produced for this caller at
     // GetFlightInfo. Without one (never held, expired, already streamed, or
     // issued to another caller) the interceptor runs again for this caller, so
     // its checks apply to whoever redeems the ticket.
-    let interception = match self.interceptions.take(&decoded, ctx) {
+    let interception = match held {
       Some(held) => Some(held),
-      None => match &self.interceptor {
-        Some(interceptor) => interceptor.intercept_query_with_context(ctx, query).await?,
-        None => None,
-      },
+      None => self.intercept_query(ctx, &query).await?,
     };
     if let Some(interception) = interception {
       let QueryInterception { schema, batches } = interception;
       let stream = MemoryStream::try_new(batches, schema.clone(), None)
         .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      info!(query = %query, "query data produced by interceptor");
+      info!("query data produced by interceptor");
       return Ok((schema, QueryDataStream::new(Box::pin(stream))));
     }
 
     // Execute the query using DataFusion
-    let df = self.plan_client_query(query).await?;
+    let df = self.plan_client_query(&query).await?;
 
     let schema = df.schema().inner().clone();
 
@@ -825,10 +803,7 @@ impl SqlEngine {
       .await
       .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
 
-    info!(
-        query = %query,
-        "query streaming started via DataFusion"
-    );
+    info!("query streaming started via DataFusion");
 
     Ok((schema, QueryDataStream::new(stream)))
   }
@@ -2663,11 +2638,6 @@ impl SqlEngine {
     result
   }
 
-  /// Create a query handle from a query string.
-  fn create_query_handle(&self, query: &str) -> Bytes {
-    Bytes::from(query.to_string())
-  }
-
   /// Run `f` on the caller's live prepared statement `handle`, marking it used.
   ///
   /// A statement another principal created, or one that has expired, is
@@ -2929,11 +2899,14 @@ impl SqlEngine {
     // claimed result is held for this caller's DoGet, as on the statement path.
     if let Some(interception) = self.intercept_query(ctx, &query).await? {
       let schema = interception.schema.clone();
-      let held = self.interceptions.insert(ctx, &query, interception);
-      self.with_prepared_statement(&handle, ctx, |stmt| {
-        stmt.held_interception = held;
-        Ok(())
+      // A full cache only means DoGet produces the result again.
+      let held = self.statements.insert(ctx, &query, Some(interception)).ok();
+      let replaced = self.with_prepared_statement(&handle, ctx, |stmt| {
+        Ok(std::mem::replace(&mut stmt.held_interception, held))
       })?;
+      if let Some(replaced) = replaced {
+        self.statements.discard(&replaced);
+      }
       info!(
           handle = %String::from_utf8_lossy(&handle),
           "prepared_statement_query_intercepted"
@@ -3014,12 +2987,9 @@ impl SqlEngine {
     // Stream the result the interceptor produced for this caller at
     // GetFlightInfo, if it is still held and the bound query is unchanged.
     // Otherwise the interceptor runs again for the redeeming caller.
-    let held = held.and_then(|held| {
-      let decoded = decode_handle(std::str::from_utf8(&held).ok()?);
-      (decoded.query == query)
-        .then(|| self.interceptions.take(&decoded, ctx))
-        .flatten()
-    });
+    let held = held
+      .and_then(|held| self.statements.remove(&held, ctx))
+      .and_then(|(held_query, held)| (held_query == query).then_some(held).flatten());
     let interception = match held {
       Some(held) => Some(held),
       None => self.intercept_query(ctx, &query).await?,
@@ -3725,14 +3695,6 @@ fn unsupported_write_op(op: &WriteOp) -> SqlError {
   SqlError::UnsupportedCommand(format!("unsupported write operation: {}", op.name()))
 }
 
-/// Create a TicketStatementQuery message for a query handle.
-pub fn create_statement_ticket(handle: Bytes) -> Bytes {
-  let ticket = TicketStatementQuery {
-    statement_handle: handle,
-  };
-  ticket.encode_to_vec().into()
-}
-
 /// [`SQLOptions`] for SQL from a client: DDL, DML and session statements such as
 /// `SET` are refused, so a query can only read. Embedders that plan client SQL on
 /// their own [`SessionContext`] should pass these to `sql_with_options`.
@@ -3760,24 +3722,6 @@ pub fn restricted_session_state(config: SessionConfig) -> datafusion::execution:
     .with_default_features()
     .with_table_factories(HashMap::new())
     .build()
-}
-
-/// Create a TicketStatementQuery for a prepared statement handle.
-pub fn create_prepared_statement_ticket(handle: Bytes) -> Bytes {
-  // Use the same ticket format as regular statement queries
-  let ticket = TicketStatementQuery {
-    statement_handle: handle,
-  };
-  ticket.encode_to_vec().into()
-}
-
-/// Create a TicketStatementQuery for a metadata query handle.
-pub fn create_metadata_ticket(handle: Bytes) -> Bytes {
-  // Use the same ticket format - metadata handles are distinguished by prefix
-  let ticket = TicketStatementQuery {
-    statement_handle: handle,
-  };
-  ticket.encode_to_vec().into()
 }
 
 /// Encode schema to IPC format for ActionCreatePreparedStatementResult.
@@ -3818,6 +3762,7 @@ mod tests {
   use super::*;
   use crate::MemoryStore;
   use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
+  use crate::statement_cache::StatementCacheLimits;
   use arrow_array::{Int64Array, RecordBatch};
   use arrow_flight::sql::CommandStatementQuery;
   use arrow_schema::{DataType, Field, Schema};
@@ -4381,6 +4326,42 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_statement_handle_does_not_carry_the_sql() {
+    let engine = create_test_engine().await;
+    let sql = "SELECT id FROM test.\"table\" ORDER BY id";
+    let cmd = CommandStatementQuery {
+      query: sql.to_string(),
+      transaction_id: None,
+    };
+    let first = engine.execute_statement_query(&cmd).await.unwrap().handle;
+    let second = engine.execute_statement_query(&cmd).await.unwrap().handle;
+    assert_ne!(first, second);
+    for handle in [&first, &second] {
+      assert!(!String::from_utf8_lossy(handle).contains("SELECT"));
+      assert!(!handle.windows(5).any(|w| w == b"table"));
+    }
+
+    let (_, batches) = engine
+      .get_statement_query_data(&TicketStatementQuery {
+        statement_handle: first,
+      })
+      .await
+      .unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+  }
+
+  #[tokio::test]
+  async fn test_sql_is_not_a_statement_handle() {
+    let engine = create_test_engine().await;
+    let forged = TicketStatementQuery {
+      statement_handle: Bytes::from("SELECT 1"),
+    };
+    let err = engine.get_statement_query_data(&forged).await.unwrap_err();
+    assert!(matches!(err, SqlError::StatementNotFound(_)), "{err}");
+    assert_eq!(tonic::Status::from(err).code(), tonic::Code::NotFound);
+  }
+
+  #[tokio::test]
   async fn test_prepared_statement_cap_is_per_principal() {
     let mut engine = create_test_engine().await;
     engine.set_handle_limits(HandleLimits {
@@ -4794,32 +4775,59 @@ mod tests {
       assert_eq!(rows, 3);
       assert_eq!(interceptor.executions_of(sql), 1, "{sql}");
     }
-    assert_eq!(engine.interceptions.len(), 0);
+    assert_eq!(engine.statements.held_len(), 0);
   }
 
   #[tokio::test]
-  async fn test_intercepted_ticket_runs_again_for_another_caller() {
+  async fn test_statement_ticket_is_not_found_for_another_principal() {
+    use futures::TryStreamExt;
+
     let mut engine = create_test_engine().await;
     let interceptor = Arc::new(CountingInterceptor::default());
     engine.set_interceptor(interceptor.clone());
     let sql = "SELECT * FROM readings";
+    let alice = as_user("alice");
 
-    // Another principal presenting alice's ticket is checked as itself.
-    let denied = info_then_get(&engine, sql, &as_user("alice"), &as_user("mallory")).await;
-    assert!(matches!(denied, Err(SqlError::InvalidCommand(ref m)) if m == "permission denied"));
+    let cmd = CommandStatementQuery {
+      query: sql.to_string(),
+      transaction_id: None,
+    };
+    let handle = engine
+      .execute_statement_query_with_context(&cmd, &alice)
+      .await
+      .unwrap()
+      .handle;
+    let ticket = TicketStatementQuery {
+      statement_handle: handle,
+    };
 
-    // A permitted principal gets its own execution, not alice's result.
-    let rows = info_then_get(&engine, sql, &as_user("alice"), &as_user("bob"))
+    // Another principal presenting alice's ticket learns nothing from it.
+    for other in [
+      as_user("bob"),
+      as_user("mallory"),
+      InterceptContext::default(),
+    ] {
+      let Err(err) = engine
+        .get_statement_query_data_stream_with_context(&ticket, &other)
+        .await
+      else {
+        panic!("{other:?} redeemed alice's statement");
+      };
+      assert!(matches!(err, SqlError::StatementNotFound(_)), "{err}");
+    }
+
+    // Alice still can, and only alice's executions ran.
+    let (_, stream) = engine
+      .get_statement_query_data_stream_with_context(&ticket, &alice)
       .await
       .unwrap();
-    assert_eq!(rows, 3);
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
     let executions = interceptor.executions.lock().unwrap().clone();
-    assert_eq!(
+    assert!(
       executions
         .iter()
-        .map(|(p, _)| p.as_deref())
-        .collect::<Vec<_>>(),
-      vec![Some("alice"), Some("alice"), Some("bob")]
+        .all(|(p, _)| p.as_deref() == Some("alice"))
     );
   }
 
@@ -4831,7 +4839,7 @@ mod tests {
 
     let result = info_then_get(&engine, "SELECT 1", &mallory, &mallory).await;
     assert!(matches!(result, Err(SqlError::InvalidCommand(ref m)) if m == "permission denied"));
-    assert_eq!(engine.interceptions.len(), 0);
+    assert_eq!(engine.statements.held_len(), 0);
   }
 
   #[tokio::test]
@@ -4840,7 +4848,10 @@ mod tests {
     let interceptor = Arc::new(CountingInterceptor::default());
     engine.set_interceptor(interceptor.clone());
     // A cache that holds nothing: DoGet must produce the result itself.
-    engine.interceptions = InterceptionCache::new(std::time::Duration::from_secs(60), 0, 0);
+    engine.statements = StatementCache::new(StatementCacheLimits {
+      max_held_bytes: 0,
+      ..StatementCacheLimits::default()
+    });
     let sql = "LATEST readings";
 
     let alice = as_user("alice");
@@ -4848,9 +4859,9 @@ mod tests {
     assert_eq!(rows, 3);
     assert_eq!(interceptor.executions_of(sql), 2);
 
-    // The DoGet execution is still checked against its caller.
+    // Another principal cannot redeem alice's statement.
     let denied = info_then_get(&engine, sql, &alice, &as_user("mallory")).await;
-    assert!(matches!(denied, Err(SqlError::InvalidCommand(ref m)) if m == "permission denied"));
+    assert!(matches!(denied, Err(SqlError::StatementNotFound(_))));
   }
 
   #[tokio::test]
@@ -5053,6 +5064,21 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_prepared_get_flight_info_replaces_its_held_result() {
+    let (engine, _) = policy_engine().await;
+    let alice = as_user("alice");
+    let handle = prepare_as(&engine, SELECT_TABLE, &alice).await.unwrap();
+
+    for _ in 0..3 {
+      prepared_info(&engine, &handle, &alice).await.unwrap();
+    }
+    assert_eq!(engine.statements.len(), 1);
+    assert_eq!(engine.statements.held_len(), 1);
+    prepared_get(&engine, &handle, &alice).await.unwrap();
+    assert_eq!(engine.statements.len(), 0);
+  }
+
+  #[tokio::test]
   async fn test_prepared_query_rewrite_matches_statement_path() {
     use futures::TryStreamExt;
 
@@ -5080,9 +5106,9 @@ mod tests {
     let handle = prepare_as(&engine, SELECT_TABLE, &alice).await.unwrap();
     let info = prepared_info(&engine, &handle, &alice).await.unwrap();
     assert_eq!(info.schema, PolicyInterceptor::filtered().schema());
-    assert_eq!(engine.interceptions.len(), 1);
+    assert_eq!(engine.statements.held_len(), 1);
     let held = prepared_get(&engine, &handle, &alice).await.unwrap();
-    assert_eq!(engine.interceptions.len(), 0);
+    assert_eq!(engine.statements.held_len(), 0);
     let fresh = prepared_get(&engine, &handle, &alice).await.unwrap();
 
     assert_eq!(statement, vec![PolicyInterceptor::filtered()]);

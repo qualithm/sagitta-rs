@@ -1,0 +1,599 @@
+//! Short-lived store for client statements awaiting their `DoGet`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use tracing::{debug, warn};
+
+use crate::interceptor::{InterceptContext, QueryInterception};
+use crate::sql::{SqlError, SqlResult};
+
+/// Bytes in a statement handle: 128 bits from a CSPRNG.
+const HANDLE_LEN: usize = 16;
+
+/// Default time a statement can be redeemed after `GetFlightInfo`.
+const DEFAULT_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Default time an interceptor result is held for its caller.
+const DEFAULT_HELD_TTL: Duration = Duration::from_secs(60);
+
+/// Default most statements held for one principal.
+const DEFAULT_MAX_STATEMENTS_PER_PRINCIPAL: usize = 1024;
+
+/// Default most SQL text held for one principal.
+const DEFAULT_MAX_QUERY_BYTES_PER_PRINCIPAL: usize = 16 * 1024 * 1024;
+
+/// Default most statements held across all principals.
+const DEFAULT_MAX_STATEMENTS: usize = 10_000;
+
+/// Default most SQL text held across all principals.
+const DEFAULT_MAX_QUERY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default most Arrow memory held across all interceptor results.
+const DEFAULT_MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Limits on what a [`StatementCache`] holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StatementCacheLimits {
+  /// Time a statement can be redeemed after it is issued.
+  pub ttl: Duration,
+  /// Time an interceptor result is held for the caller that produced it.
+  pub held_ttl: Duration,
+  /// Most statements held for one principal; its oldest is dropped past this.
+  pub max_statements_per_principal: usize,
+  /// Most SQL text held for one principal; its oldest is dropped past this,
+  /// and a single statement larger than this is refused.
+  pub max_query_bytes_per_principal: usize,
+  /// Most statements held across all principals; a new one is refused past this.
+  pub max_statements: usize,
+  /// Most SQL text held across all principals; a new statement is refused past this.
+  pub max_query_bytes: usize,
+  /// Most Arrow memory held across all interceptor results.
+  pub max_held_bytes: usize,
+}
+
+impl Default for StatementCacheLimits {
+  fn default() -> Self {
+    Self {
+      ttl: DEFAULT_TTL,
+      held_ttl: DEFAULT_HELD_TTL,
+      max_statements_per_principal: DEFAULT_MAX_STATEMENTS_PER_PRINCIPAL,
+      max_query_bytes_per_principal: DEFAULT_MAX_QUERY_BYTES_PER_PRINCIPAL,
+      max_statements: DEFAULT_MAX_STATEMENTS,
+      max_query_bytes: DEFAULT_MAX_QUERY_BYTES,
+      max_held_bytes: DEFAULT_MAX_HELD_BYTES,
+    }
+  }
+}
+
+/// An interceptor result held for the caller that produced it.
+struct Held {
+  ctx: InterceptContext,
+  interception: QueryInterception,
+  bytes: usize,
+  inserted: Instant,
+}
+
+/// A statement issued at `GetFlightInfo`.
+struct Entry {
+  owner: Option<String>,
+  query: String,
+  held: Option<Held>,
+  inserted: Instant,
+}
+
+/// What one principal holds.
+#[derive(Default)]
+struct Usage {
+  statements: usize,
+  query_bytes: usize,
+}
+
+#[derive(Default)]
+struct State {
+  entries: HashMap<u128, Entry>,
+  usage: HashMap<Option<String>, Usage>,
+  query_bytes: usize,
+  held_bytes: usize,
+}
+
+impl State {
+  fn remove(&mut self, id: u128) -> Option<Entry> {
+    let mut entry = self.entries.remove(&id)?;
+    self.drop_held(&mut entry);
+    self.query_bytes -= entry.query.len();
+    if let Some(usage) = self.usage.get_mut(&entry.owner) {
+      usage.statements -= 1;
+      usage.query_bytes -= entry.query.len();
+      if usage.statements == 0 {
+        self.usage.remove(&entry.owner);
+      }
+    }
+    Some(entry)
+  }
+
+  /// Release `entry`'s held result from the byte tally and return it.
+  fn drop_held(&mut self, entry: &mut Entry) -> Option<Held> {
+    let held = entry.held.take()?;
+    self.held_bytes -= held.bytes;
+    Some(held)
+  }
+
+  fn purge_expired(&mut self, now: Instant, limits: &StatementCacheLimits) {
+    let expired: Vec<u128> = self
+      .entries
+      .iter()
+      .filter(|(_, e)| now.duration_since(e.inserted) >= limits.ttl)
+      .map(|(id, _)| *id)
+      .collect();
+    for id in expired {
+      self.remove(id);
+    }
+    let mut released = 0;
+    for entry in self.entries.values_mut() {
+      if entry
+        .held
+        .as_ref()
+        .is_some_and(|h| now.duration_since(h.inserted) >= limits.held_ttl)
+      {
+        released += entry.held.take().map_or(0, |h| h.bytes);
+      }
+    }
+    self.held_bytes -= released;
+  }
+
+  /// Drop the oldest statement `owner` holds; `false` when it holds none.
+  fn evict_oldest_of(&mut self, owner: &Option<String>) -> bool {
+    let oldest = self
+      .entries
+      .iter()
+      .filter(|(_, e)| &e.owner == owner)
+      .min_by_key(|(_, e)| e.inserted)
+      .map(|(id, _)| *id);
+    oldest.is_some_and(|id| self.remove(id).is_some())
+  }
+
+  /// Release the oldest held interceptor result, keeping its statement;
+  /// `false` when none is held.
+  fn release_oldest_held(&mut self) -> bool {
+    let oldest = self
+      .entries
+      .iter_mut()
+      .filter(|(_, e)| e.held.is_some())
+      .min_by_key(|(_, e)| e.held.as_ref().map(|h| h.inserted));
+    let released = oldest.and_then(|(_, e)| e.held.take()).map(|h| h.bytes);
+    released.is_some_and(|bytes| {
+      self.held_bytes -= bytes;
+      true
+    })
+  }
+}
+
+/// Decode a statement handle into its id.
+fn handle_id(handle: &[u8]) -> Option<u128> {
+  let bytes: [u8; HANDLE_LEN] = handle.try_into().ok()?;
+  Some(u128::from_be_bytes(bytes))
+}
+
+/// Holds the SQL of each statement issued at `GetFlightInfo` under an
+/// unguessable handle, so tickets and logs carry the handle, never the SQL.
+///
+/// A statement can be redeemed until it expires, only by the principal that
+/// issued it; to any other it is unknown. An interceptor result produced at
+/// `GetFlightInfo` is held with it for the caller that produced it and handed
+/// out at most once; a result that misses (expired, released, redeemed or
+/// produced under another context) is produced again at `DoGet`.
+pub(crate) struct StatementCache {
+  state: Mutex<State>,
+  limits: StatementCacheLimits,
+}
+
+impl Default for StatementCache {
+  fn default() -> Self {
+    Self::new(StatementCacheLimits::default())
+  }
+}
+
+impl StatementCache {
+  /// Create a cache with `limits`.
+  pub(crate) fn new(limits: StatementCacheLimits) -> Self {
+    Self {
+      state: Mutex::new(State::default()),
+      limits,
+    }
+  }
+
+  /// Hold `query` (and the interceptor result `ctx` produced for it, if any)
+  /// and return the handle that redeems it.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::ResourceExhausted`] when `query` alone exceeds the
+  /// per-principal byte limit, or the cache is full across all principals.
+  pub(crate) fn insert(
+    &self,
+    ctx: &InterceptContext,
+    query: &str,
+    interception: Option<QueryInterception>,
+  ) -> SqlResult<Bytes> {
+    if query.len() > self.limits.max_query_bytes_per_principal {
+      return Err(SqlError::ResourceExhausted(
+        "statement exceeds the per-principal statement byte limit".to_string(),
+      ));
+    }
+    let now = Instant::now();
+    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.purge_expired(now, &self.limits);
+
+    let owner = ctx.principal.clone();
+    loop {
+      let usage = state.usage.get(&owner);
+      let full = usage.is_some_and(|u| {
+        u.statements >= self.limits.max_statements_per_principal
+          || u.query_bytes + query.len() > self.limits.max_query_bytes_per_principal
+      });
+      if !full || !state.evict_oldest_of(&owner) {
+        break;
+      }
+    }
+    if state.entries.len() >= self.limits.max_statements
+      || state.query_bytes + query.len() > self.limits.max_query_bytes
+    {
+      warn!("statement_cache_full");
+      return Err(SqlError::ResourceExhausted(
+        "too many statements awaiting DoGet".to_string(),
+      ));
+    }
+
+    let held = interception.and_then(|interception| {
+      let bytes: usize = interception
+        .batches
+        .iter()
+        .map(|b| b.get_array_memory_size())
+        .sum();
+      if bytes > self.limits.max_held_bytes {
+        debug!(bytes, "interception_not_held");
+        return None;
+      }
+      Some(Held {
+        ctx: ctx.clone(),
+        interception,
+        bytes,
+        inserted: now,
+      })
+    });
+    if let Some(held) = &held {
+      while state.held_bytes + held.bytes > self.limits.max_held_bytes
+        && state.release_oldest_held()
+      {}
+    }
+
+    let mut id = rand::random::<u128>();
+    while state.entries.contains_key(&id) {
+      id = rand::random::<u128>();
+    }
+    state.held_bytes += held.as_ref().map_or(0, |h| h.bytes);
+    state.query_bytes += query.len();
+    let usage = state.usage.entry(owner.clone()).or_default();
+    usage.statements += 1;
+    usage.query_bytes += query.len();
+    state.entries.insert(
+      id,
+      Entry {
+        owner,
+        query: query.to_string(),
+        held,
+        inserted: now,
+      },
+    );
+    Ok(Bytes::copy_from_slice(&id.to_be_bytes()))
+  }
+
+  /// Forget the statement `handle` names, if any.
+  pub(crate) fn discard(&self, handle: &[u8]) {
+    if let Some(id) = handle_id(handle) {
+      let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      state.remove(id);
+    }
+  }
+
+  /// The SQL `handle` names, and the interceptor result held for `ctx` with
+  /// it, which is taken. `None` when the handle is unknown, expired or was
+  /// issued to another principal.
+  pub(crate) fn get(
+    &self,
+    handle: &[u8],
+    ctx: &InterceptContext,
+  ) -> Option<(String, Option<QueryInterception>)> {
+    self.redeem(handle, ctx, false)
+  }
+
+  /// As [`get`](Self::get), and forget the statement.
+  pub(crate) fn remove(
+    &self,
+    handle: &[u8],
+    ctx: &InterceptContext,
+  ) -> Option<(String, Option<QueryInterception>)> {
+    self.redeem(handle, ctx, true)
+  }
+
+  fn redeem(
+    &self,
+    handle: &[u8],
+    ctx: &InterceptContext,
+    remove: bool,
+  ) -> Option<(String, Option<QueryInterception>)> {
+    let id = handle_id(handle)?;
+    let now = Instant::now();
+    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.purge_expired(now, &self.limits);
+    if state.entries.get(&id)?.owner != ctx.principal {
+      return None;
+    }
+    let mut entry = state.entries.remove(&id)?;
+    let held = match &entry.held {
+      Some(held) if &held.ctx == ctx => state.drop_held(&mut entry).map(|h| h.interception),
+      Some(_) => {
+        warn!(principal = ?ctx.principal, "interception_handle_caller_mismatch");
+        None
+      }
+      None => None,
+    };
+    let query = entry.query.clone();
+    state.entries.insert(id, entry);
+    if remove {
+      state.remove(id);
+    }
+    Some((query, held))
+  }
+
+  /// Number of statements currently held.
+  #[cfg(test)]
+  pub(crate) fn len(&self) -> usize {
+    self.state.lock().unwrap().entries.len()
+  }
+
+  /// Number of interceptor results currently held.
+  #[cfg(test)]
+  pub(crate) fn held_len(&self) -> usize {
+    let state = self.state.lock().unwrap();
+    state.entries.values().filter(|e| e.held.is_some()).count()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+
+  use arrow_array::{Int64Array, RecordBatch};
+  use arrow_schema::{DataType, Field, Schema};
+
+  use super::*;
+
+  fn interception(rows: i64) -> QueryInterception {
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(Int64Array::from_iter_values(0..rows))],
+    )
+    .unwrap();
+    QueryInterception {
+      schema,
+      batches: vec![batch],
+    }
+  }
+
+  fn user(name: &str) -> InterceptContext {
+    InterceptContext {
+      principal: Some(name.to_string()),
+      read_only: false,
+    }
+  }
+
+  fn rows(held: Option<QueryInterception>) -> Option<usize> {
+    held.map(|h| h.batches[0].num_rows())
+  }
+
+  #[test]
+  fn test_handle_is_random_and_carries_no_sql() {
+    let cache = StatementCache::default();
+    let sql = "SELECT secret FROM accounts";
+    let first = cache.insert(&user("alice"), sql, None).unwrap();
+    let second = cache.insert(&user("alice"), sql, None).unwrap();
+    assert_eq!(first.len(), HANDLE_LEN);
+    assert_ne!(first, second);
+    for handle in [&first, &second] {
+      assert!(!handle.windows(6).any(|w| w == b"SELECT"));
+      assert!(!String::from_utf8_lossy(handle).contains("secret"));
+    }
+    assert_eq!(cache.get(&first, &user("alice")).unwrap().0, sql);
+  }
+
+  #[test]
+  fn test_unknown_or_malformed_handle_misses() {
+    let cache = StatementCache::default();
+    cache.insert(&user("alice"), "SELECT 1", None).unwrap();
+    assert!(cache.get(b"SELECT 1", &user("alice")).is_none());
+    assert!(cache.get(&[0; HANDLE_LEN], &user("alice")).is_none());
+  }
+
+  #[test]
+  fn test_held_result_taken_once_by_its_caller() {
+    let cache = StatementCache::default();
+    let handle = cache
+      .insert(&user("alice"), "SELECT 1", Some(interception(3)))
+      .unwrap();
+
+    // Another principal does not see the statement at all.
+    assert!(cache.get(&handle, &user("mallory")).is_none());
+    assert!(cache.get(&handle, &InterceptContext::default()).is_none());
+    // The same principal under another context gets the statement, not the result.
+    let mut read_only = user("alice");
+    read_only.read_only = true;
+    assert!(cache.get(&handle, &read_only).unwrap().1.is_none());
+
+    assert_eq!(rows(cache.get(&handle, &user("alice")).unwrap().1), Some(3));
+    assert!(cache.get(&handle, &user("alice")).unwrap().1.is_none());
+    assert_eq!(cache.held_len(), 0);
+    assert_eq!(cache.len(), 1);
+  }
+
+  #[test]
+  fn test_remove_forgets_the_statement() {
+    let cache = StatementCache::default();
+    let handle = cache
+      .insert(&user("alice"), "SELECT 1", Some(interception(1)))
+      .unwrap();
+    assert_eq!(
+      rows(cache.remove(&handle, &user("alice")).unwrap().1),
+      Some(1)
+    );
+    assert!(cache.get(&handle, &user("alice")).is_none());
+    assert_eq!(cache.len(), 0);
+  }
+
+  #[test]
+  fn test_statements_expire() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      ttl: Duration::ZERO,
+      ..StatementCacheLimits::default()
+    });
+    let handle = cache.insert(&user("alice"), "SELECT 1", None).unwrap();
+    assert!(cache.get(&handle, &user("alice")).is_none());
+    assert_eq!(cache.len(), 0);
+  }
+
+  #[test]
+  fn test_held_results_expire_before_their_statement() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      held_ttl: Duration::ZERO,
+      ..StatementCacheLimits::default()
+    });
+    let handle = cache
+      .insert(&user("alice"), "SELECT 1", Some(interception(1)))
+      .unwrap();
+    let (query, held) = cache.get(&handle, &user("alice")).unwrap();
+    assert_eq!(query, "SELECT 1");
+    assert!(held.is_none());
+  }
+
+  #[test]
+  fn test_statement_limit_evicts_the_principals_oldest() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      max_statements_per_principal: 2,
+      ..StatementCacheLimits::default()
+    });
+    let bob = cache.insert(&user("bob"), "q0", None).unwrap();
+    let first = cache.insert(&user("a"), "q1", None).unwrap();
+    let second = cache.insert(&user("a"), "q2", None).unwrap();
+    let third = cache.insert(&user("a"), "q3", None).unwrap();
+    assert_eq!(cache.len(), 3);
+    assert!(cache.get(&first, &user("a")).is_none());
+    assert!(cache.get(&second, &user("a")).is_some());
+    assert!(cache.get(&third, &user("a")).is_some());
+    assert!(cache.get(&bob, &user("bob")).is_some());
+  }
+
+  #[test]
+  fn test_query_byte_limit_evicts_the_principals_oldest() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      max_query_bytes_per_principal: 10,
+      ..StatementCacheLimits::default()
+    });
+    let first = cache.insert(&user("a"), "SELECT", None).unwrap();
+    let second = cache.insert(&user("a"), "SELECT", None).unwrap();
+    assert!(cache.get(&first, &user("a")).is_none());
+    assert!(cache.get(&second, &user("a")).is_some());
+  }
+
+  #[test]
+  fn test_held_byte_limit() {
+    let one = interception(1000);
+    let size: usize = one.batches.iter().map(|b| b.get_array_memory_size()).sum();
+    let cache = StatementCache::new(StatementCacheLimits {
+      max_held_bytes: size + size / 2,
+      ..StatementCacheLimits::default()
+    });
+
+    // Too large on its own: the statement is held, the result is not.
+    let big = cache
+      .insert(&user("a"), "big", Some(interception(100_000)))
+      .unwrap();
+    assert!(cache.get(&big, &user("a")).unwrap().1.is_none());
+
+    let first = cache.insert(&user("a"), "q1", Some(one)).unwrap();
+    let second = cache
+      .insert(&user("a"), "q2", Some(interception(1000)))
+      .unwrap();
+    assert_eq!(cache.held_len(), 1);
+    assert!(cache.get(&first, &user("a")).unwrap().1.is_none());
+    assert!(cache.get(&second, &user("a")).unwrap().1.is_some());
+  }
+
+  #[test]
+  fn test_other_principal_cannot_redeem() {
+    let cache = StatementCache::default();
+    let handle = cache.insert(&user("alice"), "SELECT 1", None).unwrap();
+    assert!(cache.get(&handle, &user("bob")).is_none());
+    assert!(cache.remove(&handle, &user("bob")).is_none());
+    assert_eq!(cache.get(&handle, &user("alice")).unwrap().0, "SELECT 1");
+  }
+
+  #[test]
+  fn test_oversized_statement_is_refused_without_evicting() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      max_query_bytes_per_principal: 8,
+      ..StatementCacheLimits::default()
+    });
+    let kept = cache.insert(&user("a"), "SELECT 1", None).unwrap();
+    let err = cache.insert(&user("a"), "SELECT 12345", None).unwrap_err();
+    assert!(matches!(err, SqlError::ResourceExhausted(_)), "{err}");
+    assert!(cache.get(&kept, &user("a")).is_some());
+  }
+
+  #[test]
+  fn test_global_statement_limit_refuses_without_evicting_others() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      max_statements: 2,
+      ..StatementCacheLimits::default()
+    });
+    let a = cache.insert(&user("a"), "q1", None).unwrap();
+    let b = cache.insert(&user("b"), "q2", None).unwrap();
+    let err = cache.insert(&user("c"), "q3", None).unwrap_err();
+    assert_eq!(
+      tonic::Status::from(err).code(),
+      tonic::Code::ResourceExhausted
+    );
+    assert!(cache.get(&a, &user("a")).is_some());
+    assert!(cache.get(&b, &user("b")).is_some());
+
+    // Freeing a slot lets a new statement in.
+    cache.discard(&a);
+    assert!(cache.insert(&user("c"), "q3", None).is_ok());
+  }
+
+  #[test]
+  fn test_global_byte_limit_refuses_without_evicting_others() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      max_query_bytes: 10,
+      ..StatementCacheLimits::default()
+    });
+    let a = cache.insert(&user("a"), "SELECT", None).unwrap();
+    let err = cache.insert(&user("b"), "SELECT", None).unwrap_err();
+    assert!(matches!(err, SqlError::ResourceExhausted(_)), "{err}");
+    assert!(cache.get(&a, &user("a")).is_some());
+    assert!(cache.insert(&user("b"), "SEL", None).is_ok());
+  }
+
+  #[test]
+  fn test_discard_ignores_malformed_handles() {
+    let cache = StatementCache::default();
+    let handle = cache.insert(&user("a"), "q", None).unwrap();
+    cache.discard(b"short");
+    assert_eq!(cache.len(), 1);
+    cache.discard(&handle);
+    assert_eq!(cache.len(), 0);
+  }
+}
