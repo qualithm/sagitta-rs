@@ -12,6 +12,21 @@ use subtle::ConstantTimeEq;
 /// Random bytes in each token minted by [`InMemoryUserStore`].
 const TOKEN_BYTES: usize = 32;
 
+/// The fixed test users and their public passwords: `admin` with full access and `reader`
+/// with read-only access.
+pub(crate) const INSECURE_TEST_USERS: [(&str, &str, AccessLevel); 2] = [
+  ("admin", "admin123", AccessLevel::FullAccess),
+  ("reader", "reader123", AccessLevel::ReadOnly),
+];
+
+/// Password of the insecure `admin` test user.
+#[cfg(test)]
+pub(crate) const TEST_ADMIN_PASSWORD: &str = INSECURE_TEST_USERS[0].1;
+
+/// Password of the insecure `reader` test user.
+#[cfg(test)]
+pub(crate) const TEST_READER_PASSWORD: &str = INSECURE_TEST_USERS[1].1;
+
 /// User access level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessLevel {
@@ -152,24 +167,24 @@ impl InMemoryUserStore {
     }
   }
 
-  /// Create user store with the fixed test users `admin` and `reader`.
+  /// Create a user store holding the insecure test users `admin` (full access) and `reader`
+  /// (read-only).
   ///
-  /// Their passwords are public, so never use this outside development and tests.
-  pub fn with_test_users() -> Self {
-    let mut users = HashMap::new();
-    users.insert(
-      "admin".to_string(),
-      ("admin123".to_string(), AccessLevel::FullAccess),
-    );
-    users.insert(
-      "reader".to_string(),
-      ("reader123".to_string(), AccessLevel::ReadOnly),
-    );
-    Self {
-      users,
-      tokens: std::sync::RwLock::new(HashMap::new()),
-      token_ttl_secs: 3600,
+  /// Their passwords are public, so anyone can sign in as them. Only for tests and local
+  /// development, behind the `test-fixtures` feature.
+  #[cfg(any(test, feature = "test-fixtures"))]
+  pub fn with_insecure_test_users() -> Self {
+    Self::insecure_test_users()
+  }
+
+  /// The store behind [`with_insecure_test_users`](Self::with_insecure_test_users), also used by
+  /// `Sagitta` when `enable_test_fixtures` is set.
+  pub(crate) fn insecure_test_users() -> Self {
+    let mut store = Self::new();
+    for (username, password, access) in INSECURE_TEST_USERS {
+      store.add_user(username, password, access);
     }
+    store
   }
 
   /// Add a user to the store.
@@ -265,8 +280,8 @@ mod tests {
 
   #[test]
   fn test_authenticate_valid_user() {
-    let store = InMemoryUserStore::with_test_users();
-    let user = store.authenticate("admin", "admin123");
+    let store = InMemoryUserStore::with_insecure_test_users();
+    let user = store.authenticate("admin", TEST_ADMIN_PASSWORD);
     assert!(user.is_some());
     let user = user.unwrap();
     assert_eq!(user.username, "admin");
@@ -275,22 +290,22 @@ mod tests {
 
   #[test]
   fn test_authenticate_invalid_password() {
-    let store = InMemoryUserStore::with_test_users();
+    let store = InMemoryUserStore::with_insecure_test_users();
     let user = store.authenticate("admin", "wrong");
     assert!(user.is_none());
   }
 
   #[test]
   fn test_authenticate_unknown_user() {
-    let store = InMemoryUserStore::with_test_users();
+    let store = InMemoryUserStore::with_insecure_test_users();
     let user = store.authenticate("unknown", "password");
     assert!(user.is_none());
   }
 
   #[test]
   fn test_token_creation_and_lookup() {
-    let store = InMemoryUserStore::with_test_users();
-    let user = store.authenticate("reader", "reader123").unwrap();
+    let store = InMemoryUserStore::with_insecure_test_users();
+    let user = store.authenticate("reader", TEST_READER_PASSWORD).unwrap();
     let token = store.create_token(&user);
 
     let looked_up = store.user_for_token(&token);
@@ -300,15 +315,15 @@ mod tests {
 
   #[test]
   fn test_reader_cannot_write() {
-    let store = InMemoryUserStore::with_test_users();
-    let user = store.authenticate("reader", "reader123").unwrap();
+    let store = InMemoryUserStore::with_insecure_test_users();
+    let user = store.authenticate("reader", TEST_READER_PASSWORD).unwrap();
     assert!(!user.can_write());
   }
 
   #[test]
   fn test_admin_can_write() {
-    let store = InMemoryUserStore::with_test_users();
-    let user = store.authenticate("admin", "admin123").unwrap();
+    let store = InMemoryUserStore::with_insecure_test_users();
+    let user = store.authenticate("admin", TEST_ADMIN_PASSWORD).unwrap();
     assert!(user.can_write());
   }
 
@@ -364,7 +379,7 @@ mod tests {
 
   #[test]
   fn test_invalid_token_returns_none() {
-    let store = InMemoryUserStore::with_test_users();
+    let store = InMemoryUserStore::with_insecure_test_users();
     let bad_token = AuthToken::new("nonexistent-token");
     assert!(store.user_for_token(&bad_token).is_none());
   }
@@ -372,8 +387,8 @@ mod tests {
   #[test]
   fn test_arc_user_store_authenticate_delegates() {
     use std::sync::Arc;
-    let store = Arc::new(InMemoryUserStore::with_test_users());
-    let user = store.authenticate("admin", "admin123");
+    let store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let user = store.authenticate("admin", TEST_ADMIN_PASSWORD);
     assert!(user.is_some());
   }
 
@@ -500,8 +515,8 @@ mod tests {
   #[test]
   fn test_arc_user_store_create_token_delegates() {
     use std::sync::Arc;
-    let store = Arc::new(InMemoryUserStore::with_test_users());
-    let user = store.authenticate("reader", "reader123").unwrap();
+    let store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let user = store.authenticate("reader", TEST_READER_PASSWORD).unwrap();
     let token = store.create_token(&user);
     let looked_up = store.user_for_token(&token);
     assert!(looked_up.is_some());

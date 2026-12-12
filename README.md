@@ -89,7 +89,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | _(root)_     | `listen_addr`                           | `0.0.0.0:50051` | Server listen address                                                              |
 | _(root)_     | `catalog_name`                          | `default`       | Catalog name for SQL queries                                                       |
 | _(root)_     | `default_schema`                        | `public`        | Default schema name                                                                |
-| _(root)_     | `enable_test_fixtures`                  | `false`         | Load test datasets on startup                                                      |
+| _(root)_     | `enable_test_fixtures`                  | `false`         | Load test datasets, plus users `admin`/`reader` with public passwords (warns)      |
 | `[logging]`  | `level`                                 | `info`          | Log level (trace/debug/info/warn/error)                                            |
 | `[logging]`  | `format`                                | `pretty`        | Log format (`pretty` or `json`)                                                    |
 | `[server]`   | `shutdown_timeout_secs`                 | `30`            | Graceful shutdown timeout                                                          |

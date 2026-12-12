@@ -284,34 +284,38 @@ impl Sagitta {
 
     let user_store: Arc<dyn UserStore> = self.user_store.unwrap_or_else(|| {
       if config.enable_test_fixtures {
-        warn!("test_fixture_users_installed");
-        Arc::new(InMemoryUserStore::with_test_users())
+        warn!(
+          users = ?crate::auth::INSECURE_TEST_USERS.map(|(username, _, _)| username),
+          "test_fixture_users_installed"
+        );
+        Arc::new(InMemoryUserStore::insecure_test_users())
       } else {
         Arc::new(InMemoryUserStore::new())
       }
     });
 
-    let mut service = SagittaService::build(
-      store,
-      user_store,
-      &config.catalog_name,
-      &config.default_schema,
-    )
-    .await
-    .with_handle_limits(config.sessions.handle_limits())
-    .with_anonymous_handshake(self.anonymous_handshake);
+    let mut builder = SagittaService::builder(store)
+      .user_store(user_store)
+      .catalog_name(config.catalog_name.as_str())
+      .default_schema(config.default_schema.as_str());
 
     if let Some(interceptor) = self.interceptor {
-      service = service.with_interceptor(interceptor);
+      builder = builder.interceptor(interceptor);
     }
 
     if let Some(extension) = self.session_extension {
-      service = service.with_session_extension(extension);
+      builder = builder.session_extension(extension);
     }
 
     for action in self.custom_actions {
-      service = service.register_action(action);
+      builder = builder.action(action);
     }
+
+    let mut service = builder
+      .build()
+      .await
+      .with_handle_limits(config.sessions.handle_limits())
+      .with_anonymous_handshake(self.anonymous_handshake);
 
     service = service.with_ipc_limits(config.server.ipc_limits());
 
@@ -792,13 +796,10 @@ mod tests {
     use tokio_stream::StreamExt;
     use tokio_stream::wrappers::TcpListenerStream;
 
-    let service = SagittaService::build(
-      Arc::new(MemoryStore::new()),
-      Arc::new(InMemoryUserStore::new()),
-      "default",
-      "public",
-    )
-    .await;
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .user_store(Arc::new(InMemoryUserStore::new()))
+      .build()
+      .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -1423,6 +1424,9 @@ mod tests {
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("WARN"), "{logs}");
     assert!(logs.contains("test_fixture_users_installed"), "{logs}");
+    for (username, _, _) in crate::auth::INSECURE_TEST_USERS {
+      assert!(logs.contains(username), "{logs}");
+    }
   }
 
   #[test]
