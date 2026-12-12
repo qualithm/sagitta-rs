@@ -1973,6 +1973,7 @@ impl FlightServiceTrait for SagittaService {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::auth::{TestUsers, random_password};
   use arrow_flight::BasicAuth;
   use prost::Message;
 
@@ -2001,18 +2002,32 @@ mod tests {
     request
   }
 
-  /// Create a `SagittaService` backed by the given store and shared test user store,
-  /// and return both with a valid admin token for that service.
+  /// Create a `SagittaService` backed by the given store and a test user store with random
+  /// passwords, and return both with a valid admin token for that service.
   async fn service_with_auth(
     store: Arc<dyn crate::Store>,
   ) -> (SagittaService, Arc<InMemoryUserStore>, crate::AuthToken) {
-    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let (service, user_store, token, _) = service_with_admin(store).await;
+    (service, user_store, token)
+  }
+
+  /// As [`service_with_auth`], also returning the admin password.
+  async fn service_with_admin(
+    store: Arc<dyn crate::Store>,
+  ) -> (
+    SagittaService,
+    Arc<InMemoryUserStore>,
+    crate::AuthToken,
+    String,
+  ) {
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
     let admin = user_store
-      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
+      .authenticate("admin", &users.admin_password)
       .unwrap();
     let token = user_store.create_token(&admin);
     let service = SagittaService::with_user_store(store, user_store.clone()).await;
-    (service, user_store, token)
+    (service, user_store, token, users.admin_password)
   }
 
   /// Create an authenticated `Request` wrapping `inner` using `token`.
@@ -2042,12 +2057,9 @@ mod tests {
     }
 
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service = SagittaService::with_user_store(
-      store,
-      Arc::new(InMemoryUserStore::with_insecure_test_users()),
-    )
-    .await
-    .with_interceptor(Arc::new(ClaimDeletes));
+    let service = SagittaService::with_user_store(store, Arc::new(TestUsers::new().store))
+      .await
+      .with_interceptor(Arc::new(ClaimDeletes));
 
     let cmd = arrow_flight::sql::CommandStatementUpdate {
       query: "DELETE FROM whatever".to_string(),
@@ -2071,14 +2083,11 @@ mod tests {
     let applied_cb = applied.clone();
 
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service = SagittaService::with_user_store(
-      store,
-      Arc::new(InMemoryUserStore::with_insecure_test_users()),
-    )
-    .await
-    .with_session_extension(Arc::new(move |_ctx: &SessionContext| {
-      applied_cb.store(true, Ordering::SeqCst);
-    }));
+    let service = SagittaService::with_user_store(store, Arc::new(TestUsers::new().store))
+      .await
+      .with_session_extension(Arc::new(move |_ctx: &SessionContext| {
+        applied_cb.store(true, Ordering::SeqCst);
+      }));
 
     // The callback runs against the engine's live SessionContext at registration.
     assert!(
@@ -2146,12 +2155,9 @@ mod tests {
 
     let interceptor = Arc::new(RecordingInterceptor::default());
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service = SagittaService::with_user_store(
-      store,
-      Arc::new(InMemoryUserStore::with_insecure_test_users()),
-    )
-    .await
-    .with_interceptor(interceptor.clone());
+    let service = SagittaService::with_user_store(store, Arc::new(TestUsers::new().store))
+      .await
+      .with_interceptor(interceptor.clone());
 
     let cmd = CommandStatementUpdate {
       query: "DELETE FROM whatever".to_string(),
@@ -2174,39 +2180,43 @@ mod tests {
 
   #[test]
   fn test_basic_auth_encoding() {
-    let payload = encode_basic_auth("admin", crate::auth::TEST_ADMIN_PASSWORD);
+    let password = random_password();
+    let payload = encode_basic_auth("admin", &password);
     let decoded = BasicAuth::decode(payload.as_ref()).unwrap();
     assert_eq!(decoded.username, "admin");
-    assert_eq!(decoded.password, crate::auth::TEST_ADMIN_PASSWORD);
+    assert_eq!(decoded.password, password);
   }
 
   #[test]
   fn test_user_store_authentication() {
-    let store = InMemoryUserStore::with_insecure_test_users();
+    let TestUsers {
+      store,
+      admin_password,
+      reader_password,
+    } = TestUsers::new();
 
     // Valid admin
-    let user = store.authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD);
+    let user = store.authenticate("admin", &admin_password);
     assert!(user.is_some());
     let user = user.unwrap();
     assert!(user.can_write());
 
     // Valid reader
-    let user = store.authenticate("reader", crate::auth::TEST_READER_PASSWORD);
+    let user = store.authenticate("reader", &reader_password);
     assert!(user.is_some());
     let user = user.unwrap();
     assert!(!user.can_write());
 
     // Invalid credentials
-    assert!(store.authenticate("admin", "wrong").is_none());
-    assert!(store.authenticate("unknown", "password").is_none());
+    assert!(store.authenticate("admin", &reader_password).is_none());
+    assert!(store.authenticate("unknown", &admin_password).is_none());
   }
 
   #[test]
   fn test_token_generation_and_lookup() {
-    let store = InMemoryUserStore::with_insecure_test_users();
-    let user = store
-      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
-      .unwrap();
+    let users = TestUsers::new();
+    let store = users.store;
+    let user = store.authenticate("admin", &users.admin_password).unwrap();
     let token = store.create_token(&user);
 
     // Token should look up the user
@@ -2271,7 +2281,7 @@ mod tests {
     let mut request = Request::new(());
     request.metadata_mut().insert(
       "authorization",
-      MetadataValue::try_from("Basic dXNlcjpwYXNz").unwrap(),
+      MetadataValue::try_from(basic_header(&format!("user:{}", random_password()))).unwrap(),
     );
 
     let token = SagittaService::extract_bearer_token(&request);
@@ -2284,11 +2294,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create a token for admin user
     let admin = user_store
-      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
+      .authenticate("admin", &users.admin_password)
       .unwrap();
     let token = user_store.create_token(&admin);
 
@@ -2350,11 +2361,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create a token for reader user
     let reader = user_store
-      .authenticate("reader", crate::auth::TEST_READER_PASSWORD)
+      .authenticate("reader", &users.reader_password)
       .unwrap();
     let token = user_store.create_token(&reader);
 
@@ -4010,6 +4022,7 @@ mod tests {
     mut client: arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
     rpc: &str,
     auth: Option<&str>,
+    admin_password: &str,
   ) -> Result<(), Status> {
     fn with_auth<T>(inner: T, auth: Option<&str>) -> Request<T> {
       let mut request = Request::new(inner);
@@ -4028,7 +4041,7 @@ mod tests {
       "Handshake" => {
         let request = HandshakeRequest {
           protocol_version: 0,
-          payload: encode_basic_auth("admin", crate::auth::TEST_ADMIN_PASSWORD),
+          payload: encode_basic_auth("admin", admin_password),
         };
         let stream = futures::stream::iter(vec![request]);
         let _: Vec<_> = client
@@ -4136,8 +4149,8 @@ mod tests {
       }
     }
 
-    let (service, _, token) =
-      service_with_auth(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
+    let (service, _, token, password) =
+      service_with_admin(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
     let service = service.register_action(Arc::new(Probe));
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
@@ -4187,7 +4200,7 @@ mod tests {
 
     for rpc in &rpcs {
       for auth in [None, Some("Bearer not-a-valid-token")] {
-        let result = call_rpc(client.clone(), rpc, auth).await;
+        let result = call_rpc(client.clone(), rpc, auth, &password).await;
         if anonymous_allowed.contains(&rpc.as_str()) {
           assert!(result.is_ok(), "{rpc} with {auth:?}: {result:?}");
         } else {
@@ -4202,10 +4215,12 @@ mod tests {
     }
 
     // A valid token passes authentication, so the refusals above are about the caller.
-    call_rpc(client.clone(), "ListActions", Some(&valid))
+    call_rpc(client.clone(), "ListActions", Some(&valid), &password)
       .await
       .unwrap();
-    call_rpc(client, "probe", Some(&valid)).await.unwrap();
+    call_rpc(client, "probe", Some(&valid), &password)
+      .await
+      .unwrap();
 
     server.abort();
   }
@@ -4494,11 +4509,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create token for read-only user
     let reader = user_store
-      .authenticate("reader", crate::auth::TEST_READER_PASSWORD)
+      .authenticate("reader", &users.reader_password)
       .unwrap();
     let token = user_store.create_token(&reader);
 
@@ -4527,11 +4543,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create token for admin user
     let admin = user_store
-      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
+      .authenticate("admin", &users.admin_password)
       .unwrap();
     let token = user_store.create_token(&admin);
 
@@ -5578,10 +5595,11 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Authenticate like handshake does internally
-    let user = user_store.authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD);
+    let user = user_store.authenticate("admin", &users.admin_password);
     assert!(user.is_some());
     let user = user.unwrap();
 
@@ -5597,8 +5615,10 @@ mod tests {
 
   #[test]
   fn test_handshake_invalid_credentials_authentication_fails() {
-    let user_store = InMemoryUserStore::with_insecure_test_users();
-    let result = user_store.authenticate("admin", "wrongpassword");
+    let users = TestUsers::new();
+    let result = users
+      .store
+      .authenticate("admin", &format!("{}x", users.admin_password));
     assert!(result.is_none());
   }
 
@@ -5612,10 +5632,6 @@ mod tests {
 
   fn basic_header(credentials: &str) -> String {
     format!("Basic {}", BASE64_STANDARD.encode(credentials))
-  }
-
-  fn random_password() -> String {
-    format!("{:032x}", rand::random::<u128>())
   }
 
   /// A service whose only user is `admin`, with the returned password.
