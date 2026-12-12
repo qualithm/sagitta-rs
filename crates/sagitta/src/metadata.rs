@@ -7,11 +7,10 @@ use std::sync::{Arc, LazyLock};
 use crate::Store;
 use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch, StringArray, UInt8Array};
 use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder};
-use arrow_flight::sql::{Nullable, Searchable, SqlInfo, XdbcDataType};
+use arrow_flight::sql::{Command, Nullable, Searchable, SqlInfo, XdbcDataType};
 use arrow_flight::{IpcMessage, SchemaAsIpc};
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use bytes::Bytes;
 use tracing::{debug, info};
 
 use crate::catalog::StoreCatalog;
@@ -22,9 +21,6 @@ pub const DEFAULT_CATALOG: &str = "default";
 
 /// Default schema name for Sagitta.
 pub const DEFAULT_SCHEMA: &str = "public";
-
-/// Metadata query handle prefix.
-const METADATA_HANDLE_PREFIX: &str = "meta_";
 
 /// Types of metadata queries.
 #[derive(Debug, Clone)]
@@ -108,93 +104,54 @@ pub enum MetadataQuery {
 }
 
 impl MetadataQuery {
-  /// Encode metadata query to a handle for ticket generation.
-  pub fn to_handle(&self) -> Bytes {
-    match self {
-      MetadataQuery::GetCatalogs => Bytes::from(format!("{METADATA_HANDLE_PREFIX}catalogs")),
-      MetadataQuery::GetDbSchemas { .. } => Bytes::from(format!("{METADATA_HANDLE_PREFIX}schemas")),
-      MetadataQuery::GetTables { include_schema, .. } => {
-        if *include_schema {
-          Bytes::from(format!("{METADATA_HANDLE_PREFIX}tables_with_schema"))
-        } else {
-          Bytes::from(format!("{METADATA_HANDLE_PREFIX}tables"))
-        }
-      }
-      MetadataQuery::GetTableTypes => Bytes::from(format!("{METADATA_HANDLE_PREFIX}table_types")),
-      MetadataQuery::GetPrimaryKeys { .. } => {
-        Bytes::from(format!("{METADATA_HANDLE_PREFIX}primary_keys"))
-      }
-      MetadataQuery::GetExportedKeys { .. } => {
-        Bytes::from(format!("{METADATA_HANDLE_PREFIX}exported_keys"))
-      }
-      MetadataQuery::GetImportedKeys { .. } => {
-        Bytes::from(format!("{METADATA_HANDLE_PREFIX}imported_keys"))
-      }
-      MetadataQuery::GetCrossReference { .. } => {
-        Bytes::from(format!("{METADATA_HANDLE_PREFIX}cross_reference"))
-      }
-      MetadataQuery::GetSqlInfo { .. } => Bytes::from(format!("{METADATA_HANDLE_PREFIX}sql_info")),
-      MetadataQuery::GetXdbcTypeInfo { .. } => {
-        Bytes::from(format!("{METADATA_HANDLE_PREFIX}xdbc_type_info"))
-      }
-    }
-  }
-
-  /// Parse a handle back to a metadata query.
-  pub fn from_handle(handle: &Bytes) -> Option<Self> {
-    let handle_str = String::from_utf8(handle.to_vec()).ok()?;
-    if !handle_str.starts_with(METADATA_HANDLE_PREFIX) {
-      return None;
-    }
-    let query_type = &handle_str[METADATA_HANDLE_PREFIX.len()..];
-    match query_type {
-      "catalogs" => Some(MetadataQuery::GetCatalogs),
-      "schemas" => Some(MetadataQuery::GetDbSchemas {
-        catalog: None,
-        schema_filter_pattern: None,
-      }),
-      "tables" => Some(MetadataQuery::GetTables {
-        catalog: None,
-        db_schema_filter_pattern: None,
-        table_name_filter_pattern: None,
-        table_types: vec![],
-        include_schema: false,
-      }),
-      "tables_with_schema" => Some(MetadataQuery::GetTables {
-        catalog: None,
-        db_schema_filter_pattern: None,
-        table_name_filter_pattern: None,
-        table_types: vec![],
-        include_schema: true,
-      }),
-      "table_types" => Some(MetadataQuery::GetTableTypes),
-      "primary_keys" => Some(MetadataQuery::GetPrimaryKeys {
-        catalog: None,
-        db_schema: None,
-        table: String::new(),
-      }),
-      "exported_keys" => Some(MetadataQuery::GetExportedKeys {
-        catalog: None,
-        db_schema: None,
-        table: String::new(),
-      }),
-      "imported_keys" => Some(MetadataQuery::GetImportedKeys {
-        catalog: None,
-        db_schema: None,
-        table: String::new(),
-      }),
-      "cross_reference" => Some(MetadataQuery::GetCrossReference {
-        pk_catalog: None,
-        pk_db_schema: None,
-        pk_table: String::new(),
-        fk_catalog: None,
-        fk_db_schema: None,
-        fk_table: String::new(),
-      }),
-      "sql_info" => Some(MetadataQuery::GetSqlInfo { info: vec![] }),
-      "xdbc_type_info" => Some(MetadataQuery::GetXdbcTypeInfo { data_type: None }),
-      _ => None,
-    }
+  /// The metadata query a Flight SQL `command` asks for, or `None` when it is
+  /// not a metadata command.
+  pub fn from_command(command: &Command) -> Option<Self> {
+    Some(match command {
+      Command::CommandGetCatalogs(_) => MetadataQuery::GetCatalogs,
+      Command::CommandGetDbSchemas(cmd) => MetadataQuery::GetDbSchemas {
+        catalog: cmd.catalog.clone(),
+        schema_filter_pattern: cmd.db_schema_filter_pattern.clone(),
+      },
+      Command::CommandGetTables(cmd) => MetadataQuery::GetTables {
+        catalog: cmd.catalog.clone(),
+        db_schema_filter_pattern: cmd.db_schema_filter_pattern.clone(),
+        table_name_filter_pattern: cmd.table_name_filter_pattern.clone(),
+        table_types: cmd.table_types.clone(),
+        include_schema: cmd.include_schema,
+      },
+      Command::CommandGetTableTypes(_) => MetadataQuery::GetTableTypes,
+      Command::CommandGetPrimaryKeys(cmd) => MetadataQuery::GetPrimaryKeys {
+        catalog: cmd.catalog.clone(),
+        db_schema: cmd.db_schema.clone(),
+        table: cmd.table.clone(),
+      },
+      Command::CommandGetExportedKeys(cmd) => MetadataQuery::GetExportedKeys {
+        catalog: cmd.catalog.clone(),
+        db_schema: cmd.db_schema.clone(),
+        table: cmd.table.clone(),
+      },
+      Command::CommandGetImportedKeys(cmd) => MetadataQuery::GetImportedKeys {
+        catalog: cmd.catalog.clone(),
+        db_schema: cmd.db_schema.clone(),
+        table: cmd.table.clone(),
+      },
+      Command::CommandGetCrossReference(cmd) => MetadataQuery::GetCrossReference {
+        pk_catalog: cmd.pk_catalog.clone(),
+        pk_db_schema: cmd.pk_db_schema.clone(),
+        pk_table: cmd.pk_table.clone(),
+        fk_catalog: cmd.fk_catalog.clone(),
+        fk_db_schema: cmd.fk_db_schema.clone(),
+        fk_table: cmd.fk_table.clone(),
+      },
+      Command::CommandGetSqlInfo(cmd) => MetadataQuery::GetSqlInfo {
+        info: cmd.info.clone(),
+      },
+      Command::CommandGetXdbcTypeInfo(cmd) => MetadataQuery::GetXdbcTypeInfo {
+        data_type: cmd.data_type,
+      },
+      _ => return None,
+    })
   }
 }
 
@@ -899,13 +856,6 @@ impl MetadataEngine {
       MetadataQuery::GetXdbcTypeInfo { data_type } => self.get_xdbc_type_info(*data_type),
     }
   }
-
-  /// Check if a handle is a metadata query handle.
-  pub fn is_metadata_handle(handle: &Bytes) -> bool {
-    String::from_utf8(handle.to_vec())
-      .map(|s| s.starts_with(METADATA_HANDLE_PREFIX))
-      .unwrap_or(false)
-  }
 }
 
 #[cfg(test)]
@@ -931,6 +881,79 @@ mod tests {
   }
 
   #[test]
+  fn test_from_command_keeps_every_argument() {
+    use arrow_flight::sql::{
+      CommandGetCatalogs, CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
+      CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTableTypes,
+      CommandGetTables, CommandGetXdbcTypeInfo, CommandStatementQuery,
+    };
+
+    let some = |s: &str| Some(s.to_string());
+    let cases = [
+      Command::CommandGetCatalogs(CommandGetCatalogs {}),
+      Command::CommandGetDbSchemas(CommandGetDbSchemas {
+        catalog: some("c"),
+        db_schema_filter_pattern: some("s%"),
+      }),
+      Command::CommandGetTables(CommandGetTables {
+        catalog: some("c"),
+        db_schema_filter_pattern: some("s%"),
+        table_name_filter_pattern: some("t%"),
+        table_types: vec!["TABLE".to_string()],
+        include_schema: true,
+      }),
+      Command::CommandGetTableTypes(CommandGetTableTypes {}),
+      Command::CommandGetPrimaryKeys(CommandGetPrimaryKeys {
+        catalog: some("c"),
+        db_schema: some("s"),
+        table: "t".to_string(),
+      }),
+      Command::CommandGetExportedKeys(CommandGetExportedKeys {
+        catalog: some("c"),
+        db_schema: some("s"),
+        table: "t".to_string(),
+      }),
+      Command::CommandGetImportedKeys(CommandGetImportedKeys {
+        catalog: some("c"),
+        db_schema: some("s"),
+        table: "t".to_string(),
+      }),
+      Command::CommandGetCrossReference(CommandGetCrossReference {
+        pk_catalog: some("pc"),
+        pk_db_schema: some("ps"),
+        pk_table: "pk".to_string(),
+        fk_catalog: some("fc"),
+        fk_db_schema: some("fs"),
+        fk_table: "fk".to_string(),
+      }),
+      Command::CommandGetSqlInfo(CommandGetSqlInfo { info: vec![1, 2] }),
+      Command::CommandGetXdbcTypeInfo(CommandGetXdbcTypeInfo { data_type: Some(4) }),
+    ];
+    let expected = [
+      "GetCatalogs",
+      r#"GetDbSchemas { catalog: Some("c"), schema_filter_pattern: Some("s%") }"#,
+      r#"GetTables { catalog: Some("c"), db_schema_filter_pattern: Some("s%"), table_name_filter_pattern: Some("t%"), table_types: ["TABLE"], include_schema: true }"#,
+      "GetTableTypes",
+      r#"GetPrimaryKeys { catalog: Some("c"), db_schema: Some("s"), table: "t" }"#,
+      r#"GetExportedKeys { catalog: Some("c"), db_schema: Some("s"), table: "t" }"#,
+      r#"GetImportedKeys { catalog: Some("c"), db_schema: Some("s"), table: "t" }"#,
+      r#"GetCrossReference { pk_catalog: Some("pc"), pk_db_schema: Some("ps"), pk_table: "pk", fk_catalog: Some("fc"), fk_db_schema: Some("fs"), fk_table: "fk" }"#,
+      "GetSqlInfo { info: [1, 2] }",
+      "GetXdbcTypeInfo { data_type: Some(4) }",
+    ];
+    for (command, expected) in cases.iter().zip(expected) {
+      let query = MetadataQuery::from_command(command).unwrap();
+      assert_eq!(format!("{query:?}"), expected);
+    }
+
+    let statement = Command::CommandStatementQuery(CommandStatementQuery {
+      query: "SELECT 1".to_string(),
+      transaction_id: None,
+    });
+    assert!(MetadataQuery::from_command(&statement).is_none());
+  }
+
+  #[test]
   fn test_get_catalogs() {
     let engine = create_test_engine();
 
@@ -947,31 +970,6 @@ mod tests {
       .downcast_ref::<StringArray>()
       .unwrap();
     assert_eq!(catalog_col.value(0), DEFAULT_CATALOG);
-  }
-
-  #[test]
-  fn test_metadata_handle_roundtrip() {
-    let query = MetadataQuery::GetCatalogs;
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-
-    assert!(matches!(parsed, MetadataQuery::GetCatalogs));
-  }
-
-  #[test]
-  fn test_is_metadata_handle() {
-    assert!(MetadataEngine::is_metadata_handle(&Bytes::from(
-      "meta_catalogs"
-    )));
-    assert!(MetadataEngine::is_metadata_handle(&Bytes::from(
-      "meta_schemas"
-    )));
-    assert!(!MetadataEngine::is_metadata_handle(&Bytes::from(
-      "ps_12345"
-    )));
-    assert!(!MetadataEngine::is_metadata_handle(&Bytes::from(
-      "some_query"
-    )));
   }
 
   #[test]
@@ -1034,18 +1032,6 @@ mod tests {
       .unwrap();
 
     assert_eq!(batches[0].num_rows(), 0);
-  }
-
-  #[test]
-  fn test_db_schemas_handle_roundtrip() {
-    let query = MetadataQuery::GetDbSchemas {
-      catalog: None,
-      schema_filter_pattern: None,
-    };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-
-    assert!(matches!(parsed, MetadataQuery::GetDbSchemas { .. }));
   }
 
   #[test]
@@ -1201,129 +1187,6 @@ mod tests {
       .unwrap();
 
     assert_eq!(batches[0].num_rows(), 1);
-  }
-
-  #[test]
-  fn test_tables_handle_roundtrip() {
-    let query = MetadataQuery::GetTables {
-      catalog: None,
-      db_schema_filter_pattern: None,
-      table_name_filter_pattern: None,
-      table_types: vec![],
-      include_schema: false,
-    };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-
-    assert!(matches!(
-      parsed,
-      MetadataQuery::GetTables {
-        include_schema: false,
-        ..
-      }
-    ));
-  }
-
-  #[test]
-  fn test_tables_with_schema_handle_roundtrip() {
-    let query = MetadataQuery::GetTables {
-      catalog: None,
-      db_schema_filter_pattern: None,
-      table_name_filter_pattern: None,
-      table_types: vec![],
-      include_schema: true,
-    };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-
-    assert!(matches!(
-      parsed,
-      MetadataQuery::GetTables {
-        include_schema: true,
-        ..
-      }
-    ));
-  }
-
-  #[test]
-  fn test_table_types_handle_roundtrip() {
-    let query = MetadataQuery::GetTableTypes;
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-    assert!(matches!(parsed, MetadataQuery::GetTableTypes));
-  }
-
-  #[test]
-  fn test_primary_keys_handle_roundtrip() {
-    let query = MetadataQuery::GetPrimaryKeys {
-      catalog: None,
-      db_schema: None,
-      table: "t".to_string(),
-    };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-    assert!(matches!(parsed, MetadataQuery::GetPrimaryKeys { .. }));
-  }
-
-  #[test]
-  fn test_exported_keys_handle_roundtrip() {
-    let query = MetadataQuery::GetExportedKeys {
-      catalog: None,
-      db_schema: None,
-      table: "t".to_string(),
-    };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-    assert!(matches!(parsed, MetadataQuery::GetExportedKeys { .. }));
-  }
-
-  #[test]
-  fn test_imported_keys_handle_roundtrip() {
-    let query = MetadataQuery::GetImportedKeys {
-      catalog: None,
-      db_schema: None,
-      table: "t".to_string(),
-    };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-    assert!(matches!(parsed, MetadataQuery::GetImportedKeys { .. }));
-  }
-
-  #[test]
-  fn test_cross_reference_handle_roundtrip() {
-    let query = MetadataQuery::GetCrossReference {
-      pk_catalog: None,
-      pk_db_schema: None,
-      pk_table: "pk".to_string(),
-      fk_catalog: None,
-      fk_db_schema: None,
-      fk_table: "fk".to_string(),
-    };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-    assert!(matches!(parsed, MetadataQuery::GetCrossReference { .. }));
-  }
-
-  #[test]
-  fn test_sql_info_handle_roundtrip() {
-    let query = MetadataQuery::GetSqlInfo { info: vec![1, 2] };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-    assert!(matches!(parsed, MetadataQuery::GetSqlInfo { .. }));
-  }
-
-  #[test]
-  fn test_xdbc_type_info_handle_roundtrip() {
-    let query = MetadataQuery::GetXdbcTypeInfo { data_type: None };
-    let handle = query.to_handle();
-    let parsed = MetadataQuery::from_handle(&handle).unwrap();
-    assert!(matches!(parsed, MetadataQuery::GetXdbcTypeInfo { .. }));
-  }
-
-  #[test]
-  fn test_from_handle_unknown_returns_none() {
-    let parsed = MetadataQuery::from_handle(&bytes::Bytes::from("meta_unknown_xyz"));
-    assert!(parsed.is_none());
   }
 
   #[test]
