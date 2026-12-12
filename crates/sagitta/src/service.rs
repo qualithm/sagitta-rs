@@ -55,11 +55,15 @@ type BoxedRecordBatchStream =
 /// # Lifecycle
 ///
 /// 1. **Registration** — wrap the implementation in `Arc` and pass it to
-///    [`SagittaService::register_action`]. Multiple actions can be chained:
+///    [`SagittaServiceBuilder::action`] or [`SagittaService::register_action`].
+///    Multiple actions can be chained:
 ///    ```ignore
-///    let service = SagittaService::new(store).await
-///        .register_action(Arc::new(MyAction))
-///        .register_action(Arc::new(AnotherAction));
+///    let service = SagittaService::builder(store)
+///        .user_store(user_store)
+///        .action(Arc::new(MyAction))
+///        .action(Arc::new(AnotherAction))
+///        .build()
+///        .await;
 ///    ```
 /// 2. **Discovery** — the server exposes every registered action to
 ///    authenticated callers through the `ListActions` RPC. [`action_type`](CustomAction::action_type) becomes the
@@ -235,45 +239,131 @@ impl HandshakeOutcome {
   }
 }
 
-impl SagittaService {
-  /// Create a new Arrow Flight service with the given storage backend.
-  ///
-  /// Uses default catalog/schema names and the fixed test users from
-  /// [`InMemoryUserStore::with_test_users`], whose passwords are public, and logs a warning that
-  /// it does. For development and tests only: otherwise use
-  /// [`with_user_store`](Self::with_user_store) or the `Sagitta` builder.
-  pub async fn new(store: Arc<dyn Store>) -> Self {
-    warn!("sagitta_service_test_users_installed");
-    Self::build(
-      store,
-      Arc::new(InMemoryUserStore::with_test_users()),
-      DEFAULT_CATALOG,
-      DEFAULT_SCHEMA,
-    )
-    .await
-  }
+/// Builder for a [`SagittaService`] to mount in your own tonic `Server`.
+///
+/// Start one with [`SagittaService::builder`]. With no [`user_store`](Self::user_store) it
+/// uses an empty [`InMemoryUserStore`], so no caller can sign in.
+pub struct SagittaServiceBuilder {
+  store: Arc<dyn Store>,
+  user_store: Option<Arc<dyn UserStore>>,
+  catalog_name: String,
+  default_schema: String,
+  interceptor: Option<SharedInterceptor>,
+  session_extension: Option<SharedSessionExtension>,
+  custom_actions: Vec<Arc<dyn CustomAction>>,
+}
 
-  /// Create a new Arrow Flight service with custom user store.
-  pub async fn with_user_store(store: Arc<dyn Store>, user_store: Arc<dyn UserStore>) -> Self {
-    Self::build(store, user_store, DEFAULT_CATALOG, DEFAULT_SCHEMA).await
-  }
-
-  /// Build a service with all configuration options.
-  pub(crate) async fn build(
-    store: Arc<dyn Store>,
-    user_store: Arc<dyn UserStore>,
-    catalog_name: &str,
-    default_schema: &str,
-  ) -> Self {
+impl SagittaServiceBuilder {
+  fn new(store: Arc<dyn Store>) -> Self {
     Self {
-      sql_engine: SqlEngine::new(store.clone(), catalog_name, default_schema).await,
-      metadata_engine: MetadataEngine::new(store.clone(), catalog_name, default_schema),
       store,
-      user_store,
+      user_store: None,
+      catalog_name: DEFAULT_CATALOG.to_string(),
+      default_schema: DEFAULT_SCHEMA.to_string(),
+      interceptor: None,
+      session_extension: None,
       custom_actions: Vec::new(),
+    }
+  }
+
+  /// Set the user store that authenticates handshakes and tokens.
+  #[must_use]
+  pub fn user_store(mut self, user_store: Arc<dyn UserStore>) -> Self {
+    self.user_store = Some(user_store);
+    self
+  }
+
+  /// Set the catalog name SQL queries and metadata RPCs report.
+  #[must_use]
+  pub fn catalog_name(mut self, catalog_name: impl Into<String>) -> Self {
+    self.catalog_name = catalog_name.into();
+    self
+  }
+
+  /// Set the default schema name.
+  #[must_use]
+  pub fn default_schema(mut self, default_schema: impl Into<String>) -> Self {
+    self.default_schema = default_schema.into();
+    self
+  }
+
+  /// Register a [`StatementInterceptor`](crate::StatementInterceptor) consulted by the SQL
+  /// engine before its default statement handling.
+  #[must_use]
+  pub fn interceptor(mut self, interceptor: SharedInterceptor) -> Self {
+    self.interceptor = Some(interceptor);
+    self
+  }
+
+  /// Register a [`SessionExtension`](crate::SessionExtension) applied to the SQL engine's
+  /// DataFusion session.
+  #[must_use]
+  pub fn session_extension(mut self, extension: SharedSessionExtension) -> Self {
+    self.session_extension = Some(extension);
+    self
+  }
+
+  /// Register a custom action handler, discoverable via `ListActions` and invocable via
+  /// `DoAction`.
+  #[must_use]
+  pub fn action(mut self, action: Arc<dyn CustomAction>) -> Self {
+    self.custom_actions.push(action);
+    self
+  }
+
+  /// Build the service.
+  pub async fn build(self) -> SagittaService {
+    let store = self.store;
+    let mut sql_engine =
+      SqlEngine::new(store.clone(), &self.catalog_name, &self.default_schema).await;
+    if let Some(interceptor) = self.interceptor {
+      sql_engine.set_interceptor(interceptor);
+    }
+    if let Some(extension) = self.session_extension {
+      sql_engine.set_session_extension(extension);
+    }
+    SagittaService {
+      metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema),
+      sql_engine,
+      store,
+      user_store: self
+        .user_store
+        .unwrap_or_else(|| Arc::new(InMemoryUserStore::new())),
+      custom_actions: self.custom_actions,
       ipc_limits: IpcLimits::default(),
       anonymous_handshake: false,
     }
+  }
+}
+
+impl SagittaService {
+  /// Start a [`SagittaServiceBuilder`] over `store`.
+  ///
+  /// The builder installs no users: until it is given a user store, every handshake with
+  /// credentials is refused with `UNAUTHENTICATED`.
+  pub fn builder(store: Arc<dyn Store>) -> SagittaServiceBuilder {
+    SagittaServiceBuilder::new(store)
+  }
+
+  /// Create a service whose users are the insecure test users `admin` and `reader`.
+  ///
+  /// Their passwords are public, so anyone can sign in as them, and the service logs a warning
+  /// naming them. Only for tests and local development, behind the `test-fixtures` feature.
+  #[cfg(any(test, feature = "test-fixtures"))]
+  pub async fn new_with_insecure_test_users(store: Arc<dyn Store>) -> Self {
+    warn!(
+      users = ?crate::auth::INSECURE_TEST_USERS.map(|(username, _, _)| username),
+      "sagitta_service_test_users_installed"
+    );
+    Self::builder(store)
+      .user_store(Arc::new(InMemoryUserStore::with_insecure_test_users()))
+      .build()
+      .await
+  }
+
+  /// Create a service with `user_store` and the default catalog and schema names.
+  pub async fn with_user_store(store: Arc<dyn Store>, user_store: Arc<dyn UserStore>) -> Self {
+    Self::builder(store).user_store(user_store).build().await
   }
 
   /// Let a Handshake with no `authorization` header and an empty payload succeed without
@@ -1910,8 +2000,10 @@ mod tests {
   async fn service_with_auth(
     store: Arc<dyn crate::Store>,
   ) -> (SagittaService, Arc<InMemoryUserStore>, crate::AuthToken) {
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
-    let admin = user_store.authenticate("admin", "admin123").unwrap();
+    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
+    let admin = user_store
+      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
+      .unwrap();
     let token = user_store.create_token(&admin);
     let service = SagittaService::with_user_store(store, user_store.clone()).await;
     (service, user_store, token)
@@ -1944,10 +2036,12 @@ mod tests {
     }
 
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service =
-      SagittaService::with_user_store(store, Arc::new(InMemoryUserStore::with_test_users()))
-        .await
-        .with_interceptor(Arc::new(ClaimDeletes));
+    let service = SagittaService::with_user_store(
+      store,
+      Arc::new(InMemoryUserStore::with_insecure_test_users()),
+    )
+    .await
+    .with_interceptor(Arc::new(ClaimDeletes));
 
     let cmd = arrow_flight::sql::CommandStatementUpdate {
       query: "DELETE FROM whatever".to_string(),
@@ -1971,12 +2065,14 @@ mod tests {
     let applied_cb = applied.clone();
 
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service =
-      SagittaService::with_user_store(store, Arc::new(InMemoryUserStore::with_test_users()))
-        .await
-        .with_session_extension(Arc::new(move |_ctx: &SessionContext| {
-          applied_cb.store(true, Ordering::SeqCst);
-        }));
+    let service = SagittaService::with_user_store(
+      store,
+      Arc::new(InMemoryUserStore::with_insecure_test_users()),
+    )
+    .await
+    .with_session_extension(Arc::new(move |_ctx: &SessionContext| {
+      applied_cb.store(true, Ordering::SeqCst);
+    }));
 
     // The callback runs against the engine's live SessionContext at registration.
     assert!(
@@ -2044,10 +2140,12 @@ mod tests {
 
     let interceptor = Arc::new(RecordingInterceptor::default());
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service =
-      SagittaService::with_user_store(store, Arc::new(InMemoryUserStore::with_test_users()))
-        .await
-        .with_interceptor(interceptor.clone());
+    let service = SagittaService::with_user_store(
+      store,
+      Arc::new(InMemoryUserStore::with_insecure_test_users()),
+    )
+    .await
+    .with_interceptor(interceptor.clone());
 
     let cmd = CommandStatementUpdate {
       query: "DELETE FROM whatever".to_string(),
@@ -2070,24 +2168,24 @@ mod tests {
 
   #[test]
   fn test_basic_auth_encoding() {
-    let payload = encode_basic_auth("admin", "admin123");
+    let payload = encode_basic_auth("admin", crate::auth::TEST_ADMIN_PASSWORD);
     let decoded = BasicAuth::decode(payload.as_ref()).unwrap();
     assert_eq!(decoded.username, "admin");
-    assert_eq!(decoded.password, "admin123");
+    assert_eq!(decoded.password, crate::auth::TEST_ADMIN_PASSWORD);
   }
 
   #[test]
   fn test_user_store_authentication() {
-    let store = InMemoryUserStore::with_test_users();
+    let store = InMemoryUserStore::with_insecure_test_users();
 
     // Valid admin
-    let user = store.authenticate("admin", "admin123");
+    let user = store.authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD);
     assert!(user.is_some());
     let user = user.unwrap();
     assert!(user.can_write());
 
     // Valid reader
-    let user = store.authenticate("reader", "reader123");
+    let user = store.authenticate("reader", crate::auth::TEST_READER_PASSWORD);
     assert!(user.is_some());
     let user = user.unwrap();
     assert!(!user.can_write());
@@ -2099,8 +2197,10 @@ mod tests {
 
   #[test]
   fn test_token_generation_and_lookup() {
-    let store = InMemoryUserStore::with_test_users();
-    let user = store.authenticate("admin", "admin123").unwrap();
+    let store = InMemoryUserStore::with_insecure_test_users();
+    let user = store
+      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
+      .unwrap();
     let token = store.create_token(&user);
 
     // Token should look up the user
@@ -2131,7 +2231,7 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create request with valid Bearer token
     let mut request = Request::new(());
@@ -2178,10 +2278,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
 
     // Create a token for admin user
-    let admin = user_store.authenticate("admin", "admin123").unwrap();
+    let admin = user_store
+      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
+      .unwrap();
     let token = user_store.create_token(&admin);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -2206,7 +2308,7 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create request with invalid token
     let mut request = Request::new(());
@@ -2226,7 +2328,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let request: Request<()> = Request::new(());
 
@@ -2242,10 +2344,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
 
     // Create a token for reader user
-    let reader = user_store.authenticate("reader", "reader123").unwrap();
+    let reader = user_store
+      .authenticate("reader", crate::auth::TEST_READER_PASSWORD)
+      .unwrap();
     let token = user_store.create_token(&reader);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -2268,7 +2372,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let request: Request<()> = Request::new(());
 
@@ -2583,7 +2687,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(crate::MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
 
     for bad in INVALID_PATH_SEGMENTS {
@@ -2643,7 +2747,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(crate::MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
 
     for bad in INVALID_PATH_SEGMENTS {
@@ -3160,7 +3264,7 @@ mod tests {
     let store = Arc::new(EchoIngestStore {
       inner: crate::MemoryStore::new(),
     });
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let mut builder = Int64Builder::new();
@@ -3436,7 +3540,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     // Create test schema and batch
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3546,7 +3650,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Empty stream
     let stream = futures::stream::empty();
@@ -3567,7 +3671,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     // The descriptor arrives, then decoding the rest panics, as arrow-ipc does on some
     // malformed messages.
@@ -3620,7 +3724,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let seed = include_bytes!("../../../fuzz/seeds/do_put_ingest/compressed_length_overflow");
     let stream = futures::stream::iter(grpc_frames(seed).into_iter().map(Ok)).boxed();
 
@@ -3641,7 +3745,8 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone())
+    let service = SagittaService::builder(store.clone())
+      .build()
       .await
       .with_ipc_limits(crate::IpcLimits {
         max_decoded_stream_bytes: 64 * 1024,
@@ -3695,7 +3800,9 @@ mod tests {
     use crate::MemoryStore;
     use arrow_flight::sql::ProstMessageExt;
 
-    let service = SagittaService::new(Arc::new(MemoryStore::new())).await;
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .build()
+      .await;
     let prepared = service
       .sql_engine
       .create_prepared_statement(&ActionCreatePreparedStatementRequest {
@@ -3737,7 +3844,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let batch = arrow_array::RecordBatch::try_new(
       schema.clone(),
@@ -3776,7 +3883,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     // Schema but zero record batches: the shape a mis-framed client produces.
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3812,7 +3919,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create data WITHOUT descriptor
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3915,7 +4022,7 @@ mod tests {
       "Handshake" => {
         let request = HandshakeRequest {
           protocol_version: 0,
-          payload: encode_basic_auth("admin", "admin123"),
+          payload: encode_basic_auth("admin", crate::auth::TEST_ADMIN_PASSWORD),
         };
         let stream = futures::stream::iter(vec![request]);
         let _: Vec<_> = client
@@ -4103,7 +4210,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let action = Action {
       r#type: "healthcheck".to_string(),
@@ -4253,7 +4360,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create test schema and batch
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -4301,7 +4408,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create minimal schema
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -4333,7 +4440,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create minimal schema
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -4363,7 +4470,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Empty stream should error
     let stream = futures::stream::empty::<Result<FlightData, Status>>();
@@ -4381,10 +4488,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
 
     // Create token for read-only user
-    let reader = user_store.authenticate("reader", "reader123").unwrap();
+    let reader = user_store
+      .authenticate("reader", crate::auth::TEST_READER_PASSWORD)
+      .unwrap();
     let token = user_store.create_token(&reader);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -4412,10 +4521,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
 
     // Create token for admin user
-    let admin = user_store.authenticate("admin", "admin123").unwrap();
+    let admin = user_store
+      .authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD)
+      .unwrap();
     let token = user_store.create_token(&admin);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -5243,10 +5354,10 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let user_store = Arc::new(InMemoryUserStore::with_insecure_test_users());
 
     // Authenticate like handshake does internally
-    let user = user_store.authenticate("admin", "admin123");
+    let user = user_store.authenticate("admin", crate::auth::TEST_ADMIN_PASSWORD);
     assert!(user.is_some());
     let user = user.unwrap();
 
@@ -5262,7 +5373,7 @@ mod tests {
 
   #[test]
   fn test_handshake_invalid_credentials_authentication_fails() {
-    let user_store = InMemoryUserStore::with_test_users();
+    let user_store = InMemoryUserStore::with_insecure_test_users();
     let result = user_store.authenticate("admin", "wrongpassword");
     assert!(result.is_none());
   }
@@ -5291,6 +5402,138 @@ mod tests {
     let service =
       SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users)).await;
     (service, password)
+  }
+
+  /// The public constructor installs no users, so the insecure test users cannot sign in.
+  #[tokio::test]
+  async fn test_public_constructor_refuses_insecure_test_users() {
+    let services = [
+      SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+        .build()
+        .await,
+      SagittaService::with_user_store(
+        Arc::new(crate::MemoryStore::new()),
+        Arc::new(InMemoryUserStore::new()),
+      )
+      .await,
+    ];
+    for service in &services {
+      for (username, password, _) in crate::auth::INSECURE_TEST_USERS {
+        let err = service
+          .authorize_handshake(
+            &auth_metadata(Some(&basic_header(&format!("{username}:{password}")))),
+            &[],
+          )
+          .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{username}");
+      }
+    }
+  }
+
+  /// The insecure constructor does install the test users.
+  #[tokio::test]
+  async fn test_insecure_constructor_installs_test_users() {
+    let service =
+      SagittaService::new_with_insecure_test_users(Arc::new(crate::MemoryStore::new())).await;
+    for (username, password, _) in crate::auth::INSECURE_TEST_USERS {
+      assert!(
+        service
+          .user_store
+          .authenticate(username, password)
+          .is_some(),
+        "{username}"
+      );
+    }
+  }
+
+  /// The builder takes the user store, catalog and schema names, interceptor, session
+  /// extension and custom actions.
+  #[tokio::test]
+  async fn test_builder_sets_catalog_schema_and_extensions() {
+    struct Interceptor;
+    #[tonic::async_trait]
+    impl crate::StatementInterceptor for Interceptor {
+      async fn intercept_update(&self, _sql: &str) -> crate::SqlResult<Option<i64>> {
+        Ok(Some(42))
+      }
+      async fn intercept_query(
+        &self,
+        _sql: &str,
+      ) -> crate::SqlResult<Option<crate::QueryInterception>> {
+        Ok(None)
+      }
+    }
+
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let extension_applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let applied = extension_applied.clone();
+    let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+      .user_store(Arc::new(users))
+      .catalog_name("warehouse")
+      .default_schema("sales")
+      .interceptor(Arc::new(Interceptor))
+      .session_extension(Arc::new(move |_: &datafusion::prelude::SessionContext| {
+        applied.store(true, std::sync::atomic::Ordering::SeqCst);
+      }))
+      .action(Arc::new(UppercaseAction))
+      .build()
+      .await;
+
+    assert!(
+      service
+        .user_store
+        .authenticate("admin", &password)
+        .is_some()
+    );
+    assert_eq!(service.custom_actions.len(), 1);
+
+    let column = |batches: Vec<Arc<arrow_array::RecordBatch>>, index: usize| -> Vec<String> {
+      batches
+        .iter()
+        .flat_map(|batch| {
+          let values = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+          (0..arrow_array::Array::len(values))
+            .map(|row| values.value(row).to_string())
+            .collect::<Vec<_>>()
+        })
+        .collect()
+    };
+    let (_, catalogs) = service
+      .metadata_engine
+      .execute_metadata_query(&MetadataQuery::GetCatalogs)
+      .await
+      .unwrap();
+    assert_eq!(column(catalogs, 0), ["warehouse"]);
+    let (_, schemas) = service
+      .metadata_engine
+      .execute_metadata_query(&MetadataQuery::GetDbSchemas {
+        catalog: None,
+        schema_filter_pattern: None,
+      })
+      .await
+      .unwrap();
+    assert_eq!(column(schemas.clone(), 0), ["warehouse"]);
+    assert!(column(schemas, 1).contains(&"sales".to_string()));
+
+    assert!(extension_applied.load(std::sync::atomic::Ordering::SeqCst));
+    let affected = service
+      .sql_engine
+      .execute_statement_update_with_context(
+        &arrow_flight::sql::CommandStatementUpdate {
+          query: "DELETE FROM t".to_string(),
+          transaction_id: None,
+        },
+        &InterceptContext::default(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(affected.record_count, 42);
   }
 
   #[test]
@@ -5592,7 +5835,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let mut builder = Int64Builder::new();
@@ -5635,7 +5878,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
 
@@ -5665,7 +5908,9 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use futures::StreamExt;
 
-    let service = SagittaService::new(Arc::new(MemoryStore::new())).await;
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .build()
+      .await;
     let secret = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(secret.path(), "secret\n").unwrap();
 
@@ -5708,7 +5953,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let descriptor = FlightDescriptor::new_path(vec!["exchange".to_string(), "query".to_string()]);
