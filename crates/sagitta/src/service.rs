@@ -55,14 +55,18 @@ type BoxedRecordBatchStream =
 /// # Lifecycle
 ///
 /// 1. **Registration** — wrap the implementation in `Arc` and pass it to
-///    [`SagittaService::register_action`]. Multiple actions can be chained:
+///    [`SagittaServiceBuilder::action`] or [`SagittaService::register_action`].
+///    Multiple actions can be chained:
 ///    ```ignore
-///    let service = SagittaService::new(store).await
-///        .register_action(Arc::new(MyAction))
-///        .register_action(Arc::new(AnotherAction));
+///    let service = SagittaService::builder(store)
+///        .user_store(user_store)
+///        .action(Arc::new(MyAction))
+///        .action(Arc::new(AnotherAction))
+///        .build()
+///        .await;
 ///    ```
-/// 2. **Discovery** — the server exposes every registered action through the
-///    `ListActions` RPC. [`action_type`](CustomAction::action_type) becomes the
+/// 2. **Discovery** — the server exposes every registered action to
+///    authenticated callers through the `ListActions` RPC. [`action_type`](CustomAction::action_type) becomes the
 ///    `ActionType.type` field and [`description`](CustomAction::description)
 ///    becomes its description.
 /// 3. **Execution** — when a `DoAction` request arrives whose type string does
@@ -164,6 +168,20 @@ pub trait CustomAction: Send + Sync {
 ///
 /// Handles all Flight and Flight SQL RPCs with pluggable storage,
 /// authentication, and custom action handlers.
+///
+/// Handshake accepts Basic credentials, in the payload or an
+/// `authorization: Basic` header, and a valid `authorization: Bearer` token,
+/// which it answers with a fresh token. A malformed header, another scheme, an
+/// invalid or expired token and missing credentials are refused with
+/// `UNAUTHENTICATED`; a handshake with no credentials succeeds without a token
+/// only after [`with_anonymous_handshake`](Self::with_anonymous_handshake).
+///
+/// # Anonymous access
+///
+/// Every RPC and action requires a bearer token from Handshake and refuses a
+/// caller without one with `UNAUTHENTICATED`. Only two take no token:
+/// Handshake, which issues it, and the `healthcheck` action, for liveness and
+/// readiness probes.
 pub struct SagittaService {
   store: Arc<dyn Store>,
   user_store: Arc<dyn UserStore>,
@@ -171,46 +189,190 @@ pub struct SagittaService {
   metadata_engine: MetadataEngine,
   custom_actions: Vec<Arc<dyn CustomAction>>,
   ipc_limits: IpcLimits,
+  anonymous_handshake: bool,
+}
+
+/// What a Handshake's `authorization` header presents.
+#[derive(Debug, PartialEq, Eq)]
+enum HandshakeHeader {
+  /// No `authorization` header.
+  Absent,
+  /// `Basic <base64 username:password>`.
+  Basic(String, String),
+  /// `Bearer <token>`, as arrow-rs's `FlightSqlServiceClient` sends once it holds a token.
+  Bearer(AuthToken),
+}
+
+/// How a Handshake ended, the `outcome` label of `sagitta_flight_rpc_handshakes_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeOutcome {
+  /// Basic credentials were accepted and a token issued.
+  Authenticated,
+  /// A valid bearer token was exchanged for a fresh one.
+  Refreshed,
+  /// No credentials, with anonymous handshake enabled; no token issued.
+  Anonymous,
+  /// No credentials, with anonymous handshake disabled.
+  MissingCredentials,
+  /// An `authorization` header or payload that could not be read.
+  MalformedCredentials,
+  /// An `authorization` header with a scheme other than Basic or Bearer.
+  UnsupportedScheme,
+  /// Basic credentials the user store refused.
+  InvalidCredentials,
+  /// A bearer token the user store does not know or has expired.
+  InvalidToken,
+}
+
+impl HandshakeOutcome {
+  fn label(self) -> &'static str {
+    match self {
+      Self::Authenticated => "authenticated",
+      Self::Refreshed => "refreshed",
+      Self::Anonymous => "anonymous",
+      Self::MissingCredentials => "missing_credentials",
+      Self::MalformedCredentials => "malformed_credentials",
+      Self::UnsupportedScheme => "unsupported_scheme",
+      Self::InvalidCredentials => "invalid_credentials",
+      Self::InvalidToken => "invalid_token",
+    }
+  }
+}
+
+/// Builder for a [`SagittaService`] to mount in your own tonic `Server`.
+///
+/// Start one with [`SagittaService::builder`]. With no [`user_store`](Self::user_store) it
+/// uses an empty [`InMemoryUserStore`], so no caller can sign in.
+pub struct SagittaServiceBuilder {
+  store: Arc<dyn Store>,
+  user_store: Option<Arc<dyn UserStore>>,
+  catalog_name: String,
+  default_schema: String,
+  interceptor: Option<SharedInterceptor>,
+  session_extension: Option<SharedSessionExtension>,
+  custom_actions: Vec<Arc<dyn CustomAction>>,
+}
+
+impl SagittaServiceBuilder {
+  fn new(store: Arc<dyn Store>) -> Self {
+    Self {
+      store,
+      user_store: None,
+      catalog_name: DEFAULT_CATALOG.to_string(),
+      default_schema: DEFAULT_SCHEMA.to_string(),
+      interceptor: None,
+      session_extension: None,
+      custom_actions: Vec::new(),
+    }
+  }
+
+  /// Set the user store that authenticates handshakes and tokens.
+  #[must_use]
+  pub fn user_store(mut self, user_store: Arc<dyn UserStore>) -> Self {
+    self.user_store = Some(user_store);
+    self
+  }
+
+  /// Set the catalog name SQL queries and metadata RPCs report.
+  #[must_use]
+  pub fn catalog_name(mut self, catalog_name: impl Into<String>) -> Self {
+    self.catalog_name = catalog_name.into();
+    self
+  }
+
+  /// Set the default schema name.
+  #[must_use]
+  pub fn default_schema(mut self, default_schema: impl Into<String>) -> Self {
+    self.default_schema = default_schema.into();
+    self
+  }
+
+  /// Register a [`StatementInterceptor`](crate::StatementInterceptor) consulted by the SQL
+  /// engine before its default statement handling.
+  #[must_use]
+  pub fn interceptor(mut self, interceptor: SharedInterceptor) -> Self {
+    self.interceptor = Some(interceptor);
+    self
+  }
+
+  /// Register a [`SessionExtension`](crate::SessionExtension) applied to the SQL engine's
+  /// DataFusion session.
+  #[must_use]
+  pub fn session_extension(mut self, extension: SharedSessionExtension) -> Self {
+    self.session_extension = Some(extension);
+    self
+  }
+
+  /// Register a custom action handler, discoverable via `ListActions` and invocable via
+  /// `DoAction`.
+  #[must_use]
+  pub fn action(mut self, action: Arc<dyn CustomAction>) -> Self {
+    self.custom_actions.push(action);
+    self
+  }
+
+  /// Build the service.
+  pub async fn build(self) -> SagittaService {
+    let store = self.store;
+    let mut sql_engine =
+      SqlEngine::new(store.clone(), &self.catalog_name, &self.default_schema).await;
+    if let Some(interceptor) = self.interceptor {
+      sql_engine.set_interceptor(interceptor);
+    }
+    if let Some(extension) = self.session_extension {
+      sql_engine.set_session_extension(extension);
+    }
+    SagittaService {
+      metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema),
+      sql_engine,
+      store,
+      user_store: self
+        .user_store
+        .unwrap_or_else(|| Arc::new(InMemoryUserStore::new())),
+      custom_actions: self.custom_actions,
+      ipc_limits: IpcLimits::default(),
+      anonymous_handshake: false,
+    }
+  }
 }
 
 impl SagittaService {
-  /// Create a new Arrow Flight service with the given storage backend.
+  /// Start a [`SagittaServiceBuilder`] over `store`.
   ///
-  /// Uses default catalog/schema names and the fixed test users from
-  /// [`InMemoryUserStore::with_test_users`], whose passwords are public, and logs a warning that
-  /// it does. For development and tests only: otherwise use
-  /// [`with_user_store`](Self::with_user_store) or the `Sagitta` builder.
-  pub async fn new(store: Arc<dyn Store>) -> Self {
-    warn!("sagitta_service_test_users_installed");
-    Self::build(
-      store,
-      Arc::new(InMemoryUserStore::with_test_users()),
-      DEFAULT_CATALOG,
-      DEFAULT_SCHEMA,
-    )
-    .await
+  /// The builder installs no users: until it is given a user store, every handshake with
+  /// credentials is refused with `UNAUTHENTICATED`.
+  pub fn builder(store: Arc<dyn Store>) -> SagittaServiceBuilder {
+    SagittaServiceBuilder::new(store)
   }
 
-  /// Create a new Arrow Flight service with custom user store.
+  /// Create a service whose users are the insecure test users `admin` and `reader`.
+  ///
+  /// Their passwords are public, so anyone can sign in as them, and the service logs a warning
+  /// naming them. Only for tests and local development, behind the `test-fixtures` feature.
+  #[cfg(any(test, feature = "test-fixtures"))]
+  pub async fn new_with_insecure_test_users(store: Arc<dyn Store>) -> Self {
+    warn!(
+      users = ?crate::auth::INSECURE_TEST_USERS.map(|(username, _, _)| username),
+      "sagitta_service_test_users_installed"
+    );
+    Self::builder(store)
+      .user_store(Arc::new(InMemoryUserStore::with_insecure_test_users()))
+      .build()
+      .await
+  }
+
+  /// Create a service with `user_store` and the default catalog and schema names.
   pub async fn with_user_store(store: Arc<dyn Store>, user_store: Arc<dyn UserStore>) -> Self {
-    Self::build(store, user_store, DEFAULT_CATALOG, DEFAULT_SCHEMA).await
+    Self::builder(store).user_store(user_store).build().await
   }
 
-  /// Build a service with all configuration options.
-  pub(crate) async fn build(
-    store: Arc<dyn Store>,
-    user_store: Arc<dyn UserStore>,
-    catalog_name: &str,
-    default_schema: &str,
-  ) -> Self {
-    Self {
-      sql_engine: SqlEngine::new(store.clone(), catalog_name, default_schema).await,
-      metadata_engine: MetadataEngine::new(store.clone(), catalog_name, default_schema),
-      store,
-      user_store,
-      custom_actions: Vec::new(),
-      ipc_limits: IpcLimits::default(),
-    }
+  /// Let a Handshake with no `authorization` header and an empty payload succeed without
+  /// issuing a token. Off by default, so such a handshake is refused with `UNAUTHENTICATED`.
+  /// Every other RPC still requires a token. Returns `self` for chaining.
+  #[must_use]
+  pub fn with_anonymous_handshake(mut self, enabled: bool) -> Self {
+    self.anonymous_handshake = enabled;
+    self
   }
 
   /// Set the decode limits for the Arrow IPC that DoPut, DoExchange and parameter streams send.
@@ -263,18 +425,178 @@ impl SagittaService {
     auth_str.strip_prefix("Bearer ").map(AuthToken::new)
   }
 
-  /// Extract `username`/`password` from an `authorization: Basic <base64>`
-  /// request header.
+  /// Read the `authorization` header a Handshake carries.
   ///
-  /// This is the form arrow-rs's own `FlightSqlServiceClient::handshake` sends:
-  /// an empty `HandshakeRequest` payload plus the credentials in this header.
-  fn extract_basic_credentials<T>(request: &Request<T>) -> Option<(String, String)> {
-    let auth_header = request.metadata().get("authorization")?;
-    let encoded = auth_header.to_str().ok()?.strip_prefix("Basic ")?;
-    let decoded = BASE64_STANDARD.decode(encoded).ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (username, password) = decoded.split_once(':')?;
-    Some((username.to_string(), password.to_string()))
+  /// arrow-rs's `FlightSqlServiceClient::handshake` sends an empty payload with
+  /// `Basic <base64>` credentials in this header, replaced by `Bearer <token>`
+  /// once the client holds a token. Anything else is refused.
+  fn handshake_header(
+    metadata: &tonic::metadata::MetadataMap,
+  ) -> Result<HandshakeHeader, HandshakeOutcome> {
+    let Some(value) = metadata.get("authorization") else {
+      return Ok(HandshakeHeader::Absent);
+    };
+    let value = value
+      .to_str()
+      .map_err(|_| HandshakeOutcome::MalformedCredentials)?;
+    if let Some(token) = value.strip_prefix("Bearer ") {
+      return Ok(HandshakeHeader::Bearer(AuthToken::new(token)));
+    }
+    let encoded = value
+      .strip_prefix("Basic ")
+      .ok_or(HandshakeOutcome::UnsupportedScheme)?;
+    let malformed = |_| HandshakeOutcome::MalformedCredentials;
+    let decoded = BASE64_STANDARD.decode(encoded).map_err(malformed)?;
+    let decoded = String::from_utf8(decoded).map_err(|_| HandshakeOutcome::MalformedCredentials)?;
+    let (username, password) = decoded
+      .split_once(':')
+      .ok_or(HandshakeOutcome::MalformedCredentials)?;
+    Ok(HandshakeHeader::Basic(
+      username.to_string(),
+      password.to_string(),
+    ))
+  }
+
+  /// Decide a Handshake from its `authorization` header and first payload, and
+  /// count the outcome.
+  ///
+  /// Returns the token to hand the client, or `None` for an anonymous handshake.
+  #[allow(clippy::result_large_err)]
+  fn authorize_handshake(
+    &self,
+    metadata: &tonic::metadata::MetadataMap,
+    payload: &[u8],
+  ) -> Result<Option<AuthToken>, Status> {
+    let (outcome, result) = self.decide_handshake(metadata, payload);
+    crate::rpc_metrics::record_handshake(outcome.label());
+    match &result {
+      Ok(_) => debug!(outcome = outcome.label(), "handshake_accepted"),
+      Err(_) => warn!(outcome = outcome.label(), "handshake_refused"),
+    }
+    result
+  }
+
+  #[allow(clippy::result_large_err)]
+  fn decide_handshake(
+    &self,
+    metadata: &tonic::metadata::MetadataMap,
+    payload: &[u8],
+  ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
+    let header = match Self::handshake_header(metadata) {
+      Ok(header) => header,
+      Err(outcome) => {
+        let message = match outcome {
+          HandshakeOutcome::UnsupportedScheme => "unsupported authorization scheme",
+          _ => "malformed credentials in authorization header",
+        };
+        return (outcome, Err(Status::unauthenticated(message)));
+      }
+    };
+
+    // Credentials in the payload, as BasicAuth, take precedence over the header.
+    if !payload.is_empty() {
+      return match BasicAuth::decode(payload) {
+        Ok(basic) => self.authenticate_basic(&basic.username, &basic.password),
+        Err(e) => (
+          HandshakeOutcome::MalformedCredentials,
+          Err(Status::invalid_argument(format!(
+            "invalid BasicAuth payload: {e}"
+          ))),
+        ),
+      };
+    }
+
+    match header {
+      HandshakeHeader::Basic(username, password) => self.authenticate_basic(&username, &password),
+      HandshakeHeader::Bearer(token) => match self.user_store.user_for_token(&token) {
+        Some(user) => (
+          HandshakeOutcome::Refreshed,
+          Ok(Some(self.user_store.create_token(&user))),
+        ),
+        None => (
+          HandshakeOutcome::InvalidToken,
+          Err(Status::unauthenticated("invalid or expired token")),
+        ),
+      },
+      HandshakeHeader::Absent if self.anonymous_handshake => {
+        (HandshakeOutcome::Anonymous, Ok(None))
+      }
+      HandshakeHeader::Absent => (
+        HandshakeOutcome::MissingCredentials,
+        Err(Status::unauthenticated("missing credentials")),
+      ),
+    }
+  }
+
+  /// Check Basic credentials against the user store and issue a token.
+  #[allow(clippy::result_large_err)]
+  fn authenticate_basic(
+    &self,
+    username: &str,
+    password: &str,
+  ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
+    match self.user_store.authenticate(username, password) {
+      Some(user) => {
+        info!(username = %user.username, access = ?user.access, "user_authenticated");
+        (
+          HandshakeOutcome::Authenticated,
+          Ok(Some(self.user_store.create_token(&user))),
+        )
+      }
+      None => {
+        warn!(username = %username, "authentication_failed");
+        (
+          HandshakeOutcome::InvalidCredentials,
+          Err(Status::unauthenticated("invalid credentials")),
+        )
+      }
+    }
+  }
+
+  /// Read the first Handshake message and answer it with a token, in the
+  /// payload and an `authorization: Bearer` response header.
+  async fn handshake_impl(
+    &self,
+    request: Request<Streaming<HandshakeRequest>>,
+  ) -> Result<Response<BoxedFlightStream<HandshakeResponse>>, Status> {
+    let metadata = request.metadata().clone();
+    let mut stream = request.into_inner();
+    let handshake_request = stream
+      .next()
+      .await
+      .ok_or_else(|| Status::invalid_argument("empty handshake stream"))?
+      .map_err(|e| Status::invalid_argument(format!("failed to read handshake: {e}")))?;
+
+    let token = self.authorize_handshake(&metadata, &handshake_request.payload)?;
+    Self::handshake_response(handshake_request.protocol_version, token)
+  }
+
+  /// Build a Handshake response carrying `token`, or an empty one without.
+  #[allow(clippy::result_large_err)]
+  fn handshake_response(
+    protocol_version: u64,
+    token: Option<AuthToken>,
+  ) -> Result<Response<BoxedFlightStream<HandshakeResponse>>, Status> {
+    let payload = token
+      .as_ref()
+      .map(|token| bytes::Bytes::from(token.as_str().to_string()))
+      .unwrap_or_default();
+    let message = HandshakeResponse {
+      protocol_version,
+      payload,
+    };
+    let stream: BoxedFlightStream<HandshakeResponse> =
+      Box::pin(futures::stream::once(async { Ok(message) }));
+    let mut response = Response::new(stream);
+    if let Some(token) = token {
+      response.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {token}")
+          .parse()
+          .map_err(|_| Status::internal("failed to create authorization header"))?,
+      );
+    }
+    Ok(response)
   }
 
   /// Authenticate a request using Bearer token.
@@ -815,7 +1137,7 @@ impl SagittaService {
 
     match command {
       Command::CommandStatementQuery(query_cmd) => {
-        debug!("CommandStatementQuery");
+        debug!("statement_query_info_requested");
 
         let result = self
           .sql_engine
@@ -837,7 +1159,10 @@ impl SagittaService {
           .with_total_records(result.total_records)
           .with_total_bytes(-1);
 
-        info!("returning statement query info");
+        info!(
+          total_records = result.total_records,
+          "statement_query_info_returned"
+        );
 
         Ok(Response::new(info))
       }
@@ -901,7 +1226,9 @@ impl SagittaService {
 
     match command {
       Command::CommandStatementUpdate(update_cmd) => {
-        debug!(query = %update_cmd.query, "CommandStatementUpdate");
+        let started = Instant::now();
+        let statement_fingerprint = crate::statement_log::statement_fingerprint(&update_cmd.query);
+        debug!(statement_fingerprint, "statement_update_received");
 
         let result = self
           .sql_engine
@@ -915,9 +1242,10 @@ impl SagittaService {
         let app_metadata = update_result.encode_to_vec().into();
 
         info!(
-            query = %update_cmd.query,
-            record_count = result.record_count,
-            "statement update executed"
+          statement_fingerprint,
+          record_count = result.record_count,
+          duration_ms = started.elapsed().as_millis(),
+          "statement_update_completed"
         );
 
         Ok(PutResult { app_metadata })
@@ -940,7 +1268,7 @@ impl SagittaService {
         info!(
             handle = %String::from_utf8_lossy(handle),
             record_count = result.record_count,
-            "prepared statement update executed"
+            "prepared_statement_update_completed"
         );
 
         Ok(PutResult { app_metadata })
@@ -1037,81 +1365,10 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Streaming<HandshakeRequest>>,
   ) -> Result<Response<Self::HandshakeStream>, Status> {
-    use futures::StreamExt;
-
-    let basic_header = Self::extract_basic_credentials(&request);
-    let mut stream = request.into_inner();
-
-    // Get the first (and typically only) handshake request
-    let handshake_request = stream
-      .next()
-      .await
-      .ok_or_else(|| Status::invalid_argument("empty handshake stream"))?
-      .map_err(|e| Status::invalid_argument(format!("failed to read handshake: {e}")))?;
-
-    debug!(
-      protocol_version = handshake_request.protocol_version,
-      payload_len = handshake_request.payload.len(),
-      "received handshake request"
-    );
-
-    // Credentials arrive either in the payload as BasicAuth, or — as arrow-rs's
-    // own Flight SQL client sends them — in an `authorization: Basic` header
-    // alongside an empty payload.
-    let credentials = if handshake_request.payload.is_empty() {
-      basic_header
-    } else {
-      let basic_auth = BasicAuth::decode(handshake_request.payload.as_ref())
-        .map_err(|e| Status::invalid_argument(format!("invalid BasicAuth payload: {e}")))?;
-      Some((basic_auth.username, basic_auth.password))
-    };
-
-    // No credentials at all: allow anonymous access (for servers that don't require auth)
-    let Some((username, password)) = credentials else {
-      debug!("no credentials supplied, allowing anonymous handshake");
-      let response = HandshakeResponse {
-        protocol_version: handshake_request.protocol_version,
-        payload: bytes::Bytes::new(),
-      };
-      let stream = futures::stream::once(async { Ok(response) });
-      return Ok(Response::new(Box::pin(stream)));
-    };
-
-    debug!(username = %username, "authenticating user");
-
-    // Authenticate
-    let user = self
-      .user_store
-      .authenticate(&username, &password)
-      .ok_or_else(|| {
-        warn!(username = %username, "authentication failed");
-        Status::unauthenticated("invalid credentials")
-      })?;
-
-    info!(username = %user.username, access = ?user.access, "user authenticated");
-
-    // Create token
-    let token = self.user_store.create_token(&user);
-
-    // Return token in response payload
-    let response = HandshakeResponse {
-      protocol_version: handshake_request.protocol_version,
-      payload: bytes::Bytes::from(token.as_str().to_string()),
-    };
-
-    // Create response with bearer token in metadata
-    let stream = futures::stream::once(async { Ok(response) });
-    let mut response = Response::new(Box::pin(stream) as Self::HandshakeStream);
-
-    // Also add token to response metadata for clients that expect it there
-    response.metadata_mut().insert(
-      "authorization",
-      format!("Bearer {token}")
-        .parse()
-        .map_err(|_| Status::internal("failed to create authorization header"))?,
-    );
-
-    Ok(response)
+    let start = Instant::now();
+    let result = self.handshake_impl(request).await;
+    crate::rpc_metrics::record_rpc("handshake", start, result.is_ok());
+    result
   }
 
   type ListFlightsStream = BoxedFlightStream<FlightInfo>;
@@ -1645,8 +1902,9 @@ impl FlightServiceTrait for SagittaService {
 
   async fn list_actions(
     &self,
-    _request: Request<Empty>,
+    request: Request<Empty>,
   ) -> Result<Response<Self::ListActionsStream>, Status> {
+    self.authenticate_request(&request)?;
     debug!("list_actions");
 
     let mut actions = vec![
@@ -1715,6 +1973,7 @@ impl FlightServiceTrait for SagittaService {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::auth::{TestUsers, random_password};
   use arrow_flight::BasicAuth;
   use prost::Message;
 
@@ -1743,16 +2002,32 @@ mod tests {
     request
   }
 
-  /// Create a `SagittaService` backed by the given store and shared test user store,
-  /// and return both with a valid admin token for that service.
+  /// Create a `SagittaService` backed by the given store and a test user store with random
+  /// passwords, and return both with a valid admin token for that service.
   async fn service_with_auth(
     store: Arc<dyn crate::Store>,
   ) -> (SagittaService, Arc<InMemoryUserStore>, crate::AuthToken) {
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
-    let admin = user_store.authenticate("admin", "admin123").unwrap();
+    let (service, user_store, token, _) = service_with_admin(store).await;
+    (service, user_store, token)
+  }
+
+  /// As [`service_with_auth`], also returning the admin password.
+  async fn service_with_admin(
+    store: Arc<dyn crate::Store>,
+  ) -> (
+    SagittaService,
+    Arc<InMemoryUserStore>,
+    crate::AuthToken,
+    String,
+  ) {
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
+    let admin = user_store
+      .authenticate("admin", &users.admin_password)
+      .unwrap();
     let token = user_store.create_token(&admin);
     let service = SagittaService::with_user_store(store, user_store.clone()).await;
-    (service, user_store, token)
+    (service, user_store, token, users.admin_password)
   }
 
   /// Create an authenticated `Request` wrapping `inner` using `token`.
@@ -1782,10 +2057,9 @@ mod tests {
     }
 
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service =
-      SagittaService::with_user_store(store, Arc::new(InMemoryUserStore::with_test_users()))
-        .await
-        .with_interceptor(Arc::new(ClaimDeletes));
+    let service = SagittaService::with_user_store(store, Arc::new(TestUsers::new().store))
+      .await
+      .with_interceptor(Arc::new(ClaimDeletes));
 
     let cmd = arrow_flight::sql::CommandStatementUpdate {
       query: "DELETE FROM whatever".to_string(),
@@ -1809,12 +2083,11 @@ mod tests {
     let applied_cb = applied.clone();
 
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service =
-      SagittaService::with_user_store(store, Arc::new(InMemoryUserStore::with_test_users()))
-        .await
-        .with_session_extension(Arc::new(move |_ctx: &SessionContext| {
-          applied_cb.store(true, Ordering::SeqCst);
-        }));
+    let service = SagittaService::with_user_store(store, Arc::new(TestUsers::new().store))
+      .await
+      .with_session_extension(Arc::new(move |_ctx: &SessionContext| {
+        applied_cb.store(true, Ordering::SeqCst);
+      }));
 
     // The callback runs against the engine's live SessionContext at registration.
     assert!(
@@ -1882,10 +2155,9 @@ mod tests {
 
     let interceptor = Arc::new(RecordingInterceptor::default());
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
-    let service =
-      SagittaService::with_user_store(store, Arc::new(InMemoryUserStore::with_test_users()))
-        .await
-        .with_interceptor(interceptor.clone());
+    let service = SagittaService::with_user_store(store, Arc::new(TestUsers::new().store))
+      .await
+      .with_interceptor(interceptor.clone());
 
     let cmd = CommandStatementUpdate {
       query: "DELETE FROM whatever".to_string(),
@@ -1908,37 +2180,43 @@ mod tests {
 
   #[test]
   fn test_basic_auth_encoding() {
-    let payload = encode_basic_auth("admin", "admin123");
+    let password = random_password();
+    let payload = encode_basic_auth("admin", &password);
     let decoded = BasicAuth::decode(payload.as_ref()).unwrap();
     assert_eq!(decoded.username, "admin");
-    assert_eq!(decoded.password, "admin123");
+    assert_eq!(decoded.password, password);
   }
 
   #[test]
   fn test_user_store_authentication() {
-    let store = InMemoryUserStore::with_test_users();
+    let TestUsers {
+      store,
+      admin_password,
+      reader_password,
+    } = TestUsers::new();
 
     // Valid admin
-    let user = store.authenticate("admin", "admin123");
+    let user = store.authenticate("admin", &admin_password);
     assert!(user.is_some());
     let user = user.unwrap();
     assert!(user.can_write());
 
     // Valid reader
-    let user = store.authenticate("reader", "reader123");
+    let user = store.authenticate("reader", &reader_password);
     assert!(user.is_some());
     let user = user.unwrap();
     assert!(!user.can_write());
 
     // Invalid credentials
-    assert!(store.authenticate("admin", "wrong").is_none());
-    assert!(store.authenticate("unknown", "password").is_none());
+    assert!(store.authenticate("admin", &reader_password).is_none());
+    assert!(store.authenticate("unknown", &admin_password).is_none());
   }
 
   #[test]
   fn test_token_generation_and_lookup() {
-    let store = InMemoryUserStore::with_test_users();
-    let user = store.authenticate("admin", "admin123").unwrap();
+    let users = TestUsers::new();
+    let store = users.store;
+    let user = store.authenticate("admin", &users.admin_password).unwrap();
     let token = store.create_token(&user);
 
     // Token should look up the user
@@ -1969,7 +2247,7 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create request with valid Bearer token
     let mut request = Request::new(());
@@ -2003,7 +2281,7 @@ mod tests {
     let mut request = Request::new(());
     request.metadata_mut().insert(
       "authorization",
-      MetadataValue::try_from("Basic dXNlcjpwYXNz").unwrap(),
+      MetadataValue::try_from(basic_header(&format!("user:{}", random_password()))).unwrap(),
     );
 
     let token = SagittaService::extract_bearer_token(&request);
@@ -2016,10 +2294,13 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create a token for admin user
-    let admin = user_store.authenticate("admin", "admin123").unwrap();
+    let admin = user_store
+      .authenticate("admin", &users.admin_password)
+      .unwrap();
     let token = user_store.create_token(&admin);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -2044,7 +2325,7 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create request with invalid token
     let mut request = Request::new(());
@@ -2064,7 +2345,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let request: Request<()> = Request::new(());
 
@@ -2080,10 +2361,13 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create a token for reader user
-    let reader = user_store.authenticate("reader", "reader123").unwrap();
+    let reader = user_store
+      .authenticate("reader", &users.reader_password)
+      .unwrap();
     let token = user_store.create_token(&reader);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -2106,7 +2390,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let request: Request<()> = Request::new(());
 
@@ -2421,7 +2705,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(crate::MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
 
     for bad in INVALID_PATH_SEGMENTS {
@@ -2481,7 +2765,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(crate::MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
 
     for bad in INVALID_PATH_SEGMENTS {
@@ -2998,7 +3282,7 @@ mod tests {
     let store = Arc::new(EchoIngestStore {
       inner: crate::MemoryStore::new(),
     });
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let mut builder = Int64Builder::new();
@@ -3274,7 +3558,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     // Create test schema and batch
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3384,7 +3668,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Empty stream
     let stream = futures::stream::empty();
@@ -3405,7 +3689,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     // The descriptor arrives, then decoding the rest panics, as arrow-ipc does on some
     // malformed messages.
@@ -3458,7 +3742,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let seed = include_bytes!("../../../fuzz/seeds/do_put_ingest/compressed_length_overflow");
     let stream = futures::stream::iter(grpc_frames(seed).into_iter().map(Ok)).boxed();
 
@@ -3479,7 +3763,8 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone())
+    let service = SagittaService::builder(store.clone())
+      .build()
       .await
       .with_ipc_limits(crate::IpcLimits {
         max_decoded_stream_bytes: 64 * 1024,
@@ -3533,7 +3818,9 @@ mod tests {
     use crate::MemoryStore;
     use arrow_flight::sql::ProstMessageExt;
 
-    let service = SagittaService::new(Arc::new(MemoryStore::new())).await;
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .build()
+      .await;
     let prepared = service
       .sql_engine
       .create_prepared_statement(&ActionCreatePreparedStatementRequest {
@@ -3575,7 +3862,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let batch = arrow_array::RecordBatch::try_new(
       schema.clone(),
@@ -3614,7 +3901,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     // Schema but zero record batches: the shape a mis-framed client produces.
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3650,7 +3937,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create data WITHOUT descriptor
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3681,10 +3968,12 @@ mod tests {
     use crate::MemoryStore;
     use futures::StreamExt;
 
-    let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let (service, _, token) = service_with_auth(Arc::new(MemoryStore::new())).await;
 
-    let response = service.list_actions(Request::new(Empty {})).await.unwrap();
+    let response = service
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap();
     let actions: Vec<ActionType> = response
       .into_inner()
       .collect::<Vec<_>>()
@@ -3709,12 +3998,240 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_list_actions_refuses_anonymous_and_bad_token() {
+    let (service, _, _) = service_with_auth(Arc::new(crate::MemoryStore::new())).await;
+
+    let anonymous = service
+      .list_actions(Request::new(Empty {}))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
+
+    let bad = service
+      .list_actions(token_request(Empty {}, &crate::AuthToken::new("bad")))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(bad.code(), tonic::Code::Unauthenticated);
+  }
+
+  /// Call `rpc` (a Flight RPC, or otherwise a DoAction type) over `client`
+  /// with `authorization` set to `auth`, draining any response stream.
+  async fn call_rpc(
+    mut client: arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+    rpc: &str,
+    auth: Option<&str>,
+    admin_password: &str,
+  ) -> Result<(), Status> {
+    fn with_auth<T>(inner: T, auth: Option<&str>) -> Request<T> {
+      let mut request = Request::new(inner);
+      if let Some(auth) = auth {
+        request
+          .metadata_mut()
+          .insert("authorization", auth.parse().unwrap());
+      }
+      request
+    }
+
+    let descriptor =
+      || FlightDescriptor::new_path(vec!["test".to_string(), "integers".to_string()]);
+    let data = || futures::stream::iter(vec![FlightData::default()]);
+    match rpc {
+      "Handshake" => {
+        let request = HandshakeRequest {
+          protocol_version: 0,
+          payload: encode_basic_auth("admin", admin_password),
+        };
+        let stream = futures::stream::iter(vec![request]);
+        let _: Vec<_> = client
+          .handshake(with_auth(stream, auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "ListFlights" => {
+        let _: Vec<_> = client
+          .list_flights(with_auth(Criteria::default(), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "GetFlightInfo" => {
+        client
+          .get_flight_info(with_auth(descriptor(), auth))
+          .await?;
+      }
+      "PollFlightInfo" => {
+        client
+          .poll_flight_info(with_auth(descriptor(), auth))
+          .await?;
+      }
+      "GetSchema" => {
+        client.get_schema(with_auth(descriptor(), auth)).await?;
+      }
+      "DoGet" => {
+        let _: Vec<_> = client
+          .do_get(with_auth(path_ticket(&["test", "integers"]), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "DoPut" => {
+        let _: Vec<_> = client
+          .do_put(with_auth(data(), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "DoExchange" => {
+        let _: Vec<_> = client
+          .do_exchange(with_auth(data(), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "ListActions" => {
+        let _: Vec<_> = client
+          .list_actions(with_auth(Empty {}, auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      action => {
+        let action = Action {
+          r#type: action.to_string(),
+          body: bytes::Bytes::new(),
+        };
+        let _: Vec<_> = client
+          .do_action(with_auth(action, auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Every RPC, every built-in action and a custom action refuse a caller with
+  /// no `authorization` header and one with a bad token, except the anonymous
+  /// allowlist: Handshake and the `healthcheck` action.
+  #[tokio::test]
+  async fn test_every_rpc_and_action_requires_authentication_over_the_wire() {
+    use arrow_flight::flight_service_client::FlightServiceClient;
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Channel, Server};
+
+    struct Probe;
+
+    #[tonic::async_trait]
+    impl CustomAction for Probe {
+      fn action_type(&self) -> &str {
+        "probe"
+      }
+      fn description(&self) -> &str {
+        "custom action under test"
+      }
+      async fn execute_with_context(
+        &self,
+        _ctx: &InterceptContext,
+        _body: bytes::Bytes,
+      ) -> Result<Vec<bytes::Bytes>, Status> {
+        Ok(vec![bytes::Bytes::from_static(b"ran")])
+      }
+    }
+
+    let (service, _, token, password) =
+      service_with_admin(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
+    let service = service.register_action(Arc::new(Probe));
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    let server = tokio::spawn(
+      Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let client = FlightServiceClient::new(channel);
+
+    // The actions ListActions advertises, so a new built-in is covered too.
+    let valid = format!("Bearer {token}");
+    let mut advertised: Vec<String> = client
+      .clone()
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap()
+      .into_inner()
+      .map_ok(|action| action.r#type)
+      .try_collect()
+      .await
+      .unwrap();
+    assert!(advertised.iter().any(|a| a == "probe"));
+    assert_eq!(advertised.len(), 11);
+
+    let mut rpcs: Vec<String> = [
+      "Handshake",
+      "ListFlights",
+      "GetFlightInfo",
+      "PollFlightInfo",
+      "GetSchema",
+      "DoGet",
+      "DoPut",
+      "DoExchange",
+      "ListActions",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    rpcs.append(&mut advertised);
+    let anonymous_allowed = ["Handshake", "healthcheck"];
+
+    for rpc in &rpcs {
+      for auth in [None, Some("Bearer not-a-valid-token")] {
+        let result = call_rpc(client.clone(), rpc, auth, &password).await;
+        if anonymous_allowed.contains(&rpc.as_str()) {
+          assert!(result.is_ok(), "{rpc} with {auth:?}: {result:?}");
+        } else {
+          let status = result.expect_err(&format!("{rpc} with {auth:?} was accepted"));
+          assert_eq!(
+            status.code(),
+            tonic::Code::Unauthenticated,
+            "{rpc} with {auth:?}: {status:?}"
+          );
+        }
+      }
+    }
+
+    // A valid token passes authentication, so the refusals above are about the caller.
+    call_rpc(client.clone(), "ListActions", Some(&valid), &password)
+      .await
+      .unwrap();
+    call_rpc(client, "probe", Some(&valid), &password)
+      .await
+      .unwrap();
+
+    server.abort();
+  }
+
+  #[tokio::test]
   async fn test_do_action_healthcheck() {
     use crate::MemoryStore;
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let action = Action {
       r#type: "healthcheck".to_string(),
@@ -3864,7 +4381,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create test schema and batch
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3912,7 +4429,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create minimal schema
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3944,7 +4461,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Create minimal schema
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
@@ -3974,7 +4491,7 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     // Empty stream should error
     let stream = futures::stream::empty::<Result<FlightData, Status>>();
@@ -3992,10 +4509,13 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create token for read-only user
-    let reader = user_store.authenticate("reader", "reader123").unwrap();
+    let reader = user_store
+      .authenticate("reader", &users.reader_password)
+      .unwrap();
     let token = user_store.create_token(&reader);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -4023,10 +4543,13 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Create token for admin user
-    let admin = user_store.authenticate("admin", "admin123").unwrap();
+    let admin = user_store
+      .authenticate("admin", &users.admin_password)
+      .unwrap();
     let token = user_store.create_token(&admin);
 
     let service = SagittaService::with_user_store(store, user_store).await;
@@ -4253,13 +4776,14 @@ mod tests {
     use crate::MemoryStore;
     use futures::StreamExt;
 
-    let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store)
-      .await
-      .register_action(Arc::new(UppercaseAction));
+    let (service, _, token) = service_with_auth(Arc::new(MemoryStore::new())).await;
+    let service = service.register_action(Arc::new(UppercaseAction));
 
     // Verify custom action appears in list_actions
-    let response = service.list_actions(Request::new(Empty {})).await.unwrap();
+    let response = service
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap();
     let actions: Vec<ActionType> = response
       .into_inner()
       .collect::<Vec<_>>()
@@ -4439,6 +4963,224 @@ mod tests {
     let response = service.do_get(token_request(ticket, token)).await?;
     let frames: Vec<FlightData> = response.into_inner().try_collect().await?;
     Ok(frames.len())
+  }
+
+  /// A `tracing` layer that keeps every event's message and fields as text.
+  #[derive(Clone, Default)]
+  struct CapturedEvents(Arc<std::sync::Mutex<Vec<String>>>);
+
+  impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedEvents {
+    fn on_event(
+      &self,
+      event: &tracing::Event<'_>,
+      _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+      struct Fields(String);
+      impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+          self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+      }
+      let mut fields = Fields(event.metadata().target().to_string());
+      event.record(&mut fields);
+      self.0.lock().unwrap().push(fields.0);
+    }
+  }
+
+  /// No event, at any level, on the query, stream, update, transaction, prepared statement
+  /// or DoExchange paths carries a literal from the SQL or data.
+  #[tokio::test]
+  async fn test_statement_events_never_carry_sql_literals() {
+    use arrow_flight::sql::{
+      CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate,
+      ProstMessageExt,
+    };
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let sentinel = format!("sentinel{:032x}", rand::random::<u128>());
+    let captured = CapturedEvents::default();
+    let subscriber = tracing_subscriber::registry()
+      .with(captured.clone())
+      .with(tracing_subscriber::filter::LevelFilter::TRACE);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (service, _, token) =
+      service_with_auth(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
+    let admin = caller("admin");
+    let update = |query: String, transaction_id: Option<bytes::Bytes>| -> bytes::Bytes {
+      CommandStatementUpdate {
+        query,
+        transaction_id,
+      }
+      .as_any()
+      .encode_to_vec()
+      .into()
+    };
+
+    // Query and stream.
+    let command = CommandStatementQuery {
+      query: format!("SELECT * FROM test.strings WHERE name <> '{sentinel}'"),
+      transaction_id: None,
+    };
+    let info = service
+      .get_flight_info(token_request(
+        FlightDescriptor::new_cmd(command.as_any().encode_to_vec()),
+        &token,
+      ))
+      .await
+      .unwrap()
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let frames: Vec<FlightData> = service
+      .do_get(token_request(ticket, &token))
+      .await
+      .unwrap()
+      .into_inner()
+      .try_collect()
+      .await
+      .unwrap();
+    assert!(!frames.is_empty());
+
+    // An update outside a transaction, then one inside a committed transaction.
+    let insert = format!("INSERT INTO test.strings VALUES (1000, '{sentinel}')");
+    service
+      .do_put_cmd(update(insert, None), &admin)
+      .await
+      .unwrap();
+    let transaction_id = begin_transaction(&service, &token).await.unwrap();
+    let in_transaction = format!("UPDATE test.strings SET name = '{sentinel}' WHERE id = 1");
+    service
+      .do_put_cmd(update(in_transaction, Some(transaction_id.clone())), &admin)
+      .await
+      .unwrap();
+    run_action(
+      &service,
+      "EndTransaction",
+      ActionEndTransactionRequest {
+        transaction_id,
+        action: EndTransaction::Commit as i32,
+      },
+      &token,
+    )
+    .await
+    .unwrap();
+
+    // Prepared query and update.
+    let query = prepare(
+      &service,
+      &format!("SELECT id FROM test.strings WHERE name = '{sentinel}'"),
+      &token,
+    )
+    .await
+    .unwrap();
+    do_get_prepared(&service, &query, &token).await.unwrap();
+    let delete = prepare(
+      &service,
+      &format!("DELETE FROM test.strings WHERE name = '{sentinel}'"),
+      &token,
+    )
+    .await
+    .unwrap();
+    service
+      .do_put_cmd(
+        CommandPreparedStatementUpdate {
+          prepared_statement_handle: delete,
+        }
+        .as_any()
+        .encode_to_vec()
+        .into(),
+        &admin,
+      )
+      .await
+      .unwrap();
+
+    // DoExchange echoes data that carries the sentinel.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "name",
+      arrow_schema::DataType::Utf8,
+      false,
+    )]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::StringArray::from(vec![
+        sentinel.clone(),
+      ]))],
+    )
+    .unwrap();
+    let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(FlightDescriptor::new_path(vec![
+        "exchange".to_string(),
+        "echo".to_string(),
+      ])))
+      .build(futures::stream::iter([Ok(batch)]))
+      .try_collect()
+      .await
+      .unwrap();
+    service
+      .do_exchange_inner(futures::stream::iter(flight_data.into_iter().map(Ok)))
+      .await
+      .unwrap();
+
+    let events = captured.0.lock().unwrap();
+    for name in [
+      "query_validated",
+      "query_stream_started",
+      "update_executed",
+      "update_buffered",
+      "pending_update_committed",
+      "prepared_statement_created",
+      "prepared_statement_stream_started",
+      "prepared_statement_update_executed",
+      "statement_update_completed",
+    ] {
+      let event = events
+        .iter()
+        .find(|event| event.contains(&format!("message={name}")))
+        .unwrap_or_else(|| panic!("no {name} event in {events:#?}"));
+      if name != "prepared_statement_stream_started" && name != "prepared_statement_update_executed"
+      {
+        assert!(event.contains("statement_fingerprint="), "{event}");
+      }
+    }
+    let leaks: Vec<&String> = events
+      .iter()
+      .filter(|event| event.contains(&sentinel))
+      .collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+  }
+
+  /// No `tracing` macro in this crate's source records a `query` or `sql` value, which would
+  /// log SQL text.
+  #[test]
+  fn test_no_log_field_records_sql_text() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+      let path = entry.unwrap().path();
+      let source = std::fs::read_to_string(&path).unwrap();
+      let mut in_macro = false;
+      for (number, line) in source.lines().enumerate() {
+        let line = line.trim();
+        in_macro |= ["trace!(", "debug!(", "info!(", "warn!(", "error!("]
+          .iter()
+          .any(|name| line.contains(name));
+        // Outside string literals, a field named `query` or `sql`, or a value read from one.
+        let records_sql = line.split('"').step_by(2).any(|code| {
+          code
+            .split(|c: char| c == ',' || c == '(' || c == '=' || c.is_whitespace())
+            .map(|token| token.trim_start_matches(['%', '?', '&']))
+            .any(|token| matches!(token.rsplit('.').next(), Some("query" | "sql")))
+        });
+        if in_macro && records_sql {
+          offenders.push(format!("{}:{}: {line}", path.display(), number + 1));
+        }
+        if line.ends_with(");") {
+          in_macro = false;
+        }
+      }
+    }
+    assert!(offenders.is_empty(), "{offenders:#?}");
   }
 
   fn caller(name: &str) -> InterceptContext {
@@ -4853,10 +5595,11 @@ mod tests {
     use crate::MemoryStore;
 
     let store = Arc::new(MemoryStore::new());
-    let user_store = Arc::new(InMemoryUserStore::with_test_users());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
 
     // Authenticate like handshake does internally
-    let user = user_store.authenticate("admin", "admin123");
+    let user = user_store.authenticate("admin", &users.admin_password);
     assert!(user.is_some());
     let user = user.unwrap();
 
@@ -4872,64 +5615,453 @@ mod tests {
 
   #[test]
   fn test_handshake_invalid_credentials_authentication_fails() {
-    let user_store = InMemoryUserStore::with_test_users();
-    let result = user_store.authenticate("admin", "wrongpassword");
+    let users = TestUsers::new();
+    let result = users
+      .store
+      .authenticate("admin", &format!("{}x", users.admin_password));
     assert!(result.is_none());
   }
 
-  fn request_with_auth(value: &str) -> Request<()> {
-    let mut request = Request::new(());
-    request
-      .metadata_mut()
-      .insert("authorization", value.parse().unwrap());
-    request
+  fn auth_metadata(value: Option<&str>) -> tonic::metadata::MetadataMap {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    if let Some(value) = value {
+      metadata.insert("authorization", value.parse().unwrap());
+    }
+    metadata
+  }
+
+  fn basic_header(credentials: &str) -> String {
+    format!("Basic {}", BASE64_STANDARD.encode(credentials))
+  }
+
+  /// A service whose only user is `admin`, with the returned password.
+  async fn handshake_service() -> (SagittaService, String) {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users)).await;
+    (service, password)
+  }
+
+  /// The public constructor installs no users, so the insecure test users cannot sign in.
+  #[tokio::test]
+  async fn test_public_constructor_refuses_insecure_test_users() {
+    let services = [
+      SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+        .build()
+        .await,
+      SagittaService::with_user_store(
+        Arc::new(crate::MemoryStore::new()),
+        Arc::new(InMemoryUserStore::new()),
+      )
+      .await,
+    ];
+    for service in &services {
+      for (username, password, _) in crate::auth::INSECURE_TEST_USERS {
+        let err = service
+          .authorize_handshake(
+            &auth_metadata(Some(&basic_header(&format!("{username}:{password}")))),
+            &[],
+          )
+          .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{username}");
+      }
+    }
+  }
+
+  /// The insecure constructor does install the test users.
+  #[tokio::test]
+  async fn test_insecure_constructor_installs_test_users() {
+    let service =
+      SagittaService::new_with_insecure_test_users(Arc::new(crate::MemoryStore::new())).await;
+    for (username, password, _) in crate::auth::INSECURE_TEST_USERS {
+      assert!(
+        service
+          .user_store
+          .authenticate(username, password)
+          .is_some(),
+        "{username}"
+      );
+    }
+  }
+
+  /// The builder takes the user store, catalog and schema names, interceptor, session
+  /// extension and custom actions.
+  #[tokio::test]
+  async fn test_builder_sets_catalog_schema_and_extensions() {
+    struct Interceptor;
+    #[tonic::async_trait]
+    impl crate::StatementInterceptor for Interceptor {
+      async fn intercept_update(&self, _sql: &str) -> crate::SqlResult<Option<i64>> {
+        Ok(Some(42))
+      }
+      async fn intercept_query(
+        &self,
+        _sql: &str,
+      ) -> crate::SqlResult<Option<crate::QueryInterception>> {
+        Ok(None)
+      }
+    }
+
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let extension_applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let applied = extension_applied.clone();
+    let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+      .user_store(Arc::new(users))
+      .catalog_name("warehouse")
+      .default_schema("sales")
+      .interceptor(Arc::new(Interceptor))
+      .session_extension(Arc::new(move |_: &datafusion::prelude::SessionContext| {
+        applied.store(true, std::sync::atomic::Ordering::SeqCst);
+      }))
+      .action(Arc::new(UppercaseAction))
+      .build()
+      .await;
+
+    assert!(
+      service
+        .user_store
+        .authenticate("admin", &password)
+        .is_some()
+    );
+    assert_eq!(service.custom_actions.len(), 1);
+
+    let column = |batches: Vec<Arc<arrow_array::RecordBatch>>, index: usize| -> Vec<String> {
+      batches
+        .iter()
+        .flat_map(|batch| {
+          let values = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+          (0..arrow_array::Array::len(values))
+            .map(|row| values.value(row).to_string())
+            .collect::<Vec<_>>()
+        })
+        .collect()
+    };
+    let (_, catalogs) = service
+      .metadata_engine
+      .execute_metadata_query(&MetadataQuery::GetCatalogs)
+      .await
+      .unwrap();
+    assert_eq!(column(catalogs, 0), ["warehouse"]);
+    let (_, schemas) = service
+      .metadata_engine
+      .execute_metadata_query(&MetadataQuery::GetDbSchemas {
+        catalog: None,
+        schema_filter_pattern: None,
+      })
+      .await
+      .unwrap();
+    assert_eq!(column(schemas.clone(), 0), ["warehouse"]);
+    assert!(column(schemas, 1).contains(&"sales".to_string()));
+
+    assert!(extension_applied.load(std::sync::atomic::Ordering::SeqCst));
+    let affected = service
+      .sql_engine
+      .execute_statement_update_with_context(
+        &arrow_flight::sql::CommandStatementUpdate {
+          query: "DELETE FROM t".to_string(),
+          transaction_id: None,
+        },
+        &InterceptContext::default(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(affected.record_count, 42);
   }
 
   #[test]
-  fn test_extract_basic_credentials_reads_authorization_header() {
-    let encoded = BASE64_STANDARD.encode("admin:admin123");
-    let request = request_with_auth(&format!("Basic {encoded}"));
-
-    let credentials = SagittaService::extract_basic_credentials(&request);
-
+  fn test_handshake_header_reads_basic_credentials() {
+    let password = format!("pa:{}", random_password());
+    let header = SagittaService::handshake_header(&auth_metadata(Some(&basic_header(&format!(
+      "admin:{password}"
+    )))));
     assert_eq!(
-      credentials,
-      Some(("admin".to_string(), "admin123".to_string()))
+      header,
+      Ok(HandshakeHeader::Basic("admin".to_string(), password))
     );
   }
 
   #[test]
-  fn test_extract_basic_credentials_keeps_colons_in_password() {
-    let encoded = BASE64_STANDARD.encode("admin:pa:ss");
-    let request = request_with_auth(&format!("Basic {encoded}"));
-
-    let credentials = SagittaService::extract_basic_credentials(&request);
-
+  fn test_handshake_header_reads_bearer_and_absent() {
     assert_eq!(
-      credentials,
-      Some(("admin".to_string(), "pa:ss".to_string()))
+      SagittaService::handshake_header(&auth_metadata(Some("Bearer abc"))),
+      Ok(HandshakeHeader::Bearer(AuthToken::new("abc")))
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(None)),
+      Ok(HandshakeHeader::Absent)
     );
   }
 
   #[test]
-  fn test_extract_basic_credentials_ignores_other_schemes() {
-    let request = request_with_auth("Bearer sometoken");
-    assert!(SagittaService::extract_basic_credentials(&request).is_none());
+  fn test_handshake_header_refuses_malformed_and_other_schemes() {
+    let non_utf8 = format!("Basic {}", BASE64_STANDARD.encode([0xff, 0xfe, b':']));
+    for value in [
+      "Basic not-base64!!".to_string(),
+      basic_header("no-colon-here"),
+      non_utf8,
+    ] {
+      assert_eq!(
+        SagittaService::handshake_header(&auth_metadata(Some(&value))),
+        Err(HandshakeOutcome::MalformedCredentials),
+        "{value}"
+      );
+    }
+    let mut non_ascii = tonic::metadata::MetadataMap::new();
+    non_ascii.insert(
+      "authorization",
+      tonic::metadata::MetadataValue::try_from(&b"Basic \xe9"[..]).unwrap(),
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&non_ascii),
+      Err(HandshakeOutcome::MalformedCredentials)
+    );
+    for value in ["Digest abc", "basic YTpi", "Token abc"] {
+      assert_eq!(
+        SagittaService::handshake_header(&auth_metadata(Some(value))),
+        Err(HandshakeOutcome::UnsupportedScheme),
+        "{value}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_handshake_refuses_malformed_basic_header() {
+    let (service, _) = handshake_service().await;
+    for value in ["Basic not-base64!!".to_string(), basic_header("no-colon")] {
+      let err = service
+        .authorize_handshake(&auth_metadata(Some(&value)), &[])
+        .unwrap_err();
+      assert_eq!(err.code(), tonic::Code::Unauthenticated, "{value}");
+      assert!(err.message().contains("malformed credentials"), "{value}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_handshake_refuses_unknown_scheme() {
+    let (service, _) = handshake_service().await;
+    let err = service
+      .authorize_handshake(&auth_metadata(Some("Digest abc")), &[])
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err.message(), "unsupported authorization scheme");
+  }
+
+  #[tokio::test]
+  async fn test_handshake_basic_header_and_payload_issue_tokens() {
+    let (service, password) = handshake_service().await;
+    let token = service
+      .authorize_handshake(
+        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+        &[],
+      )
+      .unwrap()
+      .unwrap();
+    assert!(service.user_store.user_for_token(&token).is_some());
+
+    let payload = BasicAuth {
+      username: "admin".to_string(),
+      password,
+    }
+    .encode_to_vec();
+    let token = service
+      .authorize_handshake(&auth_metadata(None), &payload)
+      .unwrap()
+      .unwrap();
+    assert!(service.user_store.user_for_token(&token).is_some());
+
+    let wrong = BasicAuth {
+      username: "admin".to_string(),
+      password: random_password(),
+    }
+    .encode_to_vec();
+    let err = service
+      .authorize_handshake(&auth_metadata(None), &wrong)
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    let err = service
+      .authorize_handshake(&auth_metadata(None), b"\xff\xff")
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+  }
+
+  #[tokio::test]
+  async fn test_handshake_refreshes_valid_bearer_and_refuses_invalid() {
+    let (service, password) = handshake_service().await;
+    let user = service.user_store.authenticate("admin", &password).unwrap();
+    let old = service.user_store.create_token(&user);
+
+    let fresh = service
+      .authorize_handshake(&auth_metadata(Some(&format!("Bearer {old}"))), &[])
+      .unwrap()
+      .unwrap();
+    assert_ne!(fresh, old);
+    assert_eq!(
+      service.user_store.user_for_token(&fresh).unwrap().username,
+      "admin"
+    );
+
+    let err = service
+      .authorize_handshake(&auth_metadata(Some("Bearer not-a-token")), &[])
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err.message(), "invalid or expired token");
+  }
+
+  #[tokio::test]
+  async fn test_handshake_anonymous_only_when_enabled() {
+    let (service, _) = handshake_service().await;
+    let err = service
+      .authorize_handshake(&auth_metadata(None), &[])
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err.message(), "missing credentials");
+
+    let service = service.with_anonymous_handshake(true);
+    assert!(
+      service
+        .authorize_handshake(&auth_metadata(None), &[])
+        .unwrap()
+        .is_none()
+    );
+    // Opting in does not admit a malformed header.
+    assert!(
+      service
+        .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+        .is_err()
+    );
+  }
+
+  #[tokio::test]
+  async fn test_handshake_outcomes_are_counted() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let (service, password) = handshake_service().await;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+      let _ = service.authorize_handshake(
+        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+        &[],
+      );
+      let _ = service.authorize_handshake(&auth_metadata(Some("Basic !!")), &[]);
+      let _ = service.authorize_handshake(&auth_metadata(Some("Digest x")), &[]);
+      let _ = service.authorize_handshake(&auth_metadata(None), &[]);
+    });
+
+    let mut outcomes: Vec<(String, u64)> = snapshotter
+      .snapshot()
+      .into_vec()
+      .into_iter()
+      .filter(|(key, ..)| key.key().name() == "sagitta_flight_rpc_handshakes_total")
+      .map(|(key, _, _, value)| {
+        let outcome = key
+          .key()
+          .labels()
+          .find(|l| l.key() == "outcome")
+          .unwrap()
+          .value()
+          .to_string();
+        let DebugValue::Counter(count) = value else {
+          panic!("not a counter")
+        };
+        (outcome, count)
+      })
+      .collect();
+    outcomes.sort();
+    assert_eq!(
+      outcomes,
+      vec![
+        ("authenticated".to_string(), 1),
+        ("malformed_credentials".to_string(), 1),
+        ("missing_credentials".to_string(), 1),
+        ("unsupported_scheme".to_string(), 1),
+      ]
+    );
   }
 
   #[test]
-  fn test_extract_basic_credentials_rejects_malformed_values() {
-    let request = request_with_auth("Basic not-base64!!");
-    assert!(SagittaService::extract_basic_credentials(&request).is_none());
-
-    let encoded = BASE64_STANDARD.encode("no-colon-here");
-    let request = request_with_auth(&format!("Basic {encoded}"));
-    assert!(SagittaService::extract_basic_credentials(&request).is_none());
+  fn test_handshake_outcome_labels_are_distinct() {
+    let outcomes = [
+      HandshakeOutcome::Authenticated,
+      HandshakeOutcome::Refreshed,
+      HandshakeOutcome::Anonymous,
+      HandshakeOutcome::MissingCredentials,
+      HandshakeOutcome::MalformedCredentials,
+      HandshakeOutcome::UnsupportedScheme,
+      HandshakeOutcome::InvalidCredentials,
+      HandshakeOutcome::InvalidToken,
+    ];
+    let labels: std::collections::HashSet<_> = outcomes.iter().map(|o| o.label()).collect();
+    assert_eq!(labels.len(), outcomes.len());
   }
 
-  #[test]
-  fn test_extract_basic_credentials_absent_without_header() {
-    assert!(SagittaService::extract_basic_credentials(&Request::new(())).is_none());
+  /// arrow-rs's `FlightSqlServiceClient` re-handshakes with `Bearer <token>`
+  /// in place of its Basic header; it must get a fresh token or an explicit
+  /// refusal, never OK with no token.
+  #[tokio::test]
+  async fn test_arrow_rs_client_rehandshake_gets_fresh_token_or_refusal() {
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Channel, Server};
+
+    let mut users = InMemoryUserStore::with_token_ttl(1);
+    let password = random_password();
+    users.add_user("alice", &password, AccessLevel::FullAccess);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users)).await;
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    let server = tokio::spawn(
+      Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+
+    let mut client = FlightSqlServiceClient::new(channel.clone());
+    let first = client.handshake("alice", &password).await.unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(client.token().unwrap().as_bytes(), first.as_ref());
+
+    // A live token is exchanged for a fresh one.
+    let second = client.handshake("alice", &password).await.unwrap();
+    assert!(!second.is_empty());
+    assert_ne!(first, second);
+    assert_eq!(client.token().unwrap().as_bytes(), second.as_ref());
+
+    // Once it expires, the re-handshake is refused rather than answered empty.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let err = client.handshake("alice", &password).await.unwrap_err();
+    assert!(
+      err.to_string().contains("invalid or expired token"),
+      "{err}"
+    );
+
+    // A client without a token still authenticates with Basic.
+    let mut fresh_client = FlightSqlServiceClient::new(channel);
+    assert!(
+      !fresh_client
+        .handshake("alice", &password)
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    server.abort();
   }
 
   // ===== DoExchange store/query mode Tests =====
@@ -4943,7 +6075,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store.clone()).await;
+    let service = SagittaService::builder(store.clone()).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let mut builder = Int64Builder::new();
@@ -4986,7 +6118,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
 
@@ -5016,7 +6148,9 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use futures::StreamExt;
 
-    let service = SagittaService::new(Arc::new(MemoryStore::new())).await;
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .build()
+      .await;
     let secret = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(secret.path(), "secret\n").unwrap();
 
@@ -5059,7 +6193,7 @@ mod tests {
     use futures::StreamExt;
 
     let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let service = SagittaService::builder(store).build().await;
 
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let descriptor = FlightDescriptor::new_path(vec!["exchange".to_string(), "query".to_string()]);

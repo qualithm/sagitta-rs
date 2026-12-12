@@ -177,6 +177,7 @@ pub struct Sagitta {
   custom_actions: Vec<Arc<dyn CustomAction>>,
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
+  anonymous_handshake: bool,
 }
 
 impl Sagitta {
@@ -189,6 +190,7 @@ impl Sagitta {
       custom_actions: Vec::new(),
       interceptor: None,
       session_extension: None,
+      anonymous_handshake: false,
     }
   }
 
@@ -229,6 +231,13 @@ impl Sagitta {
   /// [`SessionContext`](datafusion::prelude::SessionContext).
   pub fn session_extension(mut self, extension: SharedSessionExtension) -> Self {
     self.session_extension = Some(extension);
+    self
+  }
+
+  /// Let a Handshake with no credentials succeed without a token; off by default.
+  /// See [`SagittaService::with_anonymous_handshake`].
+  pub fn anonymous_handshake(mut self, enabled: bool) -> Self {
+    self.anonymous_handshake = enabled;
     self
   }
 
@@ -275,33 +284,38 @@ impl Sagitta {
 
     let user_store: Arc<dyn UserStore> = self.user_store.unwrap_or_else(|| {
       if config.enable_test_fixtures {
-        warn!("test_fixture_users_installed");
-        Arc::new(InMemoryUserStore::with_test_users())
+        warn!(
+          users = ?crate::auth::INSECURE_TEST_USERS.map(|(username, _, _)| username),
+          "test_fixture_users_installed"
+        );
+        Arc::new(InMemoryUserStore::insecure_test_users())
       } else {
         Arc::new(InMemoryUserStore::new())
       }
     });
 
-    let mut service = SagittaService::build(
-      store,
-      user_store,
-      &config.catalog_name,
-      &config.default_schema,
-    )
-    .await
-    .with_handle_limits(config.sessions.handle_limits());
+    let mut builder = SagittaService::builder(store)
+      .user_store(user_store)
+      .catalog_name(config.catalog_name.as_str())
+      .default_schema(config.default_schema.as_str());
 
     if let Some(interceptor) = self.interceptor {
-      service = service.with_interceptor(interceptor);
+      builder = builder.interceptor(interceptor);
     }
 
     if let Some(extension) = self.session_extension {
-      service = service.with_session_extension(extension);
+      builder = builder.session_extension(extension);
     }
 
     for action in self.custom_actions {
-      service = service.register_action(action);
+      builder = builder.action(action);
     }
+
+    let mut service = builder
+      .build()
+      .await
+      .with_handle_limits(config.sessions.handle_limits())
+      .with_anonymous_handshake(self.anonymous_handshake);
 
     service = service.with_ipc_limits(config.server.ipc_limits());
 
@@ -764,6 +778,16 @@ mod tests {
     assert!(sagitta.session_extension.is_some());
   }
 
+  #[test]
+  fn test_builder_anonymous_handshake_defaults_off() {
+    assert!(!Sagitta::builder().anonymous_handshake);
+    assert!(
+      Sagitta::builder()
+        .anonymous_handshake(true)
+        .anonymous_handshake
+    );
+  }
+
   /// Serve `server`'s transport on an ephemeral port, counting accepted TCP connections.
   async fn serve_counting(
     server: &ServerConfig,
@@ -772,13 +796,10 @@ mod tests {
     use tokio_stream::StreamExt;
     use tokio_stream::wrappers::TcpListenerStream;
 
-    let service = SagittaService::build(
-      Arc::new(MemoryStore::new()),
-      Arc::new(InMemoryUserStore::new()),
-      "default",
-      "public",
-    )
-    .await;
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .user_store(Arc::new(InMemoryUserStore::new()))
+      .build()
+      .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -803,16 +824,17 @@ mod tests {
     arrow_flight::flight_service_client::FlightServiceClient::new(channel)
   }
 
-  async fn list_actions(
+  /// Round-trip the `healthcheck` action, which needs no token.
+  async fn healthcheck(
     client: &mut arrow_flight::flight_service_client::FlightServiceClient<
       tonic::transport::Channel,
     >,
   ) {
-    let mut stream = client
-      .list_actions(arrow_flight::Empty {})
-      .await
-      .unwrap()
-      .into_inner();
+    let action = arrow_flight::Action {
+      r#type: "healthcheck".to_string(),
+      body: bytes::Bytes::new(),
+    };
+    let mut stream = client.do_action(action).await.unwrap().into_inner();
     while stream.message().await.unwrap().is_some() {}
   }
 
@@ -827,7 +849,7 @@ mod tests {
     let (addr, accepted) = serve_counting(&server).await;
     let mut client = flight_client(addr).await;
 
-    list_actions(&mut client).await;
+    healthcheck(&mut client).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
     // The age carries jitter and the client reconnects lazily, so call until it does.
@@ -838,7 +860,7 @@ mod tests {
         "the client never opened a second connection"
       );
       tokio::time::sleep(Duration::from_millis(250)).await;
-      list_actions(&mut client).await;
+      healthcheck(&mut client).await;
     }
   }
 
@@ -853,9 +875,9 @@ mod tests {
     let (addr, accepted) = serve_counting(&server).await;
     let mut client = flight_client(addr).await;
 
-    list_actions(&mut client).await;
+    healthcheck(&mut client).await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    list_actions(&mut client).await;
+    healthcheck(&mut client).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
   }
 
@@ -1053,7 +1075,7 @@ mod tests {
 
     tokio::time::timeout(Duration::from_secs(10), async {
       let mut client = tls_flight_client(addr, &pki, mtls).await;
-      list_actions(&mut client).await;
+      healthcheck(&mut client).await;
     })
     .await
     .expect("an idle connection stalled the second client's handshake");
@@ -1323,7 +1345,7 @@ mod tests {
       config.server.max_connections = max_connections;
       let addr = serve_config(config).await;
       let mut client = flight_client(addr).await;
-      list_actions(&mut client).await;
+      healthcheck(&mut client).await;
     }
   }
 
@@ -1402,6 +1424,9 @@ mod tests {
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("WARN"), "{logs}");
     assert!(logs.contains("test_fixture_users_installed"), "{logs}");
+    for (username, _, _) in crate::auth::INSECURE_TEST_USERS {
+      assert!(logs.contains(username), "{logs}");
+    }
   }
 
   #[test]

@@ -42,7 +42,8 @@ pub struct Config {
   #[serde(default = "default_schema_name")]
   pub default_schema: String,
 
-  /// Whether to load test fixtures on startup.
+  /// Whether to load test fixtures on startup. Without a user store from the builder, this also
+  /// installs the users `admin` and `reader`, whose passwords are public, and logs a warning.
   #[serde(default)]
   pub enable_test_fixtures: bool,
 
