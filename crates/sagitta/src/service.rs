@@ -5043,24 +5043,29 @@ mod tests {
     format!("Basic {}", BASE64_STANDARD.encode(credentials))
   }
 
-  async fn handshake_service() -> SagittaService {
-    SagittaService::with_user_store(
-      Arc::new(crate::MemoryStore::new()),
-      Arc::new(InMemoryUserStore::with_test_users()),
-    )
-    .await
+  fn random_password() -> String {
+    format!("{:032x}", rand::random::<u128>())
+  }
+
+  /// A service whose only user is `admin`, with the returned password.
+  async fn handshake_service() -> (SagittaService, String) {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users)).await;
+    (service, password)
   }
 
   #[test]
   fn test_handshake_header_reads_basic_credentials() {
-    let header =
-      SagittaService::handshake_header(&auth_metadata(Some(&basic_header("admin:pa:ss"))));
+    let password = format!("pa:{}", random_password());
+    let header = SagittaService::handshake_header(&auth_metadata(Some(&basic_header(&format!(
+      "admin:{password}"
+    )))));
     assert_eq!(
       header,
-      Ok(HandshakeHeader::Basic(
-        "admin".to_string(),
-        "pa:ss".to_string()
-      ))
+      Ok(HandshakeHeader::Basic("admin".to_string(), password))
     );
   }
 
@@ -5110,7 +5115,7 @@ mod tests {
 
   #[tokio::test]
   async fn test_handshake_refuses_malformed_basic_header() {
-    let service = handshake_service().await;
+    let (service, _) = handshake_service().await;
     for value in ["Basic not-base64!!".to_string(), basic_header("no-colon")] {
       let err = service
         .authorize_handshake(&auth_metadata(Some(&value)), &[])
@@ -5122,7 +5127,7 @@ mod tests {
 
   #[tokio::test]
   async fn test_handshake_refuses_unknown_scheme() {
-    let service = handshake_service().await;
+    let (service, _) = handshake_service().await;
     let err = service
       .authorize_handshake(&auth_metadata(Some("Digest abc")), &[])
       .unwrap_err();
@@ -5132,16 +5137,19 @@ mod tests {
 
   #[tokio::test]
   async fn test_handshake_basic_header_and_payload_issue_tokens() {
-    let service = handshake_service().await;
+    let (service, password) = handshake_service().await;
     let token = service
-      .authorize_handshake(&auth_metadata(Some(&basic_header("admin:admin123"))), &[])
+      .authorize_handshake(
+        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+        &[],
+      )
       .unwrap()
       .unwrap();
     assert!(service.user_store.user_for_token(&token).is_some());
 
     let payload = BasicAuth {
       username: "admin".to_string(),
-      password: "admin123".to_string(),
+      password,
     }
     .encode_to_vec();
     let token = service
@@ -5152,7 +5160,7 @@ mod tests {
 
     let wrong = BasicAuth {
       username: "admin".to_string(),
-      password: "wrong".to_string(),
+      password: random_password(),
     }
     .encode_to_vec();
     let err = service
@@ -5168,11 +5176,8 @@ mod tests {
 
   #[tokio::test]
   async fn test_handshake_refreshes_valid_bearer_and_refuses_invalid() {
-    let service = handshake_service().await;
-    let user = service
-      .user_store
-      .authenticate("admin", "admin123")
-      .unwrap();
+    let (service, password) = handshake_service().await;
+    let user = service.user_store.authenticate("admin", &password).unwrap();
     let old = service.user_store.create_token(&user);
 
     let fresh = service
@@ -5194,7 +5199,7 @@ mod tests {
 
   #[tokio::test]
   async fn test_handshake_anonymous_only_when_enabled() {
-    let service = handshake_service().await;
+    let (service, _) = handshake_service().await;
     let err = service
       .authorize_handshake(&auth_metadata(None), &[])
       .unwrap_err();
@@ -5220,12 +5225,14 @@ mod tests {
   async fn test_handshake_outcomes_are_counted() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-    let service = handshake_service().await;
+    let (service, password) = handshake_service().await;
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     metrics::with_local_recorder(&recorder, || {
-      let _ =
-        service.authorize_handshake(&auth_metadata(Some(&basic_header("admin:admin123"))), &[]);
+      let _ = service.authorize_handshake(
+        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+        &[],
+      );
       let _ = service.authorize_handshake(&auth_metadata(Some("Basic !!")), &[]);
       let _ = service.authorize_handshake(&auth_metadata(Some("Digest x")), &[]);
       let _ = service.authorize_handshake(&auth_metadata(None), &[]);
@@ -5289,7 +5296,8 @@ mod tests {
     use tonic::transport::{Channel, Server};
 
     let mut users = InMemoryUserStore::with_token_ttl(1);
-    users.add_user("alice", "secret", AccessLevel::FullAccess);
+    let password = random_password();
+    users.add_user("alice", &password, AccessLevel::FullAccess);
     let service =
       SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users)).await;
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -5306,19 +5314,19 @@ mod tests {
       .unwrap();
 
     let mut client = FlightSqlServiceClient::new(channel.clone());
-    let first = client.handshake("alice", "secret").await.unwrap();
+    let first = client.handshake("alice", &password).await.unwrap();
     assert!(!first.is_empty());
     assert_eq!(client.token().unwrap().as_bytes(), first.as_ref());
 
     // A live token is exchanged for a fresh one.
-    let second = client.handshake("alice", "secret").await.unwrap();
+    let second = client.handshake("alice", &password).await.unwrap();
     assert!(!second.is_empty());
     assert_ne!(first, second);
     assert_eq!(client.token().unwrap().as_bytes(), second.as_ref());
 
     // Once it expires, the re-handshake is refused rather than answered empty.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let err = client.handshake("alice", "secret").await.unwrap_err();
+    let err = client.handshake("alice", &password).await.unwrap_err();
     assert!(
       err.to_string().contains("invalid or expired token"),
       "{err}"
@@ -5328,7 +5336,7 @@ mod tests {
     let mut fresh_client = FlightSqlServiceClient::new(channel);
     assert!(
       !fresh_client
-        .handshake("alice", "secret")
+        .handshake("alice", &password)
         .await
         .unwrap()
         .is_empty()
