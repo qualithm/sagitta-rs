@@ -21,6 +21,11 @@ pub(crate) fn record_rpc(method: &'static str, start: Instant, ok: bool) {
   }
 }
 
+/// Count a Handshake by how it ended, labeled by `outcome`.
+pub(crate) fn record_handshake(outcome: &'static str) {
+  counter!("sagitta_flight_rpc_handshakes_total", "outcome" => outcome).increment(1);
+}
+
 /// Time `fut` and record its outcome as a Flight RPC under `method`.
 ///
 /// Lets a handler be instrumented where it is testable, rather than at the

@@ -177,6 +177,7 @@ pub struct Sagitta {
   custom_actions: Vec<Arc<dyn CustomAction>>,
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
+  anonymous_handshake: bool,
 }
 
 impl Sagitta {
@@ -189,6 +190,7 @@ impl Sagitta {
       custom_actions: Vec::new(),
       interceptor: None,
       session_extension: None,
+      anonymous_handshake: false,
     }
   }
 
@@ -229,6 +231,13 @@ impl Sagitta {
   /// [`SessionContext`](datafusion::prelude::SessionContext).
   pub fn session_extension(mut self, extension: SharedSessionExtension) -> Self {
     self.session_extension = Some(extension);
+    self
+  }
+
+  /// Let a Handshake with no credentials succeed without a token; off by default.
+  /// See [`SagittaService::with_anonymous_handshake`].
+  pub fn anonymous_handshake(mut self, enabled: bool) -> Self {
+    self.anonymous_handshake = enabled;
     self
   }
 
@@ -289,7 +298,8 @@ impl Sagitta {
       &config.default_schema,
     )
     .await
-    .with_handle_limits(config.sessions.handle_limits());
+    .with_handle_limits(config.sessions.handle_limits())
+    .with_anonymous_handshake(self.anonymous_handshake);
 
     if let Some(interceptor) = self.interceptor {
       service = service.with_interceptor(interceptor);
@@ -762,6 +772,16 @@ mod tests {
 
     let sagitta = Sagitta::builder().session_extension(Arc::new(|_ctx: &SessionContext| {}));
     assert!(sagitta.session_extension.is_some());
+  }
+
+  #[test]
+  fn test_builder_anonymous_handshake_defaults_off() {
+    assert!(!Sagitta::builder().anonymous_handshake);
+    assert!(
+      Sagitta::builder()
+        .anonymous_handshake(true)
+        .anonymous_handshake
+    );
   }
 
   /// Serve `server`'s transport on an ephemeral port, counting accepted TCP connections.

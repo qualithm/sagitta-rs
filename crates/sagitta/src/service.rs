@@ -164,6 +164,13 @@ pub trait CustomAction: Send + Sync {
 ///
 /// Handles all Flight and Flight SQL RPCs with pluggable storage,
 /// authentication, and custom action handlers.
+///
+/// Handshake accepts Basic credentials, in the payload or an
+/// `authorization: Basic` header, and a valid `authorization: Bearer` token,
+/// which it answers with a fresh token. A malformed header, another scheme, an
+/// invalid or expired token and missing credentials are refused with
+/// `UNAUTHENTICATED`; a handshake with no credentials succeeds without a token
+/// only after [`with_anonymous_handshake`](Self::with_anonymous_handshake).
 pub struct SagittaService {
   store: Arc<dyn Store>,
   user_store: Arc<dyn UserStore>,
@@ -171,6 +178,54 @@ pub struct SagittaService {
   metadata_engine: MetadataEngine,
   custom_actions: Vec<Arc<dyn CustomAction>>,
   ipc_limits: IpcLimits,
+  anonymous_handshake: bool,
+}
+
+/// What a Handshake's `authorization` header presents.
+#[derive(Debug, PartialEq, Eq)]
+enum HandshakeHeader {
+  /// No `authorization` header.
+  Absent,
+  /// `Basic <base64 username:password>`.
+  Basic(String, String),
+  /// `Bearer <token>`, as arrow-rs's `FlightSqlServiceClient` sends once it holds a token.
+  Bearer(AuthToken),
+}
+
+/// How a Handshake ended, the `outcome` label of `sagitta_flight_rpc_handshakes_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeOutcome {
+  /// Basic credentials were accepted and a token issued.
+  Authenticated,
+  /// A valid bearer token was exchanged for a fresh one.
+  Refreshed,
+  /// No credentials, with anonymous handshake enabled; no token issued.
+  Anonymous,
+  /// No credentials, with anonymous handshake disabled.
+  MissingCredentials,
+  /// An `authorization` header or payload that could not be read.
+  MalformedCredentials,
+  /// An `authorization` header with a scheme other than Basic or Bearer.
+  UnsupportedScheme,
+  /// Basic credentials the user store refused.
+  InvalidCredentials,
+  /// A bearer token the user store does not know or has expired.
+  InvalidToken,
+}
+
+impl HandshakeOutcome {
+  fn label(self) -> &'static str {
+    match self {
+      Self::Authenticated => "authenticated",
+      Self::Refreshed => "refreshed",
+      Self::Anonymous => "anonymous",
+      Self::MissingCredentials => "missing_credentials",
+      Self::MalformedCredentials => "malformed_credentials",
+      Self::UnsupportedScheme => "unsupported_scheme",
+      Self::InvalidCredentials => "invalid_credentials",
+      Self::InvalidToken => "invalid_token",
+    }
+  }
 }
 
 impl SagittaService {
@@ -210,7 +265,17 @@ impl SagittaService {
       user_store,
       custom_actions: Vec::new(),
       ipc_limits: IpcLimits::default(),
+      anonymous_handshake: false,
     }
+  }
+
+  /// Let a Handshake with no `authorization` header and an empty payload succeed without
+  /// issuing a token. Off by default, so such a handshake is refused with `UNAUTHENTICATED`.
+  /// Every other RPC still requires a token. Returns `self` for chaining.
+  #[must_use]
+  pub fn with_anonymous_handshake(mut self, enabled: bool) -> Self {
+    self.anonymous_handshake = enabled;
+    self
   }
 
   /// Set the decode limits for the Arrow IPC that DoPut, DoExchange and parameter streams send.
@@ -263,18 +328,178 @@ impl SagittaService {
     auth_str.strip_prefix("Bearer ").map(AuthToken::new)
   }
 
-  /// Extract `username`/`password` from an `authorization: Basic <base64>`
-  /// request header.
+  /// Read the `authorization` header a Handshake carries.
   ///
-  /// This is the form arrow-rs's own `FlightSqlServiceClient::handshake` sends:
-  /// an empty `HandshakeRequest` payload plus the credentials in this header.
-  fn extract_basic_credentials<T>(request: &Request<T>) -> Option<(String, String)> {
-    let auth_header = request.metadata().get("authorization")?;
-    let encoded = auth_header.to_str().ok()?.strip_prefix("Basic ")?;
-    let decoded = BASE64_STANDARD.decode(encoded).ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (username, password) = decoded.split_once(':')?;
-    Some((username.to_string(), password.to_string()))
+  /// arrow-rs's `FlightSqlServiceClient::handshake` sends an empty payload with
+  /// `Basic <base64>` credentials in this header, replaced by `Bearer <token>`
+  /// once the client holds a token. Anything else is refused.
+  fn handshake_header(
+    metadata: &tonic::metadata::MetadataMap,
+  ) -> Result<HandshakeHeader, HandshakeOutcome> {
+    let Some(value) = metadata.get("authorization") else {
+      return Ok(HandshakeHeader::Absent);
+    };
+    let value = value
+      .to_str()
+      .map_err(|_| HandshakeOutcome::MalformedCredentials)?;
+    if let Some(token) = value.strip_prefix("Bearer ") {
+      return Ok(HandshakeHeader::Bearer(AuthToken::new(token)));
+    }
+    let encoded = value
+      .strip_prefix("Basic ")
+      .ok_or(HandshakeOutcome::UnsupportedScheme)?;
+    let malformed = |_| HandshakeOutcome::MalformedCredentials;
+    let decoded = BASE64_STANDARD.decode(encoded).map_err(malformed)?;
+    let decoded = String::from_utf8(decoded).map_err(|_| HandshakeOutcome::MalformedCredentials)?;
+    let (username, password) = decoded
+      .split_once(':')
+      .ok_or(HandshakeOutcome::MalformedCredentials)?;
+    Ok(HandshakeHeader::Basic(
+      username.to_string(),
+      password.to_string(),
+    ))
+  }
+
+  /// Decide a Handshake from its `authorization` header and first payload, and
+  /// count the outcome.
+  ///
+  /// Returns the token to hand the client, or `None` for an anonymous handshake.
+  #[allow(clippy::result_large_err)]
+  fn authorize_handshake(
+    &self,
+    metadata: &tonic::metadata::MetadataMap,
+    payload: &[u8],
+  ) -> Result<Option<AuthToken>, Status> {
+    let (outcome, result) = self.decide_handshake(metadata, payload);
+    crate::rpc_metrics::record_handshake(outcome.label());
+    match &result {
+      Ok(_) => debug!(outcome = outcome.label(), "handshake_accepted"),
+      Err(_) => warn!(outcome = outcome.label(), "handshake_refused"),
+    }
+    result
+  }
+
+  #[allow(clippy::result_large_err)]
+  fn decide_handshake(
+    &self,
+    metadata: &tonic::metadata::MetadataMap,
+    payload: &[u8],
+  ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
+    let header = match Self::handshake_header(metadata) {
+      Ok(header) => header,
+      Err(outcome) => {
+        let message = match outcome {
+          HandshakeOutcome::UnsupportedScheme => "unsupported authorization scheme",
+          _ => "malformed credentials in authorization header",
+        };
+        return (outcome, Err(Status::unauthenticated(message)));
+      }
+    };
+
+    // Credentials in the payload, as BasicAuth, take precedence over the header.
+    if !payload.is_empty() {
+      return match BasicAuth::decode(payload) {
+        Ok(basic) => self.authenticate_basic(&basic.username, &basic.password),
+        Err(e) => (
+          HandshakeOutcome::MalformedCredentials,
+          Err(Status::invalid_argument(format!(
+            "invalid BasicAuth payload: {e}"
+          ))),
+        ),
+      };
+    }
+
+    match header {
+      HandshakeHeader::Basic(username, password) => self.authenticate_basic(&username, &password),
+      HandshakeHeader::Bearer(token) => match self.user_store.user_for_token(&token) {
+        Some(user) => (
+          HandshakeOutcome::Refreshed,
+          Ok(Some(self.user_store.create_token(&user))),
+        ),
+        None => (
+          HandshakeOutcome::InvalidToken,
+          Err(Status::unauthenticated("invalid or expired token")),
+        ),
+      },
+      HandshakeHeader::Absent if self.anonymous_handshake => {
+        (HandshakeOutcome::Anonymous, Ok(None))
+      }
+      HandshakeHeader::Absent => (
+        HandshakeOutcome::MissingCredentials,
+        Err(Status::unauthenticated("missing credentials")),
+      ),
+    }
+  }
+
+  /// Check Basic credentials against the user store and issue a token.
+  #[allow(clippy::result_large_err)]
+  fn authenticate_basic(
+    &self,
+    username: &str,
+    password: &str,
+  ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
+    match self.user_store.authenticate(username, password) {
+      Some(user) => {
+        info!(username = %user.username, access = ?user.access, "user_authenticated");
+        (
+          HandshakeOutcome::Authenticated,
+          Ok(Some(self.user_store.create_token(&user))),
+        )
+      }
+      None => {
+        warn!(username = %username, "authentication_failed");
+        (
+          HandshakeOutcome::InvalidCredentials,
+          Err(Status::unauthenticated("invalid credentials")),
+        )
+      }
+    }
+  }
+
+  /// Read the first Handshake message and answer it with a token, in the
+  /// payload and an `authorization: Bearer` response header.
+  async fn handshake_impl(
+    &self,
+    request: Request<Streaming<HandshakeRequest>>,
+  ) -> Result<Response<BoxedFlightStream<HandshakeResponse>>, Status> {
+    let metadata = request.metadata().clone();
+    let mut stream = request.into_inner();
+    let handshake_request = stream
+      .next()
+      .await
+      .ok_or_else(|| Status::invalid_argument("empty handshake stream"))?
+      .map_err(|e| Status::invalid_argument(format!("failed to read handshake: {e}")))?;
+
+    let token = self.authorize_handshake(&metadata, &handshake_request.payload)?;
+    Self::handshake_response(handshake_request.protocol_version, token)
+  }
+
+  /// Build a Handshake response carrying `token`, or an empty one without.
+  #[allow(clippy::result_large_err)]
+  fn handshake_response(
+    protocol_version: u64,
+    token: Option<AuthToken>,
+  ) -> Result<Response<BoxedFlightStream<HandshakeResponse>>, Status> {
+    let payload = token
+      .as_ref()
+      .map(|token| bytes::Bytes::from(token.as_str().to_string()))
+      .unwrap_or_default();
+    let message = HandshakeResponse {
+      protocol_version,
+      payload,
+    };
+    let stream: BoxedFlightStream<HandshakeResponse> =
+      Box::pin(futures::stream::once(async { Ok(message) }));
+    let mut response = Response::new(stream);
+    if let Some(token) = token {
+      response.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {token}")
+          .parse()
+          .map_err(|_| Status::internal("failed to create authorization header"))?,
+      );
+    }
+    Ok(response)
   }
 
   /// Authenticate a request using Bearer token.
@@ -1037,81 +1262,10 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Streaming<HandshakeRequest>>,
   ) -> Result<Response<Self::HandshakeStream>, Status> {
-    use futures::StreamExt;
-
-    let basic_header = Self::extract_basic_credentials(&request);
-    let mut stream = request.into_inner();
-
-    // Get the first (and typically only) handshake request
-    let handshake_request = stream
-      .next()
-      .await
-      .ok_or_else(|| Status::invalid_argument("empty handshake stream"))?
-      .map_err(|e| Status::invalid_argument(format!("failed to read handshake: {e}")))?;
-
-    debug!(
-      protocol_version = handshake_request.protocol_version,
-      payload_len = handshake_request.payload.len(),
-      "received handshake request"
-    );
-
-    // Credentials arrive either in the payload as BasicAuth, or — as arrow-rs's
-    // own Flight SQL client sends them — in an `authorization: Basic` header
-    // alongside an empty payload.
-    let credentials = if handshake_request.payload.is_empty() {
-      basic_header
-    } else {
-      let basic_auth = BasicAuth::decode(handshake_request.payload.as_ref())
-        .map_err(|e| Status::invalid_argument(format!("invalid BasicAuth payload: {e}")))?;
-      Some((basic_auth.username, basic_auth.password))
-    };
-
-    // No credentials at all: allow anonymous access (for servers that don't require auth)
-    let Some((username, password)) = credentials else {
-      debug!("no credentials supplied, allowing anonymous handshake");
-      let response = HandshakeResponse {
-        protocol_version: handshake_request.protocol_version,
-        payload: bytes::Bytes::new(),
-      };
-      let stream = futures::stream::once(async { Ok(response) });
-      return Ok(Response::new(Box::pin(stream)));
-    };
-
-    debug!(username = %username, "authenticating user");
-
-    // Authenticate
-    let user = self
-      .user_store
-      .authenticate(&username, &password)
-      .ok_or_else(|| {
-        warn!(username = %username, "authentication failed");
-        Status::unauthenticated("invalid credentials")
-      })?;
-
-    info!(username = %user.username, access = ?user.access, "user authenticated");
-
-    // Create token
-    let token = self.user_store.create_token(&user);
-
-    // Return token in response payload
-    let response = HandshakeResponse {
-      protocol_version: handshake_request.protocol_version,
-      payload: bytes::Bytes::from(token.as_str().to_string()),
-    };
-
-    // Create response with bearer token in metadata
-    let stream = futures::stream::once(async { Ok(response) });
-    let mut response = Response::new(Box::pin(stream) as Self::HandshakeStream);
-
-    // Also add token to response metadata for clients that expect it there
-    response.metadata_mut().insert(
-      "authorization",
-      format!("Bearer {token}")
-        .parse()
-        .map_err(|_| Status::internal("failed to create authorization header"))?,
-    );
-
-    Ok(response)
+    let start = Instant::now();
+    let result = self.handshake_impl(request).await;
+    crate::rpc_metrics::record_rpc("handshake", start, result.is_ok());
+    result
   }
 
   type ListFlightsStream = BoxedFlightStream<FlightInfo>;
@@ -4877,59 +5031,310 @@ mod tests {
     assert!(result.is_none());
   }
 
-  fn request_with_auth(value: &str) -> Request<()> {
-    let mut request = Request::new(());
-    request
-      .metadata_mut()
-      .insert("authorization", value.parse().unwrap());
-    request
+  fn auth_metadata(value: Option<&str>) -> tonic::metadata::MetadataMap {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    if let Some(value) = value {
+      metadata.insert("authorization", value.parse().unwrap());
+    }
+    metadata
+  }
+
+  fn basic_header(credentials: &str) -> String {
+    format!("Basic {}", BASE64_STANDARD.encode(credentials))
+  }
+
+  async fn handshake_service() -> SagittaService {
+    SagittaService::with_user_store(
+      Arc::new(crate::MemoryStore::new()),
+      Arc::new(InMemoryUserStore::with_test_users()),
+    )
+    .await
   }
 
   #[test]
-  fn test_extract_basic_credentials_reads_authorization_header() {
-    let encoded = BASE64_STANDARD.encode("admin:admin123");
-    let request = request_with_auth(&format!("Basic {encoded}"));
-
-    let credentials = SagittaService::extract_basic_credentials(&request);
-
+  fn test_handshake_header_reads_basic_credentials() {
+    let header =
+      SagittaService::handshake_header(&auth_metadata(Some(&basic_header("admin:pa:ss"))));
     assert_eq!(
-      credentials,
-      Some(("admin".to_string(), "admin123".to_string()))
+      header,
+      Ok(HandshakeHeader::Basic(
+        "admin".to_string(),
+        "pa:ss".to_string()
+      ))
     );
   }
 
   #[test]
-  fn test_extract_basic_credentials_keeps_colons_in_password() {
-    let encoded = BASE64_STANDARD.encode("admin:pa:ss");
-    let request = request_with_auth(&format!("Basic {encoded}"));
-
-    let credentials = SagittaService::extract_basic_credentials(&request);
-
+  fn test_handshake_header_reads_bearer_and_absent() {
     assert_eq!(
-      credentials,
-      Some(("admin".to_string(), "pa:ss".to_string()))
+      SagittaService::handshake_header(&auth_metadata(Some("Bearer abc"))),
+      Ok(HandshakeHeader::Bearer(AuthToken::new("abc")))
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(None)),
+      Ok(HandshakeHeader::Absent)
     );
   }
 
   #[test]
-  fn test_extract_basic_credentials_ignores_other_schemes() {
-    let request = request_with_auth("Bearer sometoken");
-    assert!(SagittaService::extract_basic_credentials(&request).is_none());
+  fn test_handshake_header_refuses_malformed_and_other_schemes() {
+    let non_utf8 = format!("Basic {}", BASE64_STANDARD.encode([0xff, 0xfe, b':']));
+    for value in [
+      "Basic not-base64!!".to_string(),
+      basic_header("no-colon-here"),
+      non_utf8,
+    ] {
+      assert_eq!(
+        SagittaService::handshake_header(&auth_metadata(Some(&value))),
+        Err(HandshakeOutcome::MalformedCredentials),
+        "{value}"
+      );
+    }
+    let mut non_ascii = tonic::metadata::MetadataMap::new();
+    non_ascii.insert(
+      "authorization",
+      tonic::metadata::MetadataValue::try_from(&b"Basic \xe9"[..]).unwrap(),
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&non_ascii),
+      Err(HandshakeOutcome::MalformedCredentials)
+    );
+    for value in ["Digest abc", "basic YTpi", "Token abc"] {
+      assert_eq!(
+        SagittaService::handshake_header(&auth_metadata(Some(value))),
+        Err(HandshakeOutcome::UnsupportedScheme),
+        "{value}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_handshake_refuses_malformed_basic_header() {
+    let service = handshake_service().await;
+    for value in ["Basic not-base64!!".to_string(), basic_header("no-colon")] {
+      let err = service
+        .authorize_handshake(&auth_metadata(Some(&value)), &[])
+        .unwrap_err();
+      assert_eq!(err.code(), tonic::Code::Unauthenticated, "{value}");
+      assert!(err.message().contains("malformed credentials"), "{value}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_handshake_refuses_unknown_scheme() {
+    let service = handshake_service().await;
+    let err = service
+      .authorize_handshake(&auth_metadata(Some("Digest abc")), &[])
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err.message(), "unsupported authorization scheme");
+  }
+
+  #[tokio::test]
+  async fn test_handshake_basic_header_and_payload_issue_tokens() {
+    let service = handshake_service().await;
+    let token = service
+      .authorize_handshake(&auth_metadata(Some(&basic_header("admin:admin123"))), &[])
+      .unwrap()
+      .unwrap();
+    assert!(service.user_store.user_for_token(&token).is_some());
+
+    let payload = BasicAuth {
+      username: "admin".to_string(),
+      password: "admin123".to_string(),
+    }
+    .encode_to_vec();
+    let token = service
+      .authorize_handshake(&auth_metadata(None), &payload)
+      .unwrap()
+      .unwrap();
+    assert!(service.user_store.user_for_token(&token).is_some());
+
+    let wrong = BasicAuth {
+      username: "admin".to_string(),
+      password: "wrong".to_string(),
+    }
+    .encode_to_vec();
+    let err = service
+      .authorize_handshake(&auth_metadata(None), &wrong)
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    let err = service
+      .authorize_handshake(&auth_metadata(None), b"\xff\xff")
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+  }
+
+  #[tokio::test]
+  async fn test_handshake_refreshes_valid_bearer_and_refuses_invalid() {
+    let service = handshake_service().await;
+    let user = service
+      .user_store
+      .authenticate("admin", "admin123")
+      .unwrap();
+    let old = service.user_store.create_token(&user);
+
+    let fresh = service
+      .authorize_handshake(&auth_metadata(Some(&format!("Bearer {old}"))), &[])
+      .unwrap()
+      .unwrap();
+    assert_ne!(fresh, old);
+    assert_eq!(
+      service.user_store.user_for_token(&fresh).unwrap().username,
+      "admin"
+    );
+
+    let err = service
+      .authorize_handshake(&auth_metadata(Some("Bearer not-a-token")), &[])
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err.message(), "invalid or expired token");
+  }
+
+  #[tokio::test]
+  async fn test_handshake_anonymous_only_when_enabled() {
+    let service = handshake_service().await;
+    let err = service
+      .authorize_handshake(&auth_metadata(None), &[])
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err.message(), "missing credentials");
+
+    let service = service.with_anonymous_handshake(true);
+    assert!(
+      service
+        .authorize_handshake(&auth_metadata(None), &[])
+        .unwrap()
+        .is_none()
+    );
+    // Opting in does not admit a malformed header.
+    assert!(
+      service
+        .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+        .is_err()
+    );
+  }
+
+  #[tokio::test]
+  async fn test_handshake_outcomes_are_counted() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let service = handshake_service().await;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+      let _ =
+        service.authorize_handshake(&auth_metadata(Some(&basic_header("admin:admin123"))), &[]);
+      let _ = service.authorize_handshake(&auth_metadata(Some("Basic !!")), &[]);
+      let _ = service.authorize_handshake(&auth_metadata(Some("Digest x")), &[]);
+      let _ = service.authorize_handshake(&auth_metadata(None), &[]);
+    });
+
+    let mut outcomes: Vec<(String, u64)> = snapshotter
+      .snapshot()
+      .into_vec()
+      .into_iter()
+      .filter(|(key, ..)| key.key().name() == "sagitta_flight_rpc_handshakes_total")
+      .map(|(key, _, _, value)| {
+        let outcome = key
+          .key()
+          .labels()
+          .find(|l| l.key() == "outcome")
+          .unwrap()
+          .value()
+          .to_string();
+        let DebugValue::Counter(count) = value else {
+          panic!("not a counter")
+        };
+        (outcome, count)
+      })
+      .collect();
+    outcomes.sort();
+    assert_eq!(
+      outcomes,
+      vec![
+        ("authenticated".to_string(), 1),
+        ("malformed_credentials".to_string(), 1),
+        ("missing_credentials".to_string(), 1),
+        ("unsupported_scheme".to_string(), 1),
+      ]
+    );
   }
 
   #[test]
-  fn test_extract_basic_credentials_rejects_malformed_values() {
-    let request = request_with_auth("Basic not-base64!!");
-    assert!(SagittaService::extract_basic_credentials(&request).is_none());
-
-    let encoded = BASE64_STANDARD.encode("no-colon-here");
-    let request = request_with_auth(&format!("Basic {encoded}"));
-    assert!(SagittaService::extract_basic_credentials(&request).is_none());
+  fn test_handshake_outcome_labels_are_distinct() {
+    let outcomes = [
+      HandshakeOutcome::Authenticated,
+      HandshakeOutcome::Refreshed,
+      HandshakeOutcome::Anonymous,
+      HandshakeOutcome::MissingCredentials,
+      HandshakeOutcome::MalformedCredentials,
+      HandshakeOutcome::UnsupportedScheme,
+      HandshakeOutcome::InvalidCredentials,
+      HandshakeOutcome::InvalidToken,
+    ];
+    let labels: std::collections::HashSet<_> = outcomes.iter().map(|o| o.label()).collect();
+    assert_eq!(labels.len(), outcomes.len());
   }
 
-  #[test]
-  fn test_extract_basic_credentials_absent_without_header() {
-    assert!(SagittaService::extract_basic_credentials(&Request::new(())).is_none());
+  /// arrow-rs's `FlightSqlServiceClient` re-handshakes with `Bearer <token>`
+  /// in place of its Basic header; it must get a fresh token or an explicit
+  /// refusal, never OK with no token.
+  #[tokio::test]
+  async fn test_arrow_rs_client_rehandshake_gets_fresh_token_or_refusal() {
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Channel, Server};
+
+    let mut users = InMemoryUserStore::with_token_ttl(1);
+    users.add_user("alice", "secret", AccessLevel::FullAccess);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users)).await;
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    let server = tokio::spawn(
+      Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+
+    let mut client = FlightSqlServiceClient::new(channel.clone());
+    let first = client.handshake("alice", "secret").await.unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(client.token().unwrap().as_bytes(), first.as_ref());
+
+    // A live token is exchanged for a fresh one.
+    let second = client.handshake("alice", "secret").await.unwrap();
+    assert!(!second.is_empty());
+    assert_ne!(first, second);
+    assert_eq!(client.token().unwrap().as_bytes(), second.as_ref());
+
+    // Once it expires, the re-handshake is refused rather than answered empty.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let err = client.handshake("alice", "secret").await.unwrap_err();
+    assert!(
+      err.to_string().contains("invalid or expired token"),
+      "{err}"
+    );
+
+    // A client without a token still authenticates with Basic.
+    let mut fresh_client = FlightSqlServiceClient::new(channel);
+    assert!(
+      !fresh_client
+        .handshake("alice", "secret")
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    server.abort();
   }
 
   // ===== DoExchange store/query mode Tests =====
