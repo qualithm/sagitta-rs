@@ -61,8 +61,8 @@ type BoxedRecordBatchStream =
 ///        .register_action(Arc::new(MyAction))
 ///        .register_action(Arc::new(AnotherAction));
 ///    ```
-/// 2. **Discovery** — the server exposes every registered action through the
-///    `ListActions` RPC. [`action_type`](CustomAction::action_type) becomes the
+/// 2. **Discovery** — the server exposes every registered action to
+///    authenticated callers through the `ListActions` RPC. [`action_type`](CustomAction::action_type) becomes the
 ///    `ActionType.type` field and [`description`](CustomAction::description)
 ///    becomes its description.
 /// 3. **Execution** — when a `DoAction` request arrives whose type string does
@@ -171,6 +171,13 @@ pub trait CustomAction: Send + Sync {
 /// invalid or expired token and missing credentials are refused with
 /// `UNAUTHENTICATED`; a handshake with no credentials succeeds without a token
 /// only after [`with_anonymous_handshake`](Self::with_anonymous_handshake).
+///
+/// # Anonymous access
+///
+/// Every RPC and action requires a bearer token from Handshake and refuses a
+/// caller without one with `UNAUTHENTICATED`. Only two take no token:
+/// Handshake, which issues it, and the `healthcheck` action, for liveness and
+/// readiness probes.
 pub struct SagittaService {
   store: Arc<dyn Store>,
   user_store: Arc<dyn UserStore>,
@@ -1799,8 +1806,9 @@ impl FlightServiceTrait for SagittaService {
 
   async fn list_actions(
     &self,
-    _request: Request<Empty>,
+    request: Request<Empty>,
   ) -> Result<Response<Self::ListActionsStream>, Status> {
+    self.authenticate_request(&request)?;
     debug!("list_actions");
 
     let mut actions = vec![
@@ -3835,10 +3843,12 @@ mod tests {
     use crate::MemoryStore;
     use futures::StreamExt;
 
-    let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store).await;
+    let (service, _, token) = service_with_auth(Arc::new(MemoryStore::new())).await;
 
-    let response = service.list_actions(Request::new(Empty {})).await.unwrap();
+    let response = service
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap();
     let actions: Vec<ActionType> = response
       .into_inner()
       .collect::<Vec<_>>()
@@ -3860,6 +3870,231 @@ mod tests {
     assert!(types.contains(&"BeginSavepoint"));
     assert!(types.contains(&"EndSavepoint"));
     assert!(types.contains(&"CancelFlightInfo"));
+  }
+
+  #[tokio::test]
+  async fn test_list_actions_refuses_anonymous_and_bad_token() {
+    let (service, _, _) = service_with_auth(Arc::new(crate::MemoryStore::new())).await;
+
+    let anonymous = service
+      .list_actions(Request::new(Empty {}))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
+
+    let bad = service
+      .list_actions(token_request(Empty {}, &crate::AuthToken::new("bad")))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(bad.code(), tonic::Code::Unauthenticated);
+  }
+
+  /// Call `rpc` (a Flight RPC, or otherwise a DoAction type) over `client`
+  /// with `authorization` set to `auth`, draining any response stream.
+  async fn call_rpc(
+    mut client: arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+    rpc: &str,
+    auth: Option<&str>,
+  ) -> Result<(), Status> {
+    fn with_auth<T>(inner: T, auth: Option<&str>) -> Request<T> {
+      let mut request = Request::new(inner);
+      if let Some(auth) = auth {
+        request
+          .metadata_mut()
+          .insert("authorization", auth.parse().unwrap());
+      }
+      request
+    }
+
+    let descriptor =
+      || FlightDescriptor::new_path(vec!["test".to_string(), "integers".to_string()]);
+    let data = || futures::stream::iter(vec![FlightData::default()]);
+    match rpc {
+      "Handshake" => {
+        let request = HandshakeRequest {
+          protocol_version: 0,
+          payload: encode_basic_auth("admin", "admin123"),
+        };
+        let stream = futures::stream::iter(vec![request]);
+        let _: Vec<_> = client
+          .handshake(with_auth(stream, auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "ListFlights" => {
+        let _: Vec<_> = client
+          .list_flights(with_auth(Criteria::default(), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "GetFlightInfo" => {
+        client
+          .get_flight_info(with_auth(descriptor(), auth))
+          .await?;
+      }
+      "PollFlightInfo" => {
+        client
+          .poll_flight_info(with_auth(descriptor(), auth))
+          .await?;
+      }
+      "GetSchema" => {
+        client.get_schema(with_auth(descriptor(), auth)).await?;
+      }
+      "DoGet" => {
+        let _: Vec<_> = client
+          .do_get(with_auth(path_ticket(&["test", "integers"]), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "DoPut" => {
+        let _: Vec<_> = client
+          .do_put(with_auth(data(), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "DoExchange" => {
+        let _: Vec<_> = client
+          .do_exchange(with_auth(data(), auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      "ListActions" => {
+        let _: Vec<_> = client
+          .list_actions(with_auth(Empty {}, auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+      action => {
+        let action = Action {
+          r#type: action.to_string(),
+          body: bytes::Bytes::new(),
+        };
+        let _: Vec<_> = client
+          .do_action(with_auth(action, auth))
+          .await?
+          .into_inner()
+          .try_collect()
+          .await?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Every RPC, every built-in action and a custom action refuse a caller with
+  /// no `authorization` header and one with a bad token, except the anonymous
+  /// allowlist: Handshake and the `healthcheck` action.
+  #[tokio::test]
+  async fn test_every_rpc_and_action_requires_authentication_over_the_wire() {
+    use arrow_flight::flight_service_client::FlightServiceClient;
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Channel, Server};
+
+    struct Probe;
+
+    #[tonic::async_trait]
+    impl CustomAction for Probe {
+      fn action_type(&self) -> &str {
+        "probe"
+      }
+      fn description(&self) -> &str {
+        "custom action under test"
+      }
+      async fn execute_with_context(
+        &self,
+        _ctx: &InterceptContext,
+        _body: bytes::Bytes,
+      ) -> Result<Vec<bytes::Bytes>, Status> {
+        Ok(vec![bytes::Bytes::from_static(b"ran")])
+      }
+    }
+
+    let (service, _, token) =
+      service_with_auth(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
+    let service = service.register_action(Arc::new(Probe));
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    let server = tokio::spawn(
+      Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let client = FlightServiceClient::new(channel);
+
+    // The actions ListActions advertises, so a new built-in is covered too.
+    let valid = format!("Bearer {token}");
+    let mut advertised: Vec<String> = client
+      .clone()
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap()
+      .into_inner()
+      .map_ok(|action| action.r#type)
+      .try_collect()
+      .await
+      .unwrap();
+    assert!(advertised.iter().any(|a| a == "probe"));
+    assert_eq!(advertised.len(), 11);
+
+    let mut rpcs: Vec<String> = [
+      "Handshake",
+      "ListFlights",
+      "GetFlightInfo",
+      "PollFlightInfo",
+      "GetSchema",
+      "DoGet",
+      "DoPut",
+      "DoExchange",
+      "ListActions",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    rpcs.append(&mut advertised);
+    let anonymous_allowed = ["Handshake", "healthcheck"];
+
+    for rpc in &rpcs {
+      for auth in [None, Some("Bearer not-a-valid-token")] {
+        let result = call_rpc(client.clone(), rpc, auth).await;
+        if anonymous_allowed.contains(&rpc.as_str()) {
+          assert!(result.is_ok(), "{rpc} with {auth:?}: {result:?}");
+        } else {
+          let status = result.expect_err(&format!("{rpc} with {auth:?} was accepted"));
+          assert_eq!(
+            status.code(),
+            tonic::Code::Unauthenticated,
+            "{rpc} with {auth:?}: {status:?}"
+          );
+        }
+      }
+    }
+
+    // A valid token passes authentication, so the refusals above are about the caller.
+    call_rpc(client.clone(), "ListActions", Some(&valid))
+      .await
+      .unwrap();
+    call_rpc(client, "probe", Some(&valid)).await.unwrap();
+
+    server.abort();
   }
 
   #[tokio::test]
@@ -4407,13 +4642,14 @@ mod tests {
     use crate::MemoryStore;
     use futures::StreamExt;
 
-    let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::new(store)
-      .await
-      .register_action(Arc::new(UppercaseAction));
+    let (service, _, token) = service_with_auth(Arc::new(MemoryStore::new())).await;
+    let service = service.register_action(Arc::new(UppercaseAction));
 
     // Verify custom action appears in list_actions
-    let response = service.list_actions(Request::new(Empty {})).await.unwrap();
+    let response = service
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap();
     let actions: Vec<ActionType> = response
       .into_inner()
       .collect::<Vec<_>>()

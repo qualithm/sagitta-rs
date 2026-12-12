@@ -823,16 +823,17 @@ mod tests {
     arrow_flight::flight_service_client::FlightServiceClient::new(channel)
   }
 
-  async fn list_actions(
+  /// Round-trip the `healthcheck` action, which needs no token.
+  async fn healthcheck(
     client: &mut arrow_flight::flight_service_client::FlightServiceClient<
       tonic::transport::Channel,
     >,
   ) {
-    let mut stream = client
-      .list_actions(arrow_flight::Empty {})
-      .await
-      .unwrap()
-      .into_inner();
+    let action = arrow_flight::Action {
+      r#type: "healthcheck".to_string(),
+      body: bytes::Bytes::new(),
+    };
+    let mut stream = client.do_action(action).await.unwrap().into_inner();
     while stream.message().await.unwrap().is_some() {}
   }
 
@@ -847,7 +848,7 @@ mod tests {
     let (addr, accepted) = serve_counting(&server).await;
     let mut client = flight_client(addr).await;
 
-    list_actions(&mut client).await;
+    healthcheck(&mut client).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
     // The age carries jitter and the client reconnects lazily, so call until it does.
@@ -858,7 +859,7 @@ mod tests {
         "the client never opened a second connection"
       );
       tokio::time::sleep(Duration::from_millis(250)).await;
-      list_actions(&mut client).await;
+      healthcheck(&mut client).await;
     }
   }
 
@@ -873,9 +874,9 @@ mod tests {
     let (addr, accepted) = serve_counting(&server).await;
     let mut client = flight_client(addr).await;
 
-    list_actions(&mut client).await;
+    healthcheck(&mut client).await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    list_actions(&mut client).await;
+    healthcheck(&mut client).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
   }
 
@@ -1073,7 +1074,7 @@ mod tests {
 
     tokio::time::timeout(Duration::from_secs(10), async {
       let mut client = tls_flight_client(addr, &pki, mtls).await;
-      list_actions(&mut client).await;
+      healthcheck(&mut client).await;
     })
     .await
     .expect("an idle connection stalled the second client's handshake");
@@ -1343,7 +1344,7 @@ mod tests {
       config.server.max_connections = max_connections;
       let addr = serve_config(config).await;
       let mut client = flight_client(addr).await;
-      list_actions(&mut client).await;
+      healthcheck(&mut client).await;
     }
   }
 
