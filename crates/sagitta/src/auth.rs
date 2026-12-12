@@ -12,12 +12,23 @@ use subtle::ConstantTimeEq;
 /// Random bytes in each token minted by [`InMemoryUserStore`].
 const TOKEN_BYTES: usize = 32;
 
-/// The fixed test users and their public passwords: `admin` with full access and `reader`
-/// with read-only access.
+/// Environment variable holding the password of the insecure test user `admin`.
+pub const TEST_ADMIN_PASSWORD_ENV: &str = "SAGITTA_TEST_ADMIN_PASSWORD";
+
+/// Environment variable holding the password of the insecure test user `reader`.
+pub const TEST_READER_PASSWORD_ENV: &str = "SAGITTA_TEST_READER_PASSWORD";
+
+/// The insecure test users, each with the environment variable holding its password: `admin`
+/// with full access and `reader` with read-only access.
 pub(crate) const INSECURE_TEST_USERS: [(&str, &str, AccessLevel); 2] = [
-  ("admin", "admin123", AccessLevel::FullAccess),
-  ("reader", "reader123", AccessLevel::ReadOnly),
+  ("admin", TEST_ADMIN_PASSWORD_ENV, AccessLevel::FullAccess),
+  ("reader", TEST_READER_PASSWORD_ENV, AccessLevel::ReadOnly),
 ];
+
+/// Read an environment variable, treating unset, empty and non-UTF-8 values alike.
+fn env_lookup(var: &str) -> Option<String> {
+  std::env::var(var).ok()
+}
 
 /// A password generated at runtime, so no literal credential reaches a user store in tests.
 #[cfg(test)]
@@ -199,8 +210,9 @@ impl InMemoryUserStore {
   /// Create a user store holding the insecure test users `admin` (full access) and `reader`
   /// (read-only).
   ///
-  /// Their passwords are public, so anyone can sign in as them. Only for tests and local
-  /// development, behind the `test-fixtures` feature.
+  /// Their passwords come from [`TEST_ADMIN_PASSWORD_ENV`] and [`TEST_READER_PASSWORD_ENV`]; a
+  /// user whose variable is unset or empty is not installed, with a warning naming the
+  /// variable. Only for tests and local development, behind the `test-fixtures` feature.
   #[cfg(any(test, feature = "test-fixtures"))]
   pub fn with_insecure_test_users() -> Self {
     Self::insecure_test_users()
@@ -209,11 +221,24 @@ impl InMemoryUserStore {
   /// The store behind [`with_insecure_test_users`](Self::with_insecure_test_users), also used by
   /// `Sagitta` when `enable_test_fixtures` is set.
   pub(crate) fn insecure_test_users() -> Self {
+    Self::insecure_test_users_from(env_lookup)
+  }
+
+  /// The insecure test users, with each password read from `lookup` by variable name.
+  pub(crate) fn insecure_test_users_from(lookup: impl Fn(&str) -> Option<String>) -> Self {
     let mut store = Self::new();
-    for (username, password, access) in INSECURE_TEST_USERS {
-      store.add_user(username, password, access);
+    for (username, variable, access) in INSECURE_TEST_USERS {
+      match lookup(variable).filter(|password| !password.is_empty()) {
+        Some(password) => store.add_user(username, &password, access),
+        None => tracing::warn!(variable, "test_user_password_unset"),
+      }
     }
     store
+  }
+
+  /// Number of users in the store.
+  pub(crate) fn user_count(&self) -> usize {
+    self.users.len()
   }
 
   /// Add a user to the store.
@@ -527,7 +552,7 @@ mod tests {
     flipped[0] ^= 1;
     let flipped = String::from_utf8(flipped).unwrap();
     assert!(store.authenticate("alice", &flipped).is_none());
-    assert!(store.authenticate("alice", "").is_none());
+    assert!(store.authenticate("alice", &password[..0]).is_none());
   }
 
   #[test]
@@ -558,5 +583,39 @@ mod tests {
     let token = store.create_token(&user);
     let looked_up = store.user_for_token(&token);
     assert!(looked_up.is_some());
+  }
+
+  /// The insecure test users take their passwords from the variables, never a fixed value.
+  #[test]
+  fn test_insecure_test_users_read_passwords_from_variables() {
+    let admin_password = random_password();
+    let reader_password = random_password();
+    let store = InMemoryUserStore::insecure_test_users_from(|variable| match variable {
+      TEST_ADMIN_PASSWORD_ENV => Some(admin_password.clone()),
+      TEST_READER_PASSWORD_ENV => Some(reader_password.clone()),
+      _ => None,
+    });
+    assert_eq!(store.user_count(), 2);
+    let admin = store.authenticate("admin", &admin_password).unwrap();
+    assert_eq!(admin.access, AccessLevel::FullAccess);
+    let reader = store.authenticate("reader", &reader_password).unwrap();
+    assert_eq!(reader.access, AccessLevel::ReadOnly);
+    assert!(store.authenticate("admin", &reader_password).is_none());
+  }
+
+  /// A test user whose variable is unset or empty is not installed.
+  #[test]
+  fn test_insecure_test_users_skip_unset_or_empty_variables() {
+    let store = InMemoryUserStore::insecure_test_users_from(|_| None);
+    assert_eq!(store.user_count(), 0);
+
+    let reader_password = random_password();
+    let store = InMemoryUserStore::insecure_test_users_from(|variable| match variable {
+      TEST_ADMIN_PASSWORD_ENV => Some(String::new()),
+      _ => Some(reader_password.clone()),
+    });
+    assert_eq!(store.user_count(), 1);
+    assert!(store.authenticate("reader", &reader_password).is_some());
+    assert!(store.authenticate("admin", &reader_password).is_none());
   }
 }

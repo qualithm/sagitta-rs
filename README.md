@@ -89,7 +89,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | _(root)_     | `listen_addr`                           | `0.0.0.0:50051` | Server listen address                                                              |
 | _(root)_     | `catalog_name`                          | `default`       | Catalog name for SQL queries                                                       |
 | _(root)_     | `default_schema`                        | `public`        | Default schema name                                                                |
-| _(root)_     | `enable_test_fixtures`                  | `false`         | Load test datasets, plus users `admin`/`reader` with public passwords (warns)      |
+| _(root)_     | `enable_test_fixtures`                  | `false`         | Load test datasets, plus test users `admin`/`reader` (warns; see below)            |
 | `[logging]`  | `level`                                 | `info`          | Log level (trace/debug/info/warn/error)                                            |
 | `[logging]`  | `format`                                | `pretty`        | Log format (`pretty` or `json`)                                                    |
 | `[server]`   | `shutdown_timeout_secs`                 | `30`            | Graceful shutdown timeout                                                          |
@@ -108,6 +108,18 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[tls]`      | `cert_reload_interval_secs`             | `300`           | Certificate reload check interval (0 to disable)                                   |
 | `[tls]`      | `tls_handshake_timeout_ms`              | `10000`         | Milliseconds a new connection has to finish its TLS handshake (must be > 0)        |
 | `[tls]`      | `tls_max_pending_handshakes`            | `256`           | Most TLS handshakes in flight; at the cap accepting pauses (must be > 0)           |
+
+### Environment variables
+
+| Variable                       | Description                                                                         |
+| ------------------------------ | ----------------------------------------------------------------------------------- |
+| `SAGITTA_CONFIG`               | Path to the TOML config file (falls back to `./sagitta.toml`)                       |
+| `RUST_LOG`                     | Log filter; overrides `[logging] level`                                             |
+| `SAGITTA_TEST_ADMIN_PASSWORD`  | Password of test user `admin` (full access) under `enable_test_fixtures`            |
+| `SAGITTA_TEST_READER_PASSWORD` | Password of test user `reader` (read-only) under `enable_test_fixtures`             |
+
+A test user whose variable is unset or empty is not installed, and the server warns naming the
+variable. Test users are for tests and local development only; no password is built in.
 
 ### Error Handling
 
@@ -133,7 +145,7 @@ See the [`examples/`](crates/sagitta/examples/) directory for runnable examples:
 | [`custom_server.rs`](crates/sagitta/examples/custom_server.rs) | Custom server with custom actions |
 
 ```bash
-cargo run --example custom_server
+ALICE_PASSWORD=<password> BOB_PASSWORD=<password> cargo run --example custom_server
 ```
 
 ## Development
