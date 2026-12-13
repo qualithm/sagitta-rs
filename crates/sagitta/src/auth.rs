@@ -8,6 +8,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use subtle::ConstantTimeEq;
+use tonic::transport::CertificateDer;
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 /// Random bytes in each token minted by [`InMemoryUserStore`].
 const TOKEN_BYTES: usize = 32;
@@ -148,6 +150,28 @@ pub trait UserStore: Send + Sync {
 
   /// Create and store a token for an authenticated user.
   fn create_token(&self, user: &User) -> AuthToken;
+
+  /// Look up the user a verified mTLS client certificate belongs to.
+  ///
+  /// Called with the leaf certificate when a request carries no bearer token; `None` refuses the
+  /// request. The default recognises no certificate, so `ca_path` alone only gates the transport.
+  /// [`client_cert_common_name`] reads the subject CN for a store that maps by name.
+  fn user_for_certificate(&self, cert: &CertificateDer<'_>) -> Option<User> {
+    let _ = cert;
+    None
+  }
+}
+
+/// The subject Common Name of a DER-encoded X.509 certificate, if it has one.
+#[must_use]
+pub fn client_cert_common_name(cert: &CertificateDer<'_>) -> Option<String> {
+  let (_, cert) = X509Certificate::from_der(cert.as_ref()).ok()?;
+  cert
+    .subject()
+    .iter_common_name()
+    .next()
+    .and_then(|cn| cn.as_str().ok())
+    .map(str::to_string)
 }
 
 /// In-memory [`UserStore`] for development and tests only.
@@ -331,6 +355,43 @@ impl UserStore for Arc<InMemoryUserStore> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn test_client_cert_common_name() {
+    use rcgen::{CertificateParams, DnType, KeyPair};
+
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params
+      .distinguished_name
+      .push(DnType::CommonName, "test-client");
+    let cert = CertificateDer::from(params.self_signed(&key).unwrap().der().to_vec());
+    assert_eq!(
+      client_cert_common_name(&cert).as_deref(),
+      Some("test-client")
+    );
+
+    let mut params = CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let cert = CertificateDer::from(params.self_signed(&key).unwrap().der().to_vec());
+    assert_eq!(client_cert_common_name(&cert), None);
+
+    assert_eq!(
+      client_cert_common_name(&CertificateDer::from(vec![0u8; 4])),
+      None
+    );
+  }
+
+  #[test]
+  fn test_in_memory_store_recognises_no_certificate() {
+    let cert = CertificateDer::from(vec![0u8; 4]);
+    assert!(TestUsers::new().store.user_for_certificate(&cert).is_none());
+    assert!(
+      Arc::new(TestUsers::new().store)
+        .user_for_certificate(&cert)
+        .is_none()
+    );
+  }
 
   #[test]
   fn test_authenticate_valid_user() {

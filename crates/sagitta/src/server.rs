@@ -687,7 +687,7 @@ impl WarnLimiter {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{InMemoryUserStore, MemoryStore};
+  use crate::{AccessLevel, AuthToken, InMemoryUserStore, MemoryStore, User};
 
   #[test]
   fn test_builder_creates_default_config() {
@@ -964,6 +964,21 @@ mod tests {
     ca_pem: String,
     client_cert_pem: String,
     client_key_pem: String,
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+  }
+
+  impl TestPki {
+    /// A client identity the CA signed, with `cn` as its subject Common Name.
+    fn client_identity(&self, cn: &str) -> tonic::transport::Identity {
+      use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
+
+      let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+      params.distinguished_name.push(DnType::CommonName, cn);
+      params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+      let key = KeyPair::generate().unwrap();
+      let cert = params.signed_by(&key, &self.issuer).unwrap();
+      tonic::transport::Identity::from_pem(cert.pem(), key.serialize_pem())
+    }
   }
 
   fn write_pki(dir: &std::path::Path) -> TestPki {
@@ -999,6 +1014,7 @@ mod tests {
       ca_pem: ca_cert.pem(),
       client_cert_pem,
       client_key_pem,
+      issuer,
     }
   }
 
@@ -1062,6 +1078,165 @@ mod tests {
       .await
       .unwrap();
     arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+  }
+
+  /// Maps client certificates to users by subject Common Name and delegates tokens.
+  struct CertUserStore {
+    tokens: InMemoryUserStore,
+    certificates: std::collections::HashMap<String, AccessLevel>,
+  }
+
+  impl UserStore for CertUserStore {
+    fn authenticate(&self, username: &str, password: &str) -> Option<User> {
+      self.tokens.authenticate(username, password)
+    }
+    fn user_for_token(&self, token: &AuthToken) -> Option<User> {
+      self.tokens.user_for_token(token)
+    }
+    fn create_token(&self, user: &User) -> AuthToken {
+      self.tokens.create_token(user)
+    }
+    fn user_for_certificate(&self, cert: &tonic::transport::CertificateDer<'_>) -> Option<User> {
+      let cn = crate::client_cert_common_name(cert)?;
+      let access = *self.certificates.get(&cn)?;
+      Some(User::new(cn, access))
+    }
+  }
+
+  /// A Flight client over mTLS that sends `token` as a bearer header when set.
+  struct MtlsClient {
+    inner: arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+    token: Option<String>,
+  }
+
+  impl MtlsClient {
+    fn request<T>(&self, message: T) -> tonic::Request<T> {
+      let mut request = tonic::Request::new(message);
+      if let Some(token) = &self.token {
+        request
+          .metadata_mut()
+          .insert("authorization", format!("Bearer {token}").parse().unwrap());
+      }
+      request
+    }
+  }
+
+  async fn mtls_list(client: &mut MtlsClient) -> Result<(), tonic::Status> {
+    let request = client.request(arrow_flight::Criteria::default());
+    client.inner.list_flights(request).await.map(|_| ())
+  }
+
+  async fn mtls_put(client: &mut MtlsClient) -> Result<(), tonic::Status> {
+    use arrow_flight::FlightDescriptor;
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::TryStreamExt;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::Int64Array::from(vec![1]))],
+    )
+    .unwrap();
+    let data: Vec<_> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(FlightDescriptor::new_path(vec![
+        "mtls".to_string(),
+        "t".to_string(),
+      ])))
+      .build(futures::stream::once(async move { Ok(batch) }))
+      .try_collect()
+      .await
+      .unwrap();
+    let request = client.request(futures::stream::iter(data));
+    let response = client.inner.do_put(request).await?;
+    response
+      .into_inner()
+      .try_collect::<Vec<_>>()
+      .await
+      .map(|_| ())
+  }
+
+  /// Over a real mTLS channel, a certificate-only client gets the access the user store assigns
+  /// its certificate, an unknown certificate is refused, and a bearer token decides when present.
+  #[tokio::test]
+  async fn test_mtls_client_certificate_authenticates_through_user_store() {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pki = write_pki(dir.path());
+    let tokens = InMemoryUserStore::new();
+    let writer_token = tokens
+      .create_token(&User::new("token-writer", AccessLevel::FullAccess))
+      .as_str()
+      .to_string();
+    let store = CertUserStore {
+      tokens,
+      certificates: [
+        ("reader-device".to_string(), AccessLevel::ReadOnly),
+        ("writer-device".to_string(), AccessLevel::FullAccess),
+      ]
+      .into(),
+    };
+    let config = Config::parse_toml(&format!(
+      "[tls]\ncert_path = \"{}\"\nkey_path = \"{}\"\nca_path = \"{}\"\n",
+      pki.cert_path, pki.key_path, pki.ca_path
+    ))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+      Sagitta::builder()
+        .config(config)
+        .user_store(Arc::new(store))
+        .run(Some(listener), std::future::pending()),
+    );
+
+    let connect = async |cn: &str, token: Option<&str>| MtlsClient {
+      inner: arrow_flight::flight_service_client::FlightServiceClient::new(
+        Endpoint::from_shared(format!("https://{addr}"))
+          .unwrap()
+          .tls_config(
+            ClientTlsConfig::new()
+              .domain_name("localhost")
+              .ca_certificate(Certificate::from_pem(&pki.ca_pem))
+              .identity(pki.client_identity(cn)),
+          )
+          .unwrap()
+          .connect()
+          .await
+          .unwrap(),
+      ),
+      token: token.map(str::to_string),
+    };
+
+    // A read-only certificate reads but cannot write.
+    let mut reader = connect("reader-device", None).await;
+    mtls_list(&mut reader).await.unwrap();
+    let refused = mtls_put(&mut reader).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused}");
+
+    // A full-access certificate writes.
+    let mut writer = connect("writer-device", None).await;
+    mtls_put(&mut writer).await.unwrap();
+
+    // A certificate the store does not know is refused, never granted access.
+    let mut stranger = connect("stranger-device", None).await;
+    for status in [
+      mtls_list(&mut stranger).await.unwrap_err(),
+      mtls_put(&mut stranger).await.unwrap_err(),
+    ] {
+      assert_eq!(status.code(), tonic::Code::Unauthenticated, "{status}");
+    }
+
+    // A bearer token decides when present: it lifts a read-only certificate to write access, and
+    // an invalid one is refused even beside a known certificate.
+    let mut lifted = connect("reader-device", Some(&writer_token)).await;
+    mtls_put(&mut lifted).await.unwrap();
+    let mut bad_token = connect("writer-device", Some("not-a-token")).await;
+    let status = mtls_list(&mut bad_token).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unauthenticated, "{status}");
+    assert_eq!(status.message(), "invalid or expired token");
   }
 
   /// Hold one TCP connection open without a ClientHello and assert a second client still

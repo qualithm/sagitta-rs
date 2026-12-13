@@ -4,9 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::{
-  AccessLevel, AuthToken, DataPath, FlightDescriptorExt, InMemoryUserStore, User, UserStore,
-};
+use crate::{AuthToken, DataPath, FlightDescriptorExt, InMemoryUserStore, User, UserStore};
 use crate::{Dataset, Store};
 use arrow_flight::{
   Action, ActionType, BasicAuth, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus,
@@ -29,10 +27,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use prost::Message;
-use tonic::transport::CertificateDer;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
-use x509_parser::prelude::*;
 
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
@@ -608,86 +604,12 @@ impl SagittaService {
     Ok(response)
   }
 
-  /// Authenticate a request using Bearer token.
+  /// Authenticate a request by its bearer token or, without one, by its client certificate.
   ///
-  /// Returns the authenticated user or an error.
+  /// A bearer token always decides when present. Otherwise the leaf certificate the client
+  /// presented over mTLS goes to [`UserStore::user_for_certificate`], which assigns the access.
   #[allow(clippy::result_large_err)]
   fn authenticate_request<T>(&self, request: &Request<T>) -> Result<User, Status> {
-    let token = Self::extract_bearer_token(request)
-      .ok_or_else(|| Status::unauthenticated("missing authorization header"))?;
-
-    self
-      .user_store
-      .user_for_token(&token)
-      .ok_or_else(|| Status::unauthenticated("invalid or expired token"))
-  }
-
-  /// Authenticate a request, allowing anonymous access.
-  ///
-  /// Returns Some(user) if authenticated, None if no auth header present.
-  #[allow(dead_code)]
-  #[allow(clippy::result_large_err)]
-  fn authenticate_request_optional<T>(&self, request: &Request<T>) -> Result<Option<User>, Status> {
-    match Self::extract_bearer_token(request) {
-      Some(token) => {
-        let user = self
-          .user_store
-          .user_for_token(&token)
-          .ok_or_else(|| Status::unauthenticated("invalid or expired token"))?;
-        Ok(Some(user))
-      }
-      None => Ok(None),
-    }
-  }
-
-  /// Extract Common Name (CN) from client certificate.
-  #[allow(dead_code)]
-  fn extract_client_cert_cn(peer_certs: &[CertificateDer<'static>]) -> Option<String> {
-    if peer_certs.is_empty() {
-      return None;
-    }
-
-    // Parse the first (leaf) certificate
-    let cert_der = &peer_certs[0];
-    let (_, cert) = X509Certificate::from_der(cert_der.as_ref()).ok()?;
-
-    // Extract Common Name from subject
-    for rdn in cert.subject.iter_rdn() {
-      for attr in rdn.iter() {
-        if attr.attr_type() == &oid_registry::OID_X509_COMMON_NAME {
-          return attr.as_str().ok().map(|s| s.to_string());
-        }
-      }
-    }
-
-    None
-  }
-
-  /// Authenticate request using mTLS client certificate.
-  ///
-  /// Creates a user from the certificate Common Name with full access.
-  #[allow(dead_code)]
-  #[allow(clippy::result_large_err)]
-  fn authenticate_mtls<T>(&self, request: &Request<T>) -> Option<User> {
-    let peer_certs = request.peer_certs()?;
-    let cn = Self::extract_client_cert_cn(&peer_certs)?;
-
-    debug!(cn = %cn, "authenticated via mTLS client certificate");
-
-    // Create user from certificate CN with full access
-    Some(User {
-      username: cn,
-      access: AccessLevel::FullAccess,
-    })
-  }
-
-  /// Authenticate request using Bearer token or mTLS client certificate.
-  ///
-  /// Falls back to mTLS if no Bearer token is present.
-  #[allow(dead_code)]
-  #[allow(clippy::result_large_err)]
-  fn authenticate_request_or_mtls<T>(&self, request: &Request<T>) -> Result<User, Status> {
-    // Try Bearer token first
     if let Some(token) = Self::extract_bearer_token(request) {
       return self
         .user_store
@@ -695,10 +617,16 @@ impl SagittaService {
         .ok_or_else(|| Status::unauthenticated("invalid or expired token"));
     }
 
-    // Fall back to mTLS
-    self
-      .authenticate_mtls(request)
-      .ok_or_else(|| Status::unauthenticated("missing authorization header or client certificate"))
+    let peer_certs = request.peer_certs();
+    let Some(leaf) = peer_certs.as_deref().and_then(|certs| certs.first()) else {
+      return Err(Status::unauthenticated("missing authorization header"));
+    };
+    let user = self
+      .user_store
+      .user_for_certificate(leaf)
+      .ok_or_else(|| Status::unauthenticated("client certificate not recognised"))?;
+    debug!("authenticated_via_client_certificate");
+    Ok(user)
   }
 
   /// Convert an authenticated user into an [`InterceptContext`].
@@ -1982,6 +1910,7 @@ impl FlightServiceTrait for SagittaService {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::AccessLevel;
   use crate::auth::{TestUsers, random_password};
   use arrow_flight::BasicAuth;
   use prost::Message;
@@ -2362,78 +2291,6 @@ mod tests {
     assert!(result.is_err());
     let status = result.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
-  }
-
-  #[tokio::test]
-  async fn test_authenticate_request_optional_with_token() {
-    use crate::MemoryStore;
-    use tonic::metadata::MetadataValue;
-
-    let store = Arc::new(MemoryStore::new());
-    let users = TestUsers::new();
-    let user_store = Arc::new(users.store);
-
-    // Create a token for reader user
-    let reader = user_store
-      .authenticate("reader", &users.reader_password)
-      .unwrap();
-    let token = user_store.create_token(&reader);
-
-    let service = SagittaService::with_user_store(store, user_store).await;
-
-    let mut request = Request::new(());
-    request.metadata_mut().insert(
-      "authorization",
-      MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
-    );
-
-    let result = service.authenticate_request_optional(&request);
-    assert!(result.is_ok());
-    let user = result.unwrap();
-    assert!(user.is_some());
-    assert_eq!(user.unwrap().username, "reader");
-  }
-
-  #[tokio::test]
-  async fn test_authenticate_request_optional_without_token() {
-    use crate::MemoryStore;
-
-    let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::builder(store).build().await;
-
-    let request: Request<()> = Request::new(());
-
-    let result = service.authenticate_request_optional(&request);
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_none());
-  }
-
-  #[test]
-  fn test_extract_client_cert_cn_valid() {
-    use rcgen::{CertificateParams, KeyPair};
-
-    // Generate a self-signed certificate with CN=test-client at test time
-    let mut params = CertificateParams::default();
-    params.distinguished_name.push(
-      rcgen::DnType::CommonName,
-      rcgen::DnValue::Utf8String("test-client".to_string()),
-    );
-
-    let key_pair = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key_pair).unwrap();
-    let cert_der = cert.der().to_vec();
-
-    let cert = CertificateDer::from(cert_der);
-
-    let cn = SagittaService::extract_client_cert_cn(&[cert]);
-    assert!(cn.is_some());
-    assert_eq!(cn.unwrap(), "test-client");
-  }
-
-  #[test]
-  fn test_extract_client_cert_cn_empty() {
-    let cn = SagittaService::extract_client_cert_cn(&[]);
-    assert!(cn.is_none());
   }
 
   #[tokio::test]
