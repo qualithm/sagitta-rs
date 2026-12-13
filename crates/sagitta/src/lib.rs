@@ -25,7 +25,7 @@ mod types;
 
 pub use auth::{
   AccessLevel, AuthToken, InMemoryUserStore, TEST_ADMIN_PASSWORD_ENV, TEST_READER_PASSWORD_ENV,
-  User, UserStore,
+  User, UserStore, client_cert_common_name,
 };
 pub use config::{Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig};
 pub use error::{Error, Result};
@@ -43,6 +43,9 @@ pub use sql::{
   restricted_session_state,
 };
 pub use store::{Dataset, Store};
+/// The DER certificate type [`UserStore::user_for_certificate`] takes, re-exported so
+/// implementors need no matching `tonic` dependency.
+pub use tonic::transport::CertificateDer;
 pub use types::{DataPath, FlightDescriptorExt};
 
 /// Internal implementation details.
