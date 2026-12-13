@@ -4,9 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::{
-  AccessLevel, AuthToken, DataPath, FlightDescriptorExt, InMemoryUserStore, User, UserStore,
-};
+use crate::{AuthToken, DataPath, FlightDescriptorExt, InMemoryUserStore, User, UserStore};
 use crate::{Dataset, Store};
 use arrow_flight::{
   Action, ActionType, BasicAuth, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus,
@@ -29,10 +27,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use prost::Message;
-use tonic::transport::CertificateDer;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
-use x509_parser::prelude::*;
 
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
@@ -178,10 +174,13 @@ pub trait CustomAction: Send + Sync {
 ///
 /// # Anonymous access
 ///
-/// Every RPC and action requires a bearer token from Handshake and refuses a
-/// caller without one with `UNAUTHENTICATED`. Only two take no token:
-/// Handshake, which issues it, and the `healthcheck` action, for liveness and
-/// readiness probes.
+/// Every other RPC and action authenticates the caller by its `authorization`
+/// header, which must be a valid `Bearer` token from Handshake. A request with
+/// no such header may instead present an mTLS client certificate, which
+/// authenticates it only when [`UserStore::user_for_certificate`] returns a
+/// user. Anything else is refused with `UNAUTHENTICATED`. Only two take no
+/// credentials: Handshake, which issues tokens, and the `healthcheck` action,
+/// for liveness and readiness probes.
 pub struct SagittaService {
   store: Arc<dyn Store>,
   user_store: Arc<dyn UserStore>,
@@ -608,97 +607,32 @@ impl SagittaService {
     Ok(response)
   }
 
-  /// Authenticate a request using Bearer token.
+  /// Authenticate a request by its bearer token or, without one, by its client certificate.
   ///
-  /// Returns the authenticated user or an error.
+  /// An `authorization` header always decides when present: a valid `Bearer <token>` is looked
+  /// up and anything else is refused. Without one, the leaf certificate the client presented
+  /// over mTLS goes to [`UserStore::user_for_certificate`], which assigns the access.
   #[allow(clippy::result_large_err)]
   fn authenticate_request<T>(&self, request: &Request<T>) -> Result<User, Status> {
-    let token = Self::extract_bearer_token(request)
-      .ok_or_else(|| Status::unauthenticated("missing authorization header"))?;
-
-    self
-      .user_store
-      .user_for_token(&token)
-      .ok_or_else(|| Status::unauthenticated("invalid or expired token"))
-  }
-
-  /// Authenticate a request, allowing anonymous access.
-  ///
-  /// Returns Some(user) if authenticated, None if no auth header present.
-  #[allow(dead_code)]
-  #[allow(clippy::result_large_err)]
-  fn authenticate_request_optional<T>(&self, request: &Request<T>) -> Result<Option<User>, Status> {
-    match Self::extract_bearer_token(request) {
-      Some(token) => {
-        let user = self
-          .user_store
-          .user_for_token(&token)
-          .ok_or_else(|| Status::unauthenticated("invalid or expired token"))?;
-        Ok(Some(user))
-      }
-      None => Ok(None),
-    }
-  }
-
-  /// Extract Common Name (CN) from client certificate.
-  #[allow(dead_code)]
-  fn extract_client_cert_cn(peer_certs: &[CertificateDer<'static>]) -> Option<String> {
-    if peer_certs.is_empty() {
-      return None;
-    }
-
-    // Parse the first (leaf) certificate
-    let cert_der = &peer_certs[0];
-    let (_, cert) = X509Certificate::from_der(cert_der.as_ref()).ok()?;
-
-    // Extract Common Name from subject
-    for rdn in cert.subject.iter_rdn() {
-      for attr in rdn.iter() {
-        if attr.attr_type() == &oid_registry::OID_X509_COMMON_NAME {
-          return attr.as_str().ok().map(|s| s.to_string());
-        }
-      }
-    }
-
-    None
-  }
-
-  /// Authenticate request using mTLS client certificate.
-  ///
-  /// Creates a user from the certificate Common Name with full access.
-  #[allow(dead_code)]
-  #[allow(clippy::result_large_err)]
-  fn authenticate_mtls<T>(&self, request: &Request<T>) -> Option<User> {
-    let peer_certs = request.peer_certs()?;
-    let cn = Self::extract_client_cert_cn(&peer_certs)?;
-
-    debug!(cn = %cn, "authenticated via mTLS client certificate");
-
-    // Create user from certificate CN with full access
-    Some(User {
-      username: cn,
-      access: AccessLevel::FullAccess,
-    })
-  }
-
-  /// Authenticate request using Bearer token or mTLS client certificate.
-  ///
-  /// Falls back to mTLS if no Bearer token is present.
-  #[allow(dead_code)]
-  #[allow(clippy::result_large_err)]
-  fn authenticate_request_or_mtls<T>(&self, request: &Request<T>) -> Result<User, Status> {
-    // Try Bearer token first
-    if let Some(token) = Self::extract_bearer_token(request) {
+    if request.metadata().contains_key("authorization") {
+      let token = Self::extract_bearer_token(request)
+        .ok_or_else(|| Status::unauthenticated("authorization header is not a bearer token"))?;
       return self
         .user_store
         .user_for_token(&token)
         .ok_or_else(|| Status::unauthenticated("invalid or expired token"));
     }
 
-    // Fall back to mTLS
-    self
-      .authenticate_mtls(request)
-      .ok_or_else(|| Status::unauthenticated("missing authorization header or client certificate"))
+    let peer_certs = request.peer_certs();
+    let Some(leaf) = peer_certs.as_deref().and_then(|certs| certs.first()) else {
+      return Err(Status::unauthenticated("missing authorization header"));
+    };
+    let user = self
+      .user_store
+      .user_for_certificate(leaf)
+      .ok_or_else(|| Status::unauthenticated("client certificate not recognised"))?;
+    debug!("authenticated_via_client_certificate");
+    Ok(user)
   }
 
   /// Convert an authenticated user into an [`InterceptContext`].
@@ -954,6 +888,7 @@ impl SagittaService {
     let path = descriptor
       .to_data_path()?
       .ok_or_else(|| Status::invalid_argument("descriptor must be PATH or CMD type"))?;
+    require_write(ctx)?;
 
     debug!(path = %path, "do_put");
 
@@ -1025,7 +960,9 @@ impl SagittaService {
 
   /// Handle Flight SQL commands via CMD descriptor with the remaining stream.
   ///
-  /// Some commands like `CommandPreparedStatementQuery` can include parameter data.
+  /// `CommandPreparedStatementQuery` binds parameters, which any authenticated
+  /// caller may do. Every other command, including one this server does not
+  /// recognise, requires write access.
   #[allow(clippy::result_large_err)]
   async fn do_put_cmd_with_stream<S>(
     &self,
@@ -1046,8 +983,10 @@ impl SagittaService {
           .do_put_prepared_statement_parameters(prepared_cmd, first, stream, ctx)
           .await
       }
-      // For other commands, delegate to the simpler handler
-      _ => self.do_put_cmd(cmd, ctx).await,
+      _ => {
+        require_write(ctx)?;
+        self.do_put_cmd(cmd, ctx).await
+      }
     }
   }
 
@@ -1563,12 +1502,9 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Streaming<FlightData>>,
   ) -> Result<Response<Self::DoPutStream>, Status> {
-    // Authenticate and authorize write access
+    // Write access is checked per descriptor in `do_put_impl`: binding
+    // parameters to a prepared query writes nothing.
     let user = self.authenticate_request(&request)?;
-    if !user.can_write() {
-      return Err(Status::permission_denied("write access required"));
-    }
-
     let ctx = Self::intercept_context(&user);
     let stream = request.into_inner();
     let result = self.do_put_inner(stream, &ctx).await?;
@@ -1982,6 +1918,7 @@ impl FlightServiceTrait for SagittaService {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::AccessLevel;
   use crate::auth::{TestUsers, random_password};
   use arrow_flight::BasicAuth;
   use prost::Message;
@@ -2362,78 +2299,6 @@ mod tests {
     assert!(result.is_err());
     let status = result.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
-  }
-
-  #[tokio::test]
-  async fn test_authenticate_request_optional_with_token() {
-    use crate::MemoryStore;
-    use tonic::metadata::MetadataValue;
-
-    let store = Arc::new(MemoryStore::new());
-    let users = TestUsers::new();
-    let user_store = Arc::new(users.store);
-
-    // Create a token for reader user
-    let reader = user_store
-      .authenticate("reader", &users.reader_password)
-      .unwrap();
-    let token = user_store.create_token(&reader);
-
-    let service = SagittaService::with_user_store(store, user_store).await;
-
-    let mut request = Request::new(());
-    request.metadata_mut().insert(
-      "authorization",
-      MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
-    );
-
-    let result = service.authenticate_request_optional(&request);
-    assert!(result.is_ok());
-    let user = result.unwrap();
-    assert!(user.is_some());
-    assert_eq!(user.unwrap().username, "reader");
-  }
-
-  #[tokio::test]
-  async fn test_authenticate_request_optional_without_token() {
-    use crate::MemoryStore;
-
-    let store = Arc::new(MemoryStore::new());
-    let service = SagittaService::builder(store).build().await;
-
-    let request: Request<()> = Request::new(());
-
-    let result = service.authenticate_request_optional(&request);
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_none());
-  }
-
-  #[test]
-  fn test_extract_client_cert_cn_valid() {
-    use rcgen::{CertificateParams, KeyPair};
-
-    // Generate a self-signed certificate with CN=test-client at test time
-    let mut params = CertificateParams::default();
-    params.distinguished_name.push(
-      rcgen::DnType::CommonName,
-      rcgen::DnValue::Utf8String("test-client".to_string()),
-    );
-
-    let key_pair = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key_pair).unwrap();
-    let cert_der = cert.der().to_vec();
-
-    let cert = CertificateDer::from(cert_der);
-
-    let cn = SagittaService::extract_client_cert_cn(&[cert]);
-    assert!(cn.is_some());
-    assert_eq!(cn.unwrap(), "test-client");
-  }
-
-  #[test]
-  fn test_extract_client_cert_cn_empty() {
-    let cn = SagittaService::extract_client_cert_cn(&[]);
-    assert!(cn.is_none());
   }
 
   #[tokio::test]
@@ -3475,6 +3340,167 @@ mod tests {
       .map_err(to_status)?;
     assert_eq!(results.len(), 1);
     Ok(())
+  }
+
+  /// A read-only caller binds parameters to a prepared query over a real
+  /// Flight SQL client, but every `DoPut` that writes is still refused.
+  #[tokio::test]
+  async fn do_put_lets_read_only_callers_bind_query_parameters_but_not_write() {
+    use arrow_array::Int64Array;
+    use arrow_flight::error::FlightError;
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use arrow_flight::sql::{
+      CommandPreparedStatementUpdate, CommandStatementIngest, ProstMessageExt,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Channel, Server};
+
+    let users = InMemoryUserStore::new();
+    let reader = users
+      .create_token(&User::new("reader", AccessLevel::ReadOnly))
+      .as_str()
+      .to_string();
+    let service = SagittaService::with_user_store(
+      Arc::new(crate::MemoryStore::with_test_fixtures()),
+      Arc::new(users),
+    )
+    .await;
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    let server = tokio::spawn(
+      Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel.clone());
+    client.set_token(reader.clone());
+
+    let params = |value: i64| {
+      let schema = Arc::new(Schema::new(vec![Field::new("$1", DataType::Int64, false)]));
+      arrow_array::RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![value]))])
+        .unwrap()
+    };
+
+    // Binding parameters to a prepared SELECT goes through DoPut and succeeds.
+    let mut prepared = client
+      .prepare(
+        "SELECT id, value FROM test.integers WHERE id = ?".to_string(),
+        None,
+      )
+      .await
+      .unwrap();
+    prepared.set_parameters(params(7)).unwrap();
+    let info = prepared.execute().await.unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<_> = client
+      .do_get(ticket)
+      .await
+      .unwrap()
+      .try_collect()
+      .await
+      .unwrap();
+    let rows: Vec<(i64, i64)> = batches
+      .iter()
+      .flat_map(|batch| {
+        let ids = batch
+          .column(0)
+          .as_any()
+          .downcast_ref::<Int64Array>()
+          .unwrap();
+        let values = batch
+          .column(1)
+          .as_any()
+          .downcast_ref::<Int64Array>()
+          .unwrap();
+        ids
+          .values()
+          .iter()
+          .copied()
+          .zip(values.values().iter().copied())
+          .collect::<Vec<_>>()
+      })
+      .collect();
+    assert_eq!(rows, vec![(7, 70)]);
+
+    let refused = |result: Result<i64, FlightError>| match result.unwrap_err() {
+      FlightError::Tonic(status) => {
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
+        assert_eq!(status.message(), "write access required");
+      }
+      other => panic!("expected a refusal, got {other}"),
+    };
+
+    // CommandStatementUpdate.
+    refused(
+      client
+        .execute_update("DELETE FROM test.integers WHERE id = 1".to_string(), None)
+        .await,
+    );
+
+    // CommandPreparedStatementUpdate: the bind succeeds, the update does not.
+    let mut prepared_update = client
+      .prepare("DELETE FROM test.integers WHERE id = ?".to_string(), None)
+      .await
+      .unwrap();
+    prepared_update.set_parameters(params(1)).unwrap();
+    refused(prepared_update.execute_update().await);
+
+    // CommandPreparedStatementUpdate sent directly, before any handle lookup.
+    let cmd = CommandPreparedStatementUpdate {
+      prepared_statement_handle: bytes::Bytes::from_static(b"unknown"),
+    };
+    let descriptor = FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
+    let put = client
+      .do_put(futures::stream::iter(vec![FlightData {
+        flight_descriptor: Some(descriptor),
+        ..Default::default()
+      }]))
+      .await
+      .map(|_| 0);
+    refused(put);
+
+    // CommandStatementIngest.
+    let ingest = CommandStatementIngest {
+      table: "ingested".to_string(),
+      ..Default::default()
+    };
+    let batch = params(1);
+    refused(
+      client
+        .execute_ingest(ingest, futures::stream::once(async move { Ok(batch) }))
+        .await,
+    );
+
+    // An unrecognised command requires write too.
+    let unknown = Any {
+      type_url: "type.googleapis.com/example.Unknown".to_string(),
+      value: bytes::Bytes::new(),
+    };
+    let descriptor = FlightDescriptor::new_cmd(unknown.encode_to_vec());
+    let put = client
+      .do_put(futures::stream::iter(vec![FlightData {
+        flight_descriptor: Some(descriptor),
+        ..Default::default()
+      }]))
+      .await
+      .map(|_| 0);
+    refused(put);
+
+    // PATH ingest.
+    let path = flight_put(channel, &reader, &["ingest", "first"])
+      .await
+      .unwrap_err();
+    assert_eq!(path.code(), tonic::Code::PermissionDenied);
+    assert_eq!(path.message(), "write access required");
+
+    server.abort();
   }
 
   #[tokio::test]
