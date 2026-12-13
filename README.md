@@ -22,7 +22,8 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 - **Custom actions** — extend `DoAction`/`ListActions` with application-specific handlers via the
   `CustomAction` trait
 - **TLS & mTLS** — optional transport security with configurable client certificate requirements
-- **Configuration** — a TOML file read from the `SAGITTA_CONFIG` path or `./sagitta.toml`
+- **Configuration** — a TOML file read from the `SAGITTA_CONFIG` path or `./sagitta.toml`;
+  unknown keys and invalid values are refused at load
 - **Observability** — structured logging via `tracing`, health checks, graceful shutdown
 
 ## Installation
@@ -113,7 +114,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 
 | Variable                       | Description                                                                         |
 | ------------------------------ | ----------------------------------------------------------------------------------- |
-| `SAGITTA_CONFIG`               | Path to the TOML config file (falls back to `./sagitta.toml`)                       |
+| `SAGITTA_CONFIG`               | Path to the TOML config file, which must exist when set (else `./sagitta.toml`)     |
 | `RUST_LOG`                     | Log filter; overrides `[logging] level`                                             |
 | `SAGITTA_TEST_ADMIN_PASSWORD`  | Password of test user `admin` (full access) under `enable_test_fixtures`            |
 | `SAGITTA_TEST_READER_PASSWORD` | Password of test user `reader` (read-only) under `enable_test_fixtures`             |

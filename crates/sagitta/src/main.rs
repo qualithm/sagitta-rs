@@ -1,7 +1,10 @@
 //! Arrow Flight server entry point.
 
+use std::path::PathBuf;
+
 use clap::Parser;
 use sagitta::{Config, LoggingConfig, Sagitta};
+use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// Arrow Flight SQL server for data infrastructure.
@@ -29,12 +32,25 @@ fn init_logging(config: &LoggingConfig) {
 async fn main() -> anyhow::Result<()> {
   let args = Args::parse();
 
-  let config = match args.config {
-    Some(path) => Config::from_file(&path)?,
-    None => Config::load()?,
+  let path = match args.config {
+    Some(path) => Some(PathBuf::from(path)),
+    None => Config::resolve_path()?,
+  };
+  let config = match &path {
+    Some(path) => Config::from_file(&path.to_string_lossy())?,
+    None => Config::default(),
   };
 
   init_logging(&config.logging);
+  info!(
+    config_path = %path
+      .as_deref()
+      .map_or_else(|| "none (defaults)".to_string(), |p| p.display().to_string()),
+    listen_addr = %config.listen_addr,
+    tls = config.tls.is_some(),
+    mtls = config.tls.as_ref().is_some_and(|tls| tls.ca_path.is_some()),
+    "config_loaded"
+  );
 
   Sagitta::builder().config(config).serve().await
 }
