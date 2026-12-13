@@ -1,9 +1,12 @@
 //! Configuration for Sagitta.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::Deserialize;
+use tracing_subscriber::EnvFilter;
 
 use crate::ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 use crate::sql::{
@@ -13,6 +16,7 @@ use crate::sql::{
 
 /// Arrow Flight server configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
   /// Address to listen on (e.g., "0.0.0.0:50051").
@@ -56,6 +60,7 @@ pub struct Config {
 
 /// TLS configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct TlsConfig {
   /// Path to the server certificate.
@@ -100,13 +105,14 @@ fn default_tls_max_pending_handshakes() -> usize {
 
 /// Logging configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LoggingConfig {
   /// Log level filter (e.g., "info", "debug", "trace").
   #[serde(default = "default_log_level")]
   pub level: String,
 
-  /// Log format: "json" or "pretty".
+  /// Log format: "json" or "pretty". Any other value is refused.
   #[serde(default = "default_log_format")]
   pub format: String,
 }
@@ -130,6 +136,7 @@ fn default_log_format() -> String {
 
 /// Server configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ServerConfig {
   /// Graceful shutdown timeout in seconds.
@@ -204,6 +211,7 @@ fn default_tcp_keepalive_secs() -> u64 {
 
 /// Per-principal limits on open prepared statements and transactions.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SessionConfig {
   /// The most prepared statements one principal may hold open (0 for no limit).
@@ -286,46 +294,62 @@ impl Config {
   /// Load configuration from file or environment.
   ///
   /// Looks for config in the following order:
-  /// 1. `SAGITTA_CONFIG` environment variable (if file exists)
+  /// 1. The file `SAGITTA_CONFIG` names, which must exist when the variable is set
   /// 2. `sagitta.toml` in current directory (if file exists)
   /// 3. Default configuration
   ///
   /// # Errors
   ///
-  /// Returns an error if a config file is found but cannot be read or parsed.
+  /// Returns an error if `SAGITTA_CONFIG` names a missing file, or a config file is found but
+  /// cannot be read, parsed or validated.
   pub fn load() -> anyhow::Result<Self> {
-    // Check environment variable first
-    if let Ok(path) = std::env::var("SAGITTA_CONFIG")
-      && Path::new(&path).exists()
-    {
-      return Self::from_file(&path);
+    match Self::resolve_path()? {
+      Some(path) => Self::from_file(&path.to_string_lossy()),
+      None => Ok(Self::default()),
+    }
+  }
+
+  /// The config file [`Config::load`] reads, or `None` when it falls back to the defaults.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error naming the path if `SAGITTA_CONFIG` is set and no file exists there.
+  pub fn resolve_path() -> anyhow::Result<Option<PathBuf>> {
+    Self::resolve_path_from(std::env::var_os("SAGITTA_CONFIG").map(PathBuf::from))
+  }
+
+  fn resolve_path_from(env_path: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(path) = env_path {
+      if !path.is_file() {
+        anyhow::bail!(
+          "SAGITTA_CONFIG names {}, but no config file exists there",
+          path.display()
+        );
+      }
+      return Ok(Some(path));
     }
 
-    // Check for config file in current directory
-    let default_path = "sagitta.toml";
-    if Path::new(default_path).exists() {
-      return Self::from_file(default_path);
-    }
-
-    // Use defaults
-    Ok(Self::default())
+    let default_path = Path::new("sagitta.toml");
+    Ok(default_path.is_file().then(|| default_path.to_path_buf()))
   }
 
   /// Load configuration from a TOML file.
   ///
   /// # Errors
   ///
-  /// Returns an error if the file cannot be read or contains invalid TOML.
+  /// Returns an error naming the path if the file cannot be read, or contains invalid TOML, an
+  /// unknown key or an invalid setting.
   pub fn from_file(path: &str) -> anyhow::Result<Self> {
-    let content = std::fs::read_to_string(path)?;
-    Self::parse_toml(&content)
+    let content = std::fs::read_to_string(path)
+      .with_context(|| format!("failed to read config file {path}"))?;
+    Self::parse_toml(&content).with_context(|| format!("invalid config file {path}"))
   }
 
   /// Parse configuration from a TOML string.
   ///
   /// # Errors
   ///
-  /// Returns an error if the string contains invalid TOML or an invalid setting.
+  /// Returns an error if the string contains invalid TOML, an unknown key or an invalid setting.
   pub fn parse_toml(content: &str) -> anyhow::Result<Self> {
     let config: Config = toml::from_str(content)?;
     config.validate()?;
@@ -336,8 +360,28 @@ impl Config {
   ///
   /// # Errors
   ///
-  /// Returns an error if `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0.
+  /// Returns an error if `listen_addr` is not a socket address, `logging.format` is neither
+  /// `json` nor `pretty`, `logging.level` is not a valid filter, or
+  /// `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0.
   pub fn validate(&self) -> anyhow::Result<()> {
+    if let Err(e) = self.listen_addr.parse::<SocketAddr>() {
+      anyhow::bail!(
+        "listen_addr `{}` is not a socket address: {e}",
+        self.listen_addr
+      );
+    }
+    if !matches!(self.logging.format.as_str(), "json" | "pretty") {
+      anyhow::bail!(
+        "logging.format `{}` must be `json` or `pretty`",
+        self.logging.format
+      );
+    }
+    if let Err(e) = EnvFilter::builder().parse(&self.logging.level) {
+      anyhow::bail!(
+        "logging.level `{}` is not a valid filter: {e}",
+        self.logging.level
+      );
+    }
     if let Some(tls) = &self.tls {
       if tls.tls_handshake_timeout_ms == 0 {
         anyhow::bail!("tls.tls_handshake_timeout_ms must be greater than 0");
@@ -448,6 +492,86 @@ handle_idle_timeout_ms = 1500
       let error = Config::parse_toml(&toml).unwrap_err().to_string();
       assert!(error.contains(setting), "{error}");
     }
+  }
+
+  #[test]
+  fn test_set_config_path_must_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("config.toml");
+    let error = Config::resolve_path_from(Some(missing.clone()))
+      .unwrap_err()
+      .to_string();
+    assert!(error.contains(&missing.display().to_string()), "{error}");
+
+    std::fs::write(&missing, "").unwrap();
+    assert_eq!(
+      Config::resolve_path_from(Some(missing.clone())).unwrap(),
+      Some(missing)
+    );
+  }
+
+  #[test]
+  fn test_unset_config_path_falls_back() {
+    let expected = Path::new("sagitta.toml")
+      .is_file()
+      .then(|| PathBuf::from("sagitta.toml"));
+    assert_eq!(Config::resolve_path_from(None).unwrap(), expected);
+  }
+
+  #[test]
+  fn test_from_file_names_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absent.toml");
+    let path = path.to_str().unwrap();
+    let error = format!("{:#}", Config::from_file(path).unwrap_err());
+    assert!(error.contains(path), "{error}");
+  }
+
+  #[test]
+  fn test_unknown_keys_are_rejected() {
+    let cases = [
+      ("cert_path = \"/c.pem\"\n", "cert_path"),
+      (
+        "[tls]\ncert_path = \"c\"\nkey_path = \"k\"\nca_pth = \"a\"\n",
+        "ca_pth",
+      ),
+      ("[server]\nmax_conections = 100\n", "max_conections"),
+      ("[logging]\nlevl = \"debug\"\n", "levl"),
+      ("[sessions]\nmax_transactions = 1\n", "max_transactions"),
+    ];
+    for (toml, key) in cases {
+      let error = Config::parse_toml(toml).unwrap_err().to_string();
+      assert!(error.contains(key), "{key}: {error}");
+    }
+  }
+
+  #[test]
+  fn test_example_config_loads() {
+    let example = include_str!("../../../sagitta.example.toml");
+    Config::parse_toml(example).unwrap();
+  }
+
+  #[test]
+  fn test_store_options_stay_open() {
+    let config = Config::parse_toml("[store_options]\nany_backend_key = \"v\"\n").unwrap();
+    assert_eq!(config.store_options["any_backend_key"], "v");
+  }
+
+  #[test]
+  fn test_invalid_settings_are_rejected() {
+    let cases = [
+      ("listen_addr = \"localhost\"\n", "listen_addr"),
+      ("[logging]\nformat = \"text\"\n", "logging.format"),
+      ("[logging]\nlevel = \"sagitta=loud\"\n", "logging.level"),
+    ];
+    for (toml, setting) in cases {
+      let error = Config::parse_toml(toml).unwrap_err().to_string();
+      assert!(error.contains(setting), "{setting}: {error}");
+    }
+    assert!(
+      Config::parse_toml("[logging]\nformat = \"pretty\"\nlevel = \"info,sagitta=debug\"\n")
+        .is_ok()
+    );
   }
 
   #[test]
