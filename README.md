@@ -20,7 +20,8 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 - **Pluggable authentication** — implement `UserStore` for custom identity providers; ships with
   basic auth and bearer tokens. A request without a bearer token that presents an mTLS client
   certificate gets the user `UserStore::user_for_certificate` returns, or is refused; the default
-  recognises no certificate, so `ca_path` alone only gates the transport
+  recognises no certificate, so `ca_path` alone only gates the transport. Handshake still needs
+  credentials, so a client that always handshakes first cannot use certificate-only auth
 - **Custom actions** — extend `DoAction`/`ListActions` with application-specific handlers via the
   `CustomAction` trait
 - **TLS & mTLS** — optional transport security with configurable client certificate requirements

@@ -155,7 +155,8 @@ pub trait UserStore: Send + Sync {
   ///
   /// Called with the leaf certificate when a request carries no bearer token; `None` refuses the
   /// request. The default recognises no certificate, so `ca_path` alone only gates the transport.
-  /// [`client_cert_common_name`] reads the subject CN for a store that maps by name.
+  /// [`client_cert_common_name`] reads the subject CN for a store that maps by name; when the
+  /// subject carries more than one CN, the first wins.
   fn user_for_certificate(&self, cert: &CertificateDer<'_>) -> Option<User> {
     let _ = cert;
     None
@@ -163,6 +164,8 @@ pub trait UserStore: Send + Sync {
 }
 
 /// The subject Common Name of a DER-encoded X.509 certificate, if it has one.
+///
+/// When the subject carries more than one CN, the first wins.
 #[must_use]
 pub fn client_cert_common_name(cert: &CertificateDer<'_>) -> Option<String> {
   let (_, cert) = X509Certificate::from_der(cert.as_ref()).ok()?;

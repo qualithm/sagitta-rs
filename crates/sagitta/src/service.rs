@@ -174,10 +174,13 @@ pub trait CustomAction: Send + Sync {
 ///
 /// # Anonymous access
 ///
-/// Every RPC and action requires a bearer token from Handshake and refuses a
-/// caller without one with `UNAUTHENTICATED`. Only two take no token:
-/// Handshake, which issues it, and the `healthcheck` action, for liveness and
-/// readiness probes.
+/// Every other RPC and action authenticates the caller by its `authorization`
+/// header, which must be a valid `Bearer` token from Handshake. A request with
+/// no such header may instead present an mTLS client certificate, which
+/// authenticates it only when [`UserStore::user_for_certificate`] returns a
+/// user. Anything else is refused with `UNAUTHENTICATED`. Only two take no
+/// credentials: Handshake, which issues tokens, and the `healthcheck` action,
+/// for liveness and readiness probes.
 pub struct SagittaService {
   store: Arc<dyn Store>,
   user_store: Arc<dyn UserStore>,
@@ -606,11 +609,14 @@ impl SagittaService {
 
   /// Authenticate a request by its bearer token or, without one, by its client certificate.
   ///
-  /// A bearer token always decides when present. Otherwise the leaf certificate the client
-  /// presented over mTLS goes to [`UserStore::user_for_certificate`], which assigns the access.
+  /// An `authorization` header always decides when present: a valid `Bearer <token>` is looked
+  /// up and anything else is refused. Without one, the leaf certificate the client presented
+  /// over mTLS goes to [`UserStore::user_for_certificate`], which assigns the access.
   #[allow(clippy::result_large_err)]
   fn authenticate_request<T>(&self, request: &Request<T>) -> Result<User, Status> {
-    if let Some(token) = Self::extract_bearer_token(request) {
+    if request.metadata().contains_key("authorization") {
+      let token = Self::extract_bearer_token(request)
+        .ok_or_else(|| Status::unauthenticated("authorization header is not a bearer token"))?;
       return self
         .user_store
         .user_for_token(&token)

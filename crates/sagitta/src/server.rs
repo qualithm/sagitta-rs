@@ -1103,19 +1103,19 @@ mod tests {
     }
   }
 
-  /// A Flight client over mTLS that sends `token` as a bearer header when set.
+  /// A Flight client over mTLS that sends `authorization` as its header when set.
   struct MtlsClient {
     inner: arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
-    token: Option<String>,
+    authorization: Option<tonic::metadata::AsciiMetadataValue>,
   }
 
   impl MtlsClient {
     fn request<T>(&self, message: T) -> tonic::Request<T> {
       let mut request = tonic::Request::new(message);
-      if let Some(token) = &self.token {
+      if let Some(header) = &self.authorization {
         request
           .metadata_mut()
-          .insert("authorization", format!("Bearer {token}").parse().unwrap());
+          .insert("authorization", header.clone());
       }
       request
     }
@@ -1207,7 +1207,7 @@ mod tests {
           .await
           .unwrap(),
       ),
-      token: token.map(str::to_string),
+      authorization: token.map(|t| format!("Bearer {t}").parse().unwrap()),
     };
 
     // A read-only certificate reads but cannot write.
@@ -1237,6 +1237,23 @@ mod tests {
     let status = mtls_list(&mut bad_token).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unauthenticated, "{status}");
     assert_eq!(status.message(), "invalid or expired token");
+
+    // A header that is not a valid `Bearer <token>` is refused, never answered by the certificate.
+    let malformed = [
+      format!("bearer {writer_token}"),
+      format!("Basic {writer_token}"),
+      format!("Bearer{writer_token}"),
+      String::new(),
+    ]
+    .into_iter()
+    .map(|header| header.parse().unwrap())
+    .chain([tonic::metadata::AsciiMetadataValue::try_from(b"Bearer \xff".as_slice()).unwrap()]);
+    for header in malformed {
+      let mut client = connect("writer-device", None).await;
+      client.authorization = Some(header);
+      let status = mtls_list(&mut client).await.unwrap_err();
+      assert_eq!(status.code(), tonic::Code::Unauthenticated, "{status}");
+    }
   }
 
   /// Hold one TCP connection open without a ClientHello and assert a second client still
