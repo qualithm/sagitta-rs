@@ -18,7 +18,10 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 - **Pluggable storage** — implement the `Store` trait for custom backends; ships with an in-memory
   store
 - **Pluggable authentication** — implement `UserStore` for custom identity providers; ships with
-  basic auth, bearer tokens, and mTLS
+  basic auth and bearer tokens. A request without a bearer token that presents an mTLS client
+  certificate gets the user `UserStore::user_for_certificate` returns, or is refused; the default
+  recognises no certificate, so `ca_path` alone only gates the transport. Handshake still needs
+  credentials, so a client that always handshakes first cannot use certificate-only auth
 - **Custom actions** — extend `DoAction`/`ListActions` with application-specific handlers via the
   `CustomAction` trait
 - **TLS & mTLS** — optional transport security with configurable client certificate requirements
@@ -104,7 +107,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement or transaction may sit unused (0 = never expire) |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
 | `[tls]`      | `key_path`                              | —               | Server private key path                                                            |
-| `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS                                                            |
+| `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS; gates the transport, identity comes from the `UserStore`  |
 | `[tls]`      | `client_auth_optional`                  | `false`         | Allow missing client certs in mTLS                                                 |
 | `[tls]`      | `cert_reload_interval_secs`             | `300`           | Certificate reload check interval (0 to disable)                                   |
 | `[tls]`      | `tls_handshake_timeout_ms`              | `10000`         | Milliseconds a new connection has to finish its TLS handshake (must be > 0)        |
