@@ -206,7 +206,7 @@ pub struct ServerConfig {
 
   /// Whether a call over [`ServerConfig::max_concurrent_requests_per_connection`] fails at once
   /// with `RESOURCE_EXHAUSTED`, which default gRPC and Flight clients do not retry, rather than
-  /// waiting for a slot. Each shed call is counted in `sagitta_rpc_shed_total` and logged.
+  /// waiting for a slot. Each shed call is counted in `sagitta_flight_rpc_shed_total` and logged.
   /// Defaults to `true`.
   #[serde(default = "default_load_shed")]
   pub load_shed: bool,

@@ -52,8 +52,8 @@ max_decoded_stream_bytes = 0
 # instead of being refused
 # max_concurrent_requests_per_connection = 200
 # Fail a call over max_concurrent_requests_per_connection at once with RESOURCE_EXHAUSTED, which
-# default gRPC and Flight clients do not retry, counted in sagitta_rpc_shed_total and logged; false
-# makes it wait for a slot
+# default gRPC and Flight clients do not retry, counted in sagitta_flight_rpc_shed_total and
+# logged; false makes it wait for a slot
 # load_shed = true
 # Most streams a client may open and reset before the server accepts them, held at once, before
 # the server closes the connection (0 is treated as 1)

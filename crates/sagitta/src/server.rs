@@ -414,7 +414,10 @@ impl Admission {
   fn new(server: &ServerConfig) -> Self {
     Self {
       max_concurrent_streams: server.max_concurrent_streams.max(1),
-      concurrency_limit_per_connection: server.max_concurrent_requests_per_connection.max(1),
+      // Semaphore::new panics above MAX_PERMITS.
+      concurrency_limit_per_connection: server
+        .max_concurrent_requests_per_connection
+        .clamp(1, Semaphore::MAX_PERMITS),
       load_shed: server.load_shed,
       http2_max_pending_accept_reset_streams: Some(
         server.http2_max_pending_accept_reset_streams.max(1),
@@ -523,8 +526,8 @@ impl AdmissionGate {
   }
 
   /// Count a shed call and warn, at most once per [`WARN_INTERVAL`].
-  fn shed(&self, remote_addr: SocketAddr) {
-    crate::rpc_metrics::record_shed();
+  fn shed(&self, remote_addr: SocketAddr, method: &'static str) {
+    crate::rpc_metrics::record_shed(method);
     let admitted = self
       .shed_warning
       .lock()
@@ -533,6 +536,7 @@ impl AdmissionGate {
     if let Some(suppressed) = admitted {
       warn!(
         remote_addr = %remote_addr,
+        method,
         limit = self.limit,
         suppressed,
         "request_shed"
@@ -570,7 +574,10 @@ where
     let semaphore = self.gate.semaphore(key);
     if self.gate.load_shed {
       let Ok(permit) = semaphore.try_acquire_owned() else {
-        self.gate.shed(key.1);
+        self.gate.shed(
+          key.1,
+          crate::rpc_metrics::flight_method(request.uri().path()),
+        );
         let response = tonic::Status::resource_exhausted(SHED_MESSAGE).into_http();
         return Box::pin(std::future::ready(Ok(response)));
       };
@@ -1132,6 +1139,25 @@ mod tests {
     assert_eq!(zeroed.concurrency_limit_per_connection, 1);
     assert_eq!(zeroed.http2_max_pending_accept_reset_streams, Some(1));
     assert_eq!(zeroed.http2_max_local_error_reset_streams, Some(1));
+
+    // A limit past what a semaphore can hold is lowered to the most it can, rather than panic.
+    let huge = Admission::new(&ServerConfig {
+      max_concurrent_requests_per_connection: usize::MAX,
+      ..ServerConfig::default()
+    });
+    assert_eq!(
+      huge.concurrency_limit_per_connection,
+      Semaphore::MAX_PERMITS
+    );
+    let gate = Admitted::new((), huge).gate;
+    let key = (
+      "127.0.0.1:1".parse().unwrap(),
+      "127.0.0.1:2".parse().unwrap(),
+    );
+    assert_eq!(
+      gate.semaphore(key).available_permits(),
+      Semaphore::MAX_PERMITS
+    );
   }
 
   /// A custom action that counts the calls inside it and holds each until `release` gives it a
@@ -1288,14 +1314,24 @@ mod tests {
       1
     );
 
-    let shed: Vec<DebugValue> = snapshotter
+    let shed: Vec<(Option<String>, DebugValue)> = snapshotter
       .snapshot()
       .into_vec()
       .into_iter()
-      .filter(|(key, ..)| key.key().name() == "sagitta_rpc_shed_total")
-      .map(|(.., value)| value)
+      .filter(|(key, ..)| key.key().name() == "sagitta_flight_rpc_shed_total")
+      .map(|(key, _, _, value)| {
+        let method = key
+          .key()
+          .labels()
+          .find(|l| l.key() == "method")
+          .map(|l| l.value().to_string());
+        (method, value)
+      })
       .collect();
-    assert_eq!(shed, vec![DebugValue::Counter(3)]);
+    assert_eq!(
+      shed,
+      vec![(Some("do_action".to_string()), DebugValue::Counter(3))]
+    );
   }
 
   /// Over one connection with load shedding off, a call past the request limit waits for the
