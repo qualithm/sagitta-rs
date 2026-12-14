@@ -740,31 +740,10 @@ impl SagittaService {
         // Echo mode: decode incoming data and return it back
         info!(path = %path, "echo exchange");
 
-        // Reconstruct stream with first message prepended
-        let first_stream = futures::stream::once(async { Ok(first) });
-        let rest_stream = stream.map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
-        let combined = first_stream
-          .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
-          .chain(rest_stream);
-        let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
-
-        // Decode flight data into schema and record batches
-        let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
-
-        // Collect all batches
-        let mut batches = Vec::new();
-        while let Some(result) = decoder
-          .as_mut()
-          .try_next()
-          .await
-          .map_err(|e| Status::invalid_argument(format!("failed to decode flight data: {e}")))?
-        {
-          batches.push(result);
-        }
-
-        // Get schema from decoder
-        let schema = decoder
-          .schema()
+        let (schema, batches) = self
+          .decode_flight_stream(first, stream, "flight data")
+          .await?;
+        let schema = schema
           .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
         info!(
@@ -800,28 +779,10 @@ impl SagittaService {
 
         info!(path = %path, data_path = %data_path, "store exchange");
 
-        // Reconstruct stream with first message prepended
-        let first_stream = futures::stream::once(async { Ok(first) });
-        let rest_stream = stream.map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
-        let combined = first_stream
-          .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
-          .chain(rest_stream);
-        let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
-
-        let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
-
-        let mut batches = Vec::new();
-        while let Some(result) = decoder
-          .as_mut()
-          .try_next()
-          .await
-          .map_err(|e| Status::invalid_argument(format!("failed to decode flight data: {e}")))?
-        {
-          batches.push(result);
-        }
-
-        let schema = decoder
-          .schema()
+        let (schema, batches) = self
+          .decode_flight_stream(first, stream, "flight data")
+          .await?;
+        let schema = schema
           .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
         let total_records: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -867,6 +828,46 @@ impl SagittaService {
         "unknown exchange mode: {other}"
       ))),
     }
+  }
+
+  /// Decode a Flight data stream whose first message the caller already read: the schema, if
+  /// one arrived, and every record batch. Every decode site goes through here, so each gets the
+  /// decompressed-size guard and the panic guard. `what` names the data in errors.
+  #[allow(clippy::result_large_err)]
+  async fn decode_flight_stream<S>(
+    &self,
+    first: FlightData,
+    rest: S,
+    what: &str,
+  ) -> Result<
+    (
+      Option<arrow_schema::SchemaRef>,
+      Vec<arrow_array::RecordBatch>,
+    ),
+    Status,
+  >
+  where
+    S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
+  {
+    let combined = futures::stream::once(async { Ok(first) })
+      .chain(rest)
+      .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
+    let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
+    let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
+    let mut batches = Vec::new();
+    // arrow-ipc panics on some malformed messages instead of returning an error, so a panic
+    // while decoding is refused like any other malformed stream (qualithm/pm#3352).
+    while let Some(batch) = std::panic::AssertUnwindSafe(decoder.as_mut().try_next())
+      .catch_unwind()
+      .await
+      .map_err(|_| {
+        Status::invalid_argument(format!("failed to decode {what}: malformed ipc message"))
+      })?
+      .map_err(|e| Status::invalid_argument(format!("failed to decode {what}: {e}")))?
+    {
+      batches.push(batch);
+    }
+    Ok((decoder.schema().cloned(), batches))
   }
 
   /// Inner implementation of do_put that works with any stream.
@@ -915,34 +916,12 @@ impl SagittaService {
     // opaque request metadata before the message is consumed by the decoder.
     let request_metadata = first.app_metadata.clone();
 
-    // Reconstruct stream with first message prepended
-    let first_stream = futures::stream::once(async { Ok(first) });
-    let rest_stream = stream.map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
-    let combined = first_stream
-      .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
-      .chain(rest_stream);
-    let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
-
-    // Decode flight data into schema and record batches
-    let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
-
-    // Collect all batches manually so we can access schema after
-    let mut batches = Vec::new();
-    // arrow-ipc panics on some malformed messages instead of returning an error, so a panic
-    // while decoding is refused like any other malformed stream (qualithm/pm#3352).
-    while let Some(result) = std::panic::AssertUnwindSafe(decoder.as_mut().try_next())
-      .catch_unwind()
-      .await
-      .map_err(|_| Status::invalid_argument("failed to decode flight data: malformed ipc message"))?
-      .map_err(|e| Status::invalid_argument(format!("failed to decode flight data: {e}")))?
-    {
-      batches.push(result);
-    }
-
-    // Get schema from decoder (must have at least received schema message)
-    let schema = decoder
-      .schema()
-      .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
+    let (schema, batches) = self
+      .decode_flight_stream(first, stream, "flight data")
+      .await?;
+    // A stream must at least have carried a schema message.
+    let schema =
+      schema.ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
     // A stream that decodes to a schema but no record batches is a malformed
     // client (a mis-framed IPC stream), not a legitimate empty write:
@@ -1033,24 +1012,10 @@ impl SagittaService {
 
     if has_data {
       // Decode the parameter data from the stream
-      let first_stream = futures::stream::once(async { Ok(first) });
-      let rest_stream = stream.map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
-      let combined = first_stream
-        .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))))
-        .chain(rest_stream);
-      let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
-
-      let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
-
-      let mut batches = Vec::new();
-      while let Some(result) = decoder
-        .as_mut()
-        .try_next()
-        .await
-        .map_err(|e| Status::invalid_argument(format!("failed to decode parameter data: {e}")))?
-      {
-        batches.push(Arc::new(result));
-      }
+      let (_, batches) = self
+        .decode_flight_stream(first, stream, "parameter data")
+        .await?;
+      let batches: Vec<_> = batches.into_iter().map(Arc::new).collect();
 
       if !batches.is_empty() {
         // Bind parameters to the prepared statement
@@ -3772,6 +3737,94 @@ mod tests {
     assert!(!store.contains(&path).await.unwrap());
   }
 
+  /// A stream that sends `descriptor` with a schema, then panics as arrow-ipc does on some
+  /// malformed messages.
+  fn panicking_stream(
+    descriptor: FlightDescriptor,
+  ) -> futures::stream::BoxStream<'static, Result<FlightData, Status>> {
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::StreamExt;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let batches = futures::stream::empty::<Result<arrow_array::RecordBatch, FlightError>>();
+    let first = futures::executor::block_on(
+      FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .with_flight_descriptor(Some(descriptor))
+        .build(batches)
+        .next(),
+    )
+    .unwrap()
+    .unwrap();
+    futures::stream::once(async move { Ok(first) })
+      .chain(futures::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<FlightData, Status>>> {
+          panic!("malformed ipc message")
+        },
+      ))
+      .boxed()
+  }
+
+  #[tokio::test]
+  async fn test_do_exchange_refuses_a_panicking_decode_in_both_modes() {
+    use crate::MemoryStore;
+
+    let store = Arc::new(MemoryStore::new());
+    let service = SagittaService::builder(store.clone()).build().await;
+    for segments in [
+      vec!["exchange", "echo"],
+      vec!["exchange", "store", "x", "panic"],
+    ] {
+      let descriptor = FlightDescriptor::new_path(segments.iter().map(|s| s.to_string()).collect());
+      let err = service
+        .do_exchange_inner(panicking_stream(descriptor), &InterceptContext::default())
+        .await
+        .unwrap_err();
+      assert_eq!(err.code(), tonic::Code::InvalidArgument, "{segments:?}");
+      assert!(err.message().contains("malformed ipc message"), "{err}");
+    }
+    assert!(
+      !store
+        .contains(&DataPath::from(vec!["x", "panic"]))
+        .await
+        .unwrap()
+    );
+  }
+
+  #[tokio::test]
+  async fn test_prepared_statement_parameters_refuse_a_panicking_decode() {
+    use crate::MemoryStore;
+    use arrow_flight::sql::ProstMessageExt;
+
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .build()
+      .await;
+    let prepared = service
+      .sql_engine
+      .create_prepared_statement(&ActionCreatePreparedStatementRequest {
+        query: "SELECT 1".to_string(),
+        transaction_id: None,
+      })
+      .await
+      .unwrap();
+    let command = CommandPreparedStatementQuery {
+      prepared_statement_handle: prepared.handle,
+    };
+    let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+    let err = service
+      .do_put_inner(panicking_stream(descriptor), &InterceptContext::default())
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(
+      err
+        .message()
+        .contains("failed to decode parameter data: malformed ipc message"),
+      "{err}"
+    );
+  }
+
   /// The gRPC-framed `FlightData` messages of a fuzz seed.
   fn grpc_frames(mut body: &[u8]) -> Vec<FlightData> {
     let mut messages = Vec::new();
@@ -3894,6 +3947,63 @@ mod tests {
 
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("decompressed bytes"), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_fuzz_seeds_reach_the_exchange_and_parameter_decoders() {
+    use crate::MemoryStore;
+    use arrow_flight::sql::ProstMessageExt;
+
+    let store = Arc::new(MemoryStore::new());
+    let service = SagittaService::builder(store.clone()).build().await;
+    let echo = grpc_frames(include_bytes!("../../../fuzz/seeds/do_exchange/echo"));
+    let echoed = service
+      .do_exchange_inner(
+        futures::stream::iter(echo.into_iter().map(Ok)),
+        &InterceptContext::default(),
+      )
+      .await
+      .unwrap();
+    assert!(!echoed.is_empty());
+    let stored = grpc_frames(include_bytes!("../../../fuzz/seeds/do_exchange/store"));
+    service
+      .do_exchange_inner(
+        futures::stream::iter(stored.into_iter().map(Ok)),
+        &InterceptContext::default(),
+      )
+      .await
+      .unwrap();
+    assert!(
+      store
+        .contains(&DataPath::from(vec!["fuzz", "table"]))
+        .await
+        .unwrap()
+    );
+
+    // The parameter target rewrites each input's descriptor to a prepared statement, as here.
+    let prepared = service
+      .sql_engine
+      .create_prepared_statement(&ActionCreatePreparedStatementRequest {
+        query: "SELECT $1".to_string(),
+        transaction_id: None,
+      })
+      .await
+      .unwrap();
+    let mut messages = grpc_frames(include_bytes!(
+      "../../../fuzz/seeds/do_put_parameters/simple"
+    ));
+    let command = CommandPreparedStatementQuery {
+      prepared_statement_handle: prepared.handle,
+    };
+    messages[0].flight_descriptor =
+      Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
+    service
+      .do_put_inner(
+        futures::stream::iter(messages.into_iter().map(Ok)).boxed(),
+        &InterceptContext::default(),
+      )
+      .await
+      .unwrap();
   }
 
   #[test]
