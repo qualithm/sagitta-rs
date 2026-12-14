@@ -25,9 +25,12 @@ mod types;
 
 pub use auth::{
   AccessLevel, AuthToken, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS_PER_USER, InMemoryUserStore,
-  TEST_ADMIN_PASSWORD_ENV, TEST_READER_PASSWORD_ENV, User, UserStore, client_cert_common_name,
+  TEST_ADMIN_PASSWORD_ENV, TEST_READER_PASSWORD_ENV, User, UserStore, check_password_hash,
+  client_cert_common_name,
 };
-pub use config::{Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig};
+pub use config::{
+  Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig, UserAccess, UserConfig,
+};
 pub use error::{Error, Result};
 pub use extension::{SessionExtension, SharedSessionExtension};
 pub use interceptor::{
