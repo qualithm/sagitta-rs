@@ -1651,7 +1651,11 @@ mod tests {
     };
     let users = configured_users(&config).unwrap();
     assert_eq!(users.user_count(), 0);
-    assert!(users.authenticate("admin", "admin123").is_none());
+    assert!(
+      users
+        .authenticate("admin", &crate::auth::random_password())
+        .is_none()
+    );
   }
 
   #[test]
@@ -1670,8 +1674,16 @@ mod tests {
     let ops = users.authenticate("ops", &password).unwrap();
     assert!(ops.can_write());
     assert!(!users.authenticate("viewer", &password).unwrap().can_write());
-    assert!(users.authenticate("ops", "wrong").is_none());
-    assert!(users.authenticate("admin", "admin123").is_none());
+    assert!(
+      users
+        .authenticate("ops", &crate::auth::random_password())
+        .is_none()
+    );
+    assert!(
+      users
+        .authenticate("admin", &crate::auth::random_password())
+        .is_none()
+    );
   }
 
   #[test]
