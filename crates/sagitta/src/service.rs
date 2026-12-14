@@ -5318,8 +5318,7 @@ mod tests {
     assert!(result.is_err());
 
     let status = result.unwrap_err();
-    // DataFusion returns Internal error for table not found during query planning
-    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(status.code(), tonic::Code::NotFound);
   }
 
   #[tokio::test]
@@ -5927,6 +5926,38 @@ mod tests {
       .filter(|event| event.contains(&sentinel))
       .collect();
     assert!(leaks.is_empty(), "{leaks:#?}");
+  }
+
+  /// A query the caller got wrong is the caller's error, with a message naming what is wrong,
+  /// not an internal failure.
+  #[tokio::test]
+  async fn test_bad_queries_are_caller_errors() {
+    use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+
+    let (service, _, token) =
+      service_with_auth(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
+    for (query, code) in [
+      ("SELECT * FROM test.missing_table", tonic::Code::NotFound),
+      (
+        "SELECT missing_column FROM test.strings",
+        tonic::Code::InvalidArgument,
+      ),
+      ("SELEC 1", tonic::Code::InvalidArgument),
+    ] {
+      let command = CommandStatementQuery {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let status = service
+        .get_flight_info(token_request(
+          FlightDescriptor::new_cmd(command.as_any().encode_to_vec()),
+          &token,
+        ))
+        .await
+        .expect_err(query);
+      assert_eq!(status.code(), code, "{query}: {}", status.message());
+      assert!(!status.message().contains("request id"), "{query}");
+    }
   }
 
   /// An internal failure reaches the client as a generic message with a request id; the
