@@ -1354,10 +1354,7 @@ impl FlightServiceTrait for SagittaService {
 
     // Get the datasets the caller may see
     let store = self.caller_store(&Self::intercept_context(&user)).await?;
-    let stored_datasets = store
-      .list(None)
-      .await
-      .map_err(|e| Status::internal(format!("failed to list datasets: {e}")))?;
+    let stored_datasets = store.list(None).await.map_err(Status::from)?;
 
     let filtered_datasets: Vec<Dataset> = if filter.is_empty() {
       stored_datasets
@@ -6569,18 +6566,25 @@ mod tests {
       "INSERT INTO test.billing VALUES (3)",
       "UPDATE test.billing SET id = 9",
       "DELETE FROM test.billing",
-      "CREATE TABLE test.billing_copy AS SELECT * FROM test.open",
+      "CREATE TABLE test.billing AS SELECT * FROM test.open",
       "DROP TABLE test.billing",
+      // Reads of billing into tables bob may write are refused too.
+      "INSERT INTO test.open SELECT * FROM test.billing",
+      "CREATE TABLE test.mine AS SELECT * FROM test.billing",
+      "DELETE FROM test.open WHERE id IN (SELECT id FROM test.billing)",
     ] {
-      let query = query.replace("billing_copy", "billing");
       let cmd = CommandStatementUpdate {
-        query: query.clone(),
+        query: query.to_string(),
         transaction_id: None,
       };
       let bytes: bytes::Bytes = cmd.as_any().encode_to_vec().into();
       let err = service.do_put_cmd(bytes, &bob).await.unwrap_err();
       assert_eq!(err.code(), tonic::Code::PermissionDenied, "{query}: {err}");
       assert_eq!(row_count(&inner, &billing()).await, Some(2), "{query}");
+      let open = DataPath::new(vec!["test".to_string(), "open".to_string()]);
+      assert_eq!(row_count(&inner, &open).await, Some(2), "{query}");
+      let mine = DataPath::new(vec!["test".to_string(), "mine".to_string()]);
+      assert_eq!(row_count(&inner, &mine).await, None, "{query}");
     }
     assert!(
       seen

@@ -53,6 +53,9 @@ pub trait Store: Send + Sync {
   ///
   /// `DoPut` writes go through [`Self::ingest_with_context`] instead.
   ///
+  /// SQL transactions begin, commit and roll back on this store, not the one
+  /// returned, so a returned store must share this store's transaction state.
+  ///
   /// The default returns `None`, meaning this store, unchanged.
   ///
   /// # Errors

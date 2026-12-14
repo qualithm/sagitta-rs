@@ -20,6 +20,7 @@ use arrow_flight::sql::{
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use bytes::Bytes;
+use datafusion::catalog::MemoryCatalogProviderList;
 use datafusion::common::TableReference;
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::SendableRecordBatchStream;
@@ -112,9 +113,10 @@ pub enum SqlError {
   #[error("resource exhausted: {0}")]
   ResourceExhausted(String),
 
-  /// The caller's store refused the statement's read or write.
-  #[error("permission denied: {0}")]
-  PermissionDenied(String),
+  /// The caller's store refused the statement, or could not serve it; its gRPC status is the
+  /// store error's.
+  #[error("{0}")]
+  Store(crate::Error),
 }
 
 impl From<SqlError> for tonic::Status {
@@ -134,27 +136,61 @@ impl From<SqlError> for tonic::Status {
       SqlError::Arrow(e) => tonic::Status::internal(e.to_string()),
       SqlError::QueryExecution(msg) => tonic::Status::internal(msg),
       SqlError::ResourceExhausted(msg) => tonic::Status::resource_exhausted(msg),
-      SqlError::PermissionDenied(msg) => tonic::Status::permission_denied(msg),
+      SqlError::Store(e) => tonic::Status::from(e),
     }
   }
 }
 
-/// A store error looking up `table`: a refusal stays a refusal, anything else means the table is
-/// not there.
+/// A store error looking up `table`: a refusal or an unreachable store keeps its status, anything
+/// else means the table is not there.
 fn table_error(error: crate::Error, table: String) -> SqlError {
-  match error {
-    crate::Error::PermissionDenied(msg) => SqlError::PermissionDenied(msg),
-    _ => SqlError::TableNotFound(table),
+  if is_caller_error(&error) {
+    return SqlError::Store(error);
   }
+  SqlError::TableNotFound(table)
+}
+
+/// The caller error a store raised inside a DataFusion error (a catalog lookup or a scan through
+/// the caller's store), if there is one.
+fn store_refusal(error: &(dyn std::error::Error + 'static)) -> Option<SqlError> {
+  let mut current = Some(error);
+  while let Some(err) = current {
+    if let Some(store) = err.downcast_ref::<crate::Error>() {
+      let copy = match store {
+        crate::Error::PermissionDenied(m) => crate::Error::PermissionDenied(m.clone()),
+        crate::Error::Unauthenticated(m) => crate::Error::Unauthenticated(m.clone()),
+        crate::Error::Unavailable(m) => crate::Error::Unavailable(m.clone()),
+        crate::Error::DeadlineExceeded(m) => crate::Error::DeadlineExceeded(m.clone()),
+        crate::Error::ResourceExhausted(m) => crate::Error::ResourceExhausted(m.clone()),
+        _ => return None,
+      };
+      return Some(SqlError::Store(copy));
+    }
+    current = err.source();
+  }
+  None
+}
+
+/// Whether a store error is about the caller or the store's reachability rather than the data:
+/// those keep their own gRPC status on the SQL path, as on the RPCs.
+fn is_caller_error(error: &crate::Error) -> bool {
+  matches!(
+    error,
+    crate::Error::PermissionDenied(_)
+      | crate::Error::Unauthenticated(_)
+      | crate::Error::Unavailable(_)
+      | crate::Error::DeadlineExceeded(_)
+      | crate::Error::ResourceExhausted(_)
+  )
 }
 
 /// A store error from a statement's read or write: a refusal stays a refusal, anything else is
 /// internal.
 fn store_error(error: crate::Error) -> SqlError {
-  match error {
-    crate::Error::PermissionDenied(msg) => SqlError::PermissionDenied(msg),
-    other => SqlError::Internal(other.to_string()),
+  if is_caller_error(&error) {
+    return SqlError::Store(error);
   }
+  SqlError::Internal(error.to_string())
 }
 
 /// The store path a SQL table name names, refusing a segment
@@ -685,6 +721,23 @@ impl SqlEngine {
     self.ctx.read().unwrap().clone()
   }
 
+  /// The context an update statement plans and runs on: the engine's own when `store` is the
+  /// engine's store, else one whose catalog reads only through `store`, so the statement's source
+  /// tables are read as the caller too, not just its target written.
+  async fn statement_context(&self, store: &Arc<dyn Store>) -> SessionContext {
+    let shared = self.ctx.read().unwrap().clone();
+    if std::ptr::addr_eq(Arc::as_ptr(store), Arc::as_ptr(&self.store)) {
+      return shared;
+    }
+    let state = SessionStateBuilder::new_from_existing(shared.state())
+      .with_catalog_list(Arc::new(MemoryCatalogProviderList::new()))
+      .build();
+    let ctx = SessionContext::new_with_state(state);
+    let catalog = StoreCatalog::new(store.clone(), &self.catalog_name, &self.default_schema).await;
+    ctx.register_catalog(&self.catalog_name, Arc::new(catalog));
+    ctx
+  }
+
   /// Plan a client's query on the engine context with [`read_only_sql_options`],
   /// so it can only read: DDL, DML and session statements are refused.
   async fn plan_client_query(&self, query: &str) -> SqlResult<DataFrame> {
@@ -1029,10 +1082,13 @@ impl SqlEngine {
       return self.execute_upsert(store, query).await;
     }
 
-    let ctx = self.ctx.read().unwrap().clone();
+    let ctx = self.statement_context(store).await;
 
     // Use DataFusion to create a logical plan - this handles qualified name resolution
     let plan = ctx.state().create_logical_plan(query).await.map_err(|e| {
+      if let Some(refusal) = store_refusal(&e) {
+        return refusal;
+      }
       let msg = e.to_string();
       // Check if this is a table not found error
       if msg.contains("not found") && msg.contains("table") {
@@ -1310,7 +1366,7 @@ impl SqlEngine {
         let arrow_schema: SchemaRef = schema.inner().clone();
 
         // Execute the input plan to get initial data (for CREATE TABLE AS SELECT)
-        let ctx = self.ctx.read().unwrap().clone();
+        let ctx = self.statement_context(store).await;
         let df = ctx
           .execute_logical_plan(create.input.as_ref().clone())
           .await
@@ -2116,7 +2172,7 @@ impl SqlEngine {
       .map(|f| f.name().as_str())
       .collect();
 
-    let ctx = self.ctx.read().unwrap().clone();
+    let ctx = self.statement_context(store).await;
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut affected_count: i64 = 0;
 
@@ -2305,7 +2361,7 @@ impl SqlEngine {
       .map(|f| f.name().as_str())
       .collect();
 
-    let ctx = self.ctx.read().unwrap().clone();
+    let ctx = self.statement_context(store).await;
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut affected_count: i64 = 0;
 
