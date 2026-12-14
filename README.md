@@ -165,6 +165,12 @@ DoExchange returns `UNIMPLEMENTED`. The `exchange/echo` and `exchange/store/...`
 `Store::ingest_with_context` with the caller, so it appends to an existing table rather than
 replacing it.
 
+### DoPut authorization
+
+A PATH `DoPut` calls `Store::authorize_put` with the caller and path before it reads any record
+batch, so a store that checks per-table write permissions refuses a write without decoding its
+stream. The default allows every write; `Store::ingest_with_context` still runs with the batches.
+
 ### Error Handling
 
 Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and auth errors implement

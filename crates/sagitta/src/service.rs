@@ -903,6 +903,12 @@ impl SagittaService {
 
         info!(path = %path, data_path = %data_path, "store exchange");
 
+        let store = self.caller_store(ctx).await?;
+        store
+          .authorize_put(ctx, &data_path)
+          .await
+          .map_err(Status::from)?;
+
         let (schema, batches) = self
           .decode_flight_stream(first, stream, "flight data")
           .await?;
@@ -917,9 +923,7 @@ impl SagittaService {
         let total_records: usize = batches.iter().map(|b| b.num_rows()).sum();
 
         // Through ingest_with_context, so the store checks the caller as it does for DoPut.
-        self
-          .caller_store(ctx)
-          .await?
+        store
           .ingest_with_context(
             ctx,
             &data_path,
@@ -1045,6 +1049,12 @@ impl SagittaService {
       .to_data_path()?
       .ok_or_else(|| Status::invalid_argument("descriptor must be PATH or CMD type"))?;
     require_write(ctx)?;
+    // Before any batch is read, so a refused caller's stream is never decoded.
+    self
+      .store
+      .authorize_put(ctx, &path)
+      .await
+      .map_err(Status::from)?;
 
     debug!(path = %path, "do_put");
 
@@ -3677,6 +3687,7 @@ mod tests {
   struct CallerStore {
     inner: crate::MemoryStore,
     refused: &'static str,
+    refused_up_front: Option<&'static str>,
     seen: std::sync::Mutex<Vec<InterceptContext>>,
     puts: std::sync::atomic::AtomicUsize,
   }
@@ -3686,6 +3697,7 @@ mod tests {
       Self {
         inner: crate::MemoryStore::new(),
         refused,
+        refused_up_front: None,
         seen: std::sync::Mutex::new(Vec::new()),
         puts: std::sync::atomic::AtomicUsize::new(0),
       }
@@ -3728,6 +3740,15 @@ mod tests {
       batches: Vec<arrow_array::RecordBatch>,
     ) -> crate::Result<()> {
       self.inner.append_batches(path, batches).await
+    }
+    async fn authorize_put(&self, ctx: &InterceptContext, path: &DataPath) -> crate::Result<()> {
+      let principal = ctx.principal.as_deref().unwrap_or_default();
+      if self.refused_up_front == Some(principal) {
+        return Err(crate::Error::PermissionDenied(format!(
+          "`{principal}` lacks `write:{path}`"
+        )));
+      }
+      Ok(())
     }
     async fn ingest_with_context(
       &self,
@@ -4070,6 +4091,66 @@ mod tests {
     assert_eq!(store.seen().len(), 3);
 
     server.abort();
+  }
+
+  /// A refused `DoPut` reads nothing past the descriptor: the store refuses
+  /// before any batch is decoded or ingest runs.
+  #[tokio::test]
+  async fn test_authorize_put_refuses_before_reading_a_batch() {
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+
+    let mut store = CallerStore::refusing("nobody");
+    store.refused_up_front = Some("writer");
+    let store = Arc::new(store);
+    let service = SagittaService::builder(store.clone()).build().await;
+
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "x",
+      arrow_schema::DataType::Int64,
+      false,
+    )]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64, 2, 3]))],
+    )
+    .unwrap();
+    let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(FlightDescriptor::new_path(vec![
+        "put".to_string(),
+        "test".to_string(),
+      ])))
+      .build(futures::stream::iter([Ok(batch)]))
+      .try_collect()
+      .await
+      .unwrap();
+    assert!(flight_data.len() >= 2, "descriptor plus a batch");
+
+    let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = pulled.clone();
+    let stream = futures::stream::iter(flight_data.into_iter().map(Ok)).inspect(move |_| {
+      counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    let err = service
+      .do_put_inner(Box::pin(stream), &caller("writer"))
+      .await
+      .expect_err("refused up front");
+
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+      pulled.load(std::sync::atomic::Ordering::SeqCst),
+      1,
+      "only the descriptor message is read"
+    );
+    assert!(store.seen().is_empty(), "ingest never runs");
+    assert!(
+      !store
+        .inner
+        .contains(&DataPath::from(vec!["put", "test"]))
+        .await
+        .unwrap()
+    );
   }
 
   #[tokio::test]
