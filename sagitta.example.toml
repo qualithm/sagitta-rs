@@ -36,6 +36,8 @@ max_connection_age_secs = 300
 max_decompressed_message_bytes = 268435456
 # Most bytes one DoPut, DoExchange or parameter stream may decode to in all (0 for no limit)
 max_decoded_stream_bytes = 0
+# Most handshakes that check a password at once; the rest wait (defaults to one per CPU)
+# max_concurrent_authentications = 8
 
 # Per-principal limits on open prepared statements and transactions
 [sessions]
