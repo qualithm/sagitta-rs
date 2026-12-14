@@ -26,6 +26,31 @@ pub(crate) fn record_handshake(outcome: &'static str) {
   counter!("sagitta_flight_rpc_handshakes_total", "outcome" => outcome).increment(1);
 }
 
+/// Count a call refused at once because its connection was at its request limit, labeled by
+/// `method`.
+pub(crate) fn record_shed(method: &'static str) {
+  counter!("sagitta_flight_rpc_shed_total", "method" => method).increment(1);
+}
+
+/// The `method` label for a Flight gRPC request path, such as `do_get` for
+/// `/arrow.flight.protocol.FlightService/DoGet`; `unknown` for any other path, so the label set
+/// stays fixed.
+pub(crate) fn flight_method(path: &str) -> &'static str {
+  match path.rsplit('/').next().unwrap_or_default() {
+    "Handshake" => "handshake",
+    "ListFlights" => "list_flights",
+    "GetFlightInfo" => "get_flight_info",
+    "PollFlightInfo" => "poll_flight_info",
+    "GetSchema" => "get_schema",
+    "DoGet" => "do_get",
+    "DoPut" => "do_put",
+    "DoExchange" => "do_exchange",
+    "DoAction" => "do_action",
+    "ListActions" => "list_actions",
+    _ => "unknown",
+  }
+}
+
 /// Time `fut` and record its outcome as a Flight RPC under `method`.
 ///
 /// Lets a handler be instrumented where it is testable, rather than at the
@@ -43,6 +68,23 @@ where
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn flight_method_names_a_fixed_label_set() {
+    assert_eq!(
+      flight_method("/arrow.flight.protocol.FlightService/DoGet"),
+      "do_get"
+    );
+    assert_eq!(
+      flight_method("/arrow.flight.protocol.FlightService/Handshake"),
+      "handshake"
+    );
+    assert_eq!(
+      flight_method("/arrow.flight.protocol.FlightService/Whatever"),
+      "unknown"
+    );
+    assert_eq!(flight_method(""), "unknown");
+  }
 
   use metrics_util::debugging::DebuggingRecorder;
 
