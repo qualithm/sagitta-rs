@@ -97,6 +97,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | _(root)_     | `default_schema`                        | `public`        | Default schema name                                                                |
 | _(root)_     | `enable_test_fixtures`                  | `false`         | Load test datasets; installs no users                                              |
 | _(root)_     | `enable_test_users`                     | `false`         | Install test users `admin`/`reader` (warns; see below); tests and local use only   |
+| _(root)_     | `enable_demo_rpcs`                      | `false`         | Serve DoExchange `exchange/echo` and `exchange/store/...` and the `echo`/`error` actions |
 | `[[users]]`  | `username`                              | —               | A user the server signs in (see below)                                             |
 | `[[users]]`  | `password_hash`                         | —               | The user's Argon2 password hash, PHC string format                                 |
 | `[[users]]`  | `access`                                | `read_only`     | `read_only` or `full_access`                                                       |
@@ -153,6 +154,15 @@ only with a rate limit in front. A client signs in with the Flight handshake (HT
 the bearer token it returns. With
 no `[[users]]` and no `enable_test_users`, every call but the health check is refused. An embedder
 that passes its own `UserStore` to the builder skips both.
+
+### DoExchange
+
+DoExchange dispatches on the first segment of the request's PATH descriptor to an `ExchangeHandler`
+registered with `exchange_handler` on the builder. The handler receives the caller and the client's
+message stream, and streams its replies back as it produces them. With no matching handler,
+DoExchange returns `UNIMPLEMENTED`. The `exchange/echo` and `exchange/store/...` demo modes and the
+`echo` and `error` actions run only with `enable_demo_rpcs = true`; demo store mode writes through
+`Store::ingest_with_context` with the caller.
 
 ### Error Handling
 

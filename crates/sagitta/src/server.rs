@@ -175,6 +175,7 @@ pub struct Sagitta {
   store: Option<Arc<dyn Store>>,
   user_store: Option<Arc<dyn UserStore>>,
   custom_actions: Vec<Arc<dyn CustomAction>>,
+  exchange_handlers: Vec<Arc<dyn crate::ExchangeHandler>>,
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
   anonymous_handshake: bool,
@@ -188,6 +189,7 @@ impl Sagitta {
       store: None,
       user_store: None,
       custom_actions: Vec::new(),
+      exchange_handlers: Vec::new(),
       interceptor: None,
       session_extension: None,
       anonymous_handshake: false,
@@ -215,6 +217,12 @@ impl Sagitta {
   /// Register a custom action handler.
   pub fn action(mut self, action: Arc<dyn CustomAction>) -> Self {
     self.custom_actions.push(action);
+    self
+  }
+
+  /// Register an exchange handler; see [`SagittaServiceBuilder::exchange_handler`](crate::SagittaServiceBuilder::exchange_handler).
+  pub fn exchange_handler(mut self, handler: Arc<dyn crate::ExchangeHandler>) -> Self {
+    self.exchange_handlers.push(handler);
     self
   }
 
@@ -304,12 +312,17 @@ impl Sagitta {
       builder = builder.action(action);
     }
 
+    for handler in self.exchange_handlers {
+      builder = builder.exchange_handler(handler);
+    }
+
     let mut service = builder
       .build()
       .await
       .with_handle_limits(config.sessions.handle_limits())
       .with_anonymous_handshake(self.anonymous_handshake)
-      .with_max_concurrent_authentications(config.server.max_concurrent_authentications);
+      .with_max_concurrent_authentications(config.server.max_concurrent_authentications)
+      .with_demo_rpcs(config.enable_demo_rpcs);
 
     service = service.with_ipc_limits(config.server.ipc_limits());
 

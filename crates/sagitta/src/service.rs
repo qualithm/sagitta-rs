@@ -160,6 +160,47 @@ pub trait CustomAction: Send + Sync {
   }
 }
 
+/// What an [`ExchangeHandler`] streams back to the client.
+pub type ExchangeOutput = BoxedFlightStream<FlightData>;
+
+/// The client's DoExchange messages, starting with the one that carries the descriptor.
+pub type ExchangeInput = futures::stream::BoxStream<'static, Result<FlightData, Status>>;
+
+/// A DoExchange endpoint, registered with
+/// [`SagittaServiceBuilder::exchange_handler`] like a [`CustomAction`].
+///
+/// DoExchange dispatches on the first segment of the request's PATH descriptor:
+/// the handler whose [`path`](Self::path) matches it receives the caller and the
+/// client's message stream, and its response stream goes back as it is produced,
+/// so a handler can answer before the client half-closes. With no matching
+/// handler, DoExchange returns `UNIMPLEMENTED`.
+#[tonic::async_trait]
+pub trait ExchangeHandler: Send + Sync {
+  /// The first descriptor path segment this handler serves.
+  fn path(&self) -> &str;
+
+  /// Whether read-only callers are refused. Defaults to `true`.
+  fn requires_write(&self) -> bool {
+    true
+  }
+
+  /// Serve one exchange for the caller in `ctx`.
+  ///
+  /// `descriptor` is the first message's descriptor; `input` yields every
+  /// client message, that first one included.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`tonic::Status`] to refuse the exchange; it reaches the client
+  /// unchanged.
+  async fn exchange(
+    &self,
+    ctx: &InterceptContext,
+    descriptor: FlightDescriptor,
+    input: ExchangeInput,
+  ) -> Result<ExchangeOutput, Status>;
+}
+
 /// Arrow Flight service implementation for Sagitta.
 ///
 /// Handles all Flight and Flight SQL RPCs with pluggable storage,
@@ -187,6 +228,8 @@ pub struct SagittaService {
   sql_engine: SqlEngine,
   metadata_engine: MetadataEngine,
   custom_actions: Vec<Arc<dyn CustomAction>>,
+  exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
+  demo_rpcs: bool,
   ipc_limits: IpcLimits,
   anonymous_handshake: bool,
   auth_permits: Arc<tokio::sync::Semaphore>,
@@ -258,6 +301,7 @@ pub struct SagittaServiceBuilder {
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
   custom_actions: Vec<Arc<dyn CustomAction>>,
+  exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
 }
 
 impl SagittaServiceBuilder {
@@ -270,6 +314,7 @@ impl SagittaServiceBuilder {
       interceptor: None,
       session_extension: None,
       custom_actions: Vec::new(),
+      exchange_handlers: Vec::new(),
     }
   }
 
@@ -318,6 +363,13 @@ impl SagittaServiceBuilder {
     self
   }
 
+  /// Register an [`ExchangeHandler`] that DoExchange dispatches to by its path.
+  #[must_use]
+  pub fn exchange_handler(mut self, handler: Arc<dyn ExchangeHandler>) -> Self {
+    self.exchange_handlers.push(handler);
+    self
+  }
+
   /// Build the service.
   pub async fn build(self) -> SagittaService {
     let store = self.store;
@@ -337,6 +389,8 @@ impl SagittaServiceBuilder {
         .user_store
         .unwrap_or_else(|| Arc::new(InMemoryUserStore::new())),
       custom_actions: self.custom_actions,
+      exchange_handlers: self.exchange_handlers,
+      demo_rpcs: false,
       ipc_limits: IpcLimits::default(),
       anonymous_handshake: false,
       auth_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -404,6 +458,14 @@ impl SagittaService {
     self
   }
 
+  /// Turn on the demo RPCs: DoExchange `exchange/echo` and `exchange/store/...`
+  /// and the `echo` and `error` actions. Off by default; for examples and tests.
+  #[must_use]
+  pub fn with_demo_rpcs(mut self, enabled: bool) -> Self {
+    self.demo_rpcs = enabled;
+    self
+  }
+
   /// Set the decode limits for the Arrow IPC that DoPut, DoExchange and parameter streams send.
   /// Returns `self` for chaining.
   #[must_use]
@@ -426,6 +488,13 @@ impl SagittaService {
   /// `DoAction`. Returns `self` for chaining.
   pub fn register_action(mut self, action: Arc<dyn CustomAction>) -> Self {
     self.custom_actions.push(action);
+    self
+  }
+
+  /// Register an [`ExchangeHandler`] on a built service. Returns `self` for chaining.
+  #[must_use]
+  pub fn register_exchange_handler(mut self, handler: Arc<dyn ExchangeHandler>) -> Self {
+    self.exchange_handlers.push(handler);
     self
   }
 
@@ -731,7 +800,8 @@ impl SagittaService {
   /// Inner implementation of do_exchange that works with any stream.
   /// This allows testing without tonic's Streaming type.
   ///
-  /// Supported modes (second path segment after `exchange/`):
+  /// The demo modes, by the second path segment after `exchange/`, which
+  /// DoExchange serves only under [`with_demo_rpcs`](Self::with_demo_rpcs):
   ///
   /// - `echo` — round-trip data back to the caller unchanged.
   /// - `store` — write incoming data to a store path
@@ -838,10 +908,17 @@ impl SagittaService {
 
         let total_records: usize = batches.iter().map(|b| b.num_rows()).sum();
 
+        // Through ingest_with_context, so the store checks the caller as it does for DoPut.
         self
           .caller_store(ctx)
           .await?
-          .put(data_path.clone(), schema.clone(), batches)
+          .ingest_with_context(
+            ctx,
+            &data_path,
+            schema.clone(),
+            batches,
+            bytes::Bytes::new(),
+          )
           .await
           .map_err(Status::from)?;
 
@@ -1544,17 +1621,46 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Streaming<FlightData>>,
   ) -> Result<Response<Self::DoExchangeStream>, Status> {
-    // Authenticate and authorize write access for exchange
     let user = self.authenticate_request(&request)?;
-    if !user.can_write() {
-      return Err(Status::permission_denied("write access required"));
+    let ctx = Self::intercept_context(&user);
+    let mut stream = request.into_inner();
+
+    // The first message's descriptor picks the handler.
+    let first = stream
+      .next()
+      .await
+      .ok_or_else(|| Status::invalid_argument("empty do_exchange stream"))?
+      .map_err(|e| Status::invalid_argument(format!("failed to read first message: {e}")))?;
+    let descriptor = first
+      .flight_descriptor
+      .clone()
+      .ok_or_else(|| Status::invalid_argument("first message must contain descriptor"))?;
+    let route = descriptor
+      .to_data_path()?
+      .and_then(|path| path.segments().first().cloned())
+      .ok_or_else(|| Status::invalid_argument("only PATH descriptors are supported"))?;
+    let input: ExchangeInput = Box::pin(futures::stream::once(async { Ok(first) }).chain(stream));
+
+    if let Some(handler) = self.exchange_handlers.iter().find(|h| h.path() == route) {
+      if handler.requires_write() && !user.can_write() {
+        return Err(Status::permission_denied("write access required"));
+      }
+      let output = handler.exchange(&ctx, descriptor, input).await?;
+      return Ok(Response::new(output));
     }
 
-    let ctx = Self::intercept_context(&user);
-    let stream = request.into_inner();
-    let flight_data = self.do_exchange_inner(stream, &ctx).await?;
-    let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
-    Ok(Response::new(Box::pin(stream)))
+    if self.demo_rpcs && route == "exchange" {
+      if !user.can_write() {
+        return Err(Status::permission_denied("write access required"));
+      }
+      let flight_data = self.do_exchange_inner(input, &ctx).await?;
+      let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
+      return Ok(Response::new(Box::pin(stream)));
+    }
+
+    Err(Status::unimplemented(format!(
+      "no exchange handler for {route}"
+    )))
   }
 
   type DoActionStream = BoxedFlightStream<arrow_flight::Result>;
@@ -1582,13 +1688,13 @@ impl FlightServiceTrait for SagittaService {
         let stream = futures::stream::once(async { Ok(result) });
         Ok(Response::new(Box::pin(stream)))
       }
-      "echo" => {
+      "echo" if self.demo_rpcs => {
         info!(body_len = action.body.len(), "echo action");
         let result = arrow_flight::Result { body: action.body };
         let stream = futures::stream::once(async { Ok(result) });
         Ok(Response::new(Box::pin(stream)))
       }
-      "error" => {
+      "error" if self.demo_rpcs => {
         info!("error action (intentional)");
         Err(Status::internal("intentional error for testing"))
       }
@@ -1885,14 +1991,6 @@ impl FlightServiceTrait for SagittaService {
         description: "Check server health. Returns {\"status\": \"ok\"}.".to_string(),
       },
       ActionType {
-        r#type: "echo".to_string(),
-        description: "Echo back the request body.".to_string(),
-      },
-      ActionType {
-        r#type: "error".to_string(),
-        description: "Return an INTERNAL error for testing.".to_string(),
-      },
-      ActionType {
         r#type: "CreatePreparedStatement".to_string(),
         description: "Create a prepared statement. Body: ActionCreatePreparedStatementRequest."
           .to_string(),
@@ -1926,6 +2024,16 @@ impl FlightServiceTrait for SagittaService {
         description: "Cancel a running query. Body: CancelFlightInfoRequest.".to_string(),
       },
     ];
+    if self.demo_rpcs {
+      actions.push(ActionType {
+        r#type: "echo".to_string(),
+        description: "Echo back the request body.".to_string(),
+      });
+      actions.push(ActionType {
+        r#type: "error".to_string(),
+        description: "Return an INTERNAL error for testing.".to_string(),
+      });
+    }
 
     // Add custom actions
     for action in &self.custom_actions {
@@ -3217,12 +3325,231 @@ mod tests {
     assert!(store.contains(&path).await.unwrap());
   }
 
+  /// Encode one two-row batch as DoExchange messages for a PATH descriptor.
+  async fn exchange_messages(path: &[&str]) -> Vec<FlightData> {
+    use arrow_array::builder::Int64Builder;
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "x",
+      arrow_schema::DataType::Int64,
+      false,
+    )]));
+    let mut column = Int64Builder::new();
+    column.append_value(1);
+    column.append_value(2);
+    let batch =
+      arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(column.finish())]).unwrap();
+    let descriptor = FlightDescriptor::new_path(path.iter().map(|s| (*s).to_string()).collect());
+    FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(descriptor))
+      .build(futures::stream::once(async move { Ok(batch) }))
+      .map(|r| r.unwrap())
+      .collect()
+      .await
+  }
+
+  /// Serve `service` on a loopback port and connect a client to it.
+  async fn loopback_client(
+    service: SagittaService,
+  ) -> arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel> {
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    let incoming =
+      tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    tokio::spawn(
+      tonic::transport::Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+  }
+
+  /// With default settings the demo exchange modes and actions are off.
+  #[tokio::test]
+  async fn test_demo_rpcs_are_refused_by_default() {
+    let (service, _, token) = service_with_auth(Arc::new(crate::MemoryStore::new())).await;
+    let mut client = loopback_client(service).await;
+
+    for path in [
+      &["exchange", "echo"][..],
+      &["exchange", "store", "t", "x"][..],
+    ] {
+      let messages = exchange_messages(path).await;
+      let err = client
+        .do_exchange(token_request(futures::stream::iter(messages), &token))
+        .await
+        .expect_err("demo exchange is off");
+      assert_eq!(err.code(), tonic::Code::Unimplemented, "{path:?}: {err}");
+    }
+
+    let listed: Vec<String> = client
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap()
+      .into_inner()
+      .map(|a| a.unwrap().r#type)
+      .collect()
+      .await;
+    for demo in ["echo", "error"] {
+      assert!(!listed.iter().any(|t| t == demo), "{demo} is listed");
+      let action = Action {
+        r#type: demo.to_string(),
+        body: bytes::Bytes::new(),
+      };
+      let refused = client.do_action(token_request(action, &token)).await;
+      assert!(refused.is_err(), "{demo} action ran");
+      assert_ne!(refused.unwrap_err().code(), tonic::Code::Internal);
+    }
+  }
+
+  /// Demo store mode writes through ingest_with_context with the caller, never put.
+  #[tokio::test]
+  async fn test_demo_store_exchange_ingests_with_the_caller_and_never_puts() {
+    let store = Arc::new(CallerStore::refusing("mallory"));
+    let service = SagittaService::builder(store.clone()).build().await;
+    let path = DataPath::from(vec!["t", "x"]);
+    let caller = |name: &str| InterceptContext {
+      principal: Some(name.to_string()),
+      ..InterceptContext::default()
+    };
+
+    let messages = exchange_messages(&["exchange", "store", "t", "x"]).await;
+    let err = service
+      .do_exchange_inner(
+        futures::stream::iter(messages.clone().into_iter().map(Ok)),
+        &caller("mallory"),
+      )
+      .await
+      .expect_err("the store refuses mallory");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert!(!store.inner.contains(&path).await.unwrap());
+
+    service
+      .do_exchange_inner(
+        futures::stream::iter(messages.into_iter().map(Ok)),
+        &caller("alice"),
+      )
+      .await
+      .expect("alice may write");
+    assert!(store.inner.contains(&path).await.unwrap());
+    let seen: Vec<_> = store.seen().into_iter().map(|c| c.principal).collect();
+    assert_eq!(
+      seen,
+      [Some("mallory".to_string()), Some("alice".to_string())]
+    );
+    assert_eq!(store.puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+  }
+
+  /// A handler that answers the first message at once and echoes later ones, so a test can see a
+  /// reply arrive while the client's stream is still open.
+  struct ReplyFirst {
+    seen: std::sync::Mutex<Option<InterceptContext>>,
+  }
+
+  #[tonic::async_trait]
+  impl ExchangeHandler for ReplyFirst {
+    fn path(&self) -> &str {
+      "reply"
+    }
+
+    async fn exchange(
+      &self,
+      ctx: &InterceptContext,
+      descriptor: FlightDescriptor,
+      input: ExchangeInput,
+    ) -> Result<ExchangeOutput, Status> {
+      *self.seen.lock().unwrap() = Some(ctx.clone());
+      assert_eq!(descriptor.path, vec!["reply".to_string()]);
+      Ok(Box::pin(input.map(|message| {
+        message.map(|m| FlightData {
+          app_metadata: m.app_metadata,
+          ..FlightData::default()
+        })
+      })))
+    }
+  }
+
+  #[tokio::test]
+  async fn test_exchange_handler_gets_the_caller_and_streams_before_half_close() {
+    let handler = Arc::new(ReplyFirst {
+      seen: std::sync::Mutex::new(None),
+    });
+    let (service, _, token) = service_with_auth(Arc::new(crate::MemoryStore::new())).await;
+    let service = service.register_exchange_handler(handler.clone());
+    let mut client = loopback_client(service).await;
+
+    let (sender, receiver) = futures::channel::mpsc::unbounded::<FlightData>();
+    sender
+      .unbounded_send(FlightData {
+        flight_descriptor: Some(FlightDescriptor::new_path(vec!["reply".to_string()])),
+        app_metadata: bytes::Bytes::from_static(b"first"),
+        ..FlightData::default()
+      })
+      .unwrap();
+    let mut replies = client
+      .do_exchange(token_request(receiver, &token))
+      .await
+      .expect("the handler serves the exchange")
+      .into_inner();
+
+    // The client has not half-closed: `sender` is still open.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), replies.next())
+      .await
+      .expect("a reply before the client half-closes")
+      .unwrap()
+      .unwrap();
+    assert_eq!(first.app_metadata.as_ref(), b"first");
+    assert_eq!(
+      handler
+        .seen
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|c| c.principal.clone()),
+      Some("admin".to_string())
+    );
+    drop(sender);
+    assert!(replies.next().await.is_none());
+  }
+
+  /// Read-only callers are refused a handler that requires write.
+  #[tokio::test]
+  async fn test_exchange_handler_refuses_read_only_callers() {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("reader", &password, AccessLevel::ReadOnly);
+    let reader = users.authenticate("reader", &password).unwrap();
+    let token = users.create_token(&reader);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users))
+        .await
+        .register_exchange_handler(Arc::new(ReplyFirst {
+          seen: std::sync::Mutex::new(None),
+        }));
+    let mut client = loopback_client(service).await;
+    let message = FlightData {
+      flight_descriptor: Some(FlightDescriptor::new_path(vec!["reply".to_string()])),
+      ..FlightData::default()
+    };
+    let err = client
+      .do_exchange(token_request(futures::stream::iter(vec![message]), &token))
+      .await
+      .expect_err("read-only caller");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+  }
+
   /// A store that records the caller each ingest runs for and refuses one
   /// principal, the way a backend checking per-table permissions would.
   struct CallerStore {
     inner: crate::MemoryStore,
     refused: &'static str,
     seen: std::sync::Mutex<Vec<InterceptContext>>,
+    puts: std::sync::atomic::AtomicUsize,
   }
 
   impl CallerStore {
@@ -3231,6 +3558,7 @@ mod tests {
         inner: crate::MemoryStore::new(),
         refused,
         seen: std::sync::Mutex::new(Vec::new()),
+        puts: std::sync::atomic::AtomicUsize::new(0),
       }
     }
 
@@ -3262,6 +3590,7 @@ mod tests {
       schema: arrow_schema::SchemaRef,
       batches: Vec<arrow_array::RecordBatch>,
     ) -> crate::Result<()> {
+      self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
       self.inner.put(path, schema, batches).await
     }
     async fn append_batches(
@@ -4179,6 +4508,7 @@ mod tests {
     use futures::StreamExt;
 
     let (service, _, token) = service_with_auth(Arc::new(MemoryStore::new())).await;
+    let service = service.with_demo_rpcs(true);
 
     let response = service
       .list_actions(token_request(Empty {}, &token))
@@ -4361,7 +4691,9 @@ mod tests {
 
     let (service, _, token, password) =
       service_with_admin(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
-    let service = service.register_action(Arc::new(Probe));
+    let service = service
+      .register_action(Arc::new(Probe))
+      .with_demo_rpcs(true);
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
     let server = tokio::spawn(
@@ -4468,6 +4800,7 @@ mod tests {
 
     let store = Arc::new(MemoryStore::new());
     let (service, _, token) = service_with_auth(store).await;
+    let service = service.with_demo_rpcs(true);
 
     let body = bytes::Bytes::from("hello world");
 
@@ -4499,6 +4832,7 @@ mod tests {
 
     let store = Arc::new(MemoryStore::new());
     let (service, _, token) = service_with_auth(store).await;
+    let service = service.with_demo_rpcs(true);
 
     let result = service
       .do_action(token_request(
