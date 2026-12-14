@@ -496,7 +496,9 @@ impl SagittaService {
     payload: &[u8],
   ) -> Result<Option<AuthToken>, Status> {
     // The user store may block (a password hash, a directory lookup), so the decision runs on the
-    // blocking pool, and the semaphore bounds how many run at once.
+    // blocking pool, and the semaphore bounds how many run at once. A client that drops
+    // mid-handshake lets the decision finish, so a dropped refresh has still replaced its token,
+    // but its outcome goes unrecorded.
     let permit = Arc::clone(&self.auth_permits)
       .acquire_owned()
       .await
@@ -505,7 +507,7 @@ impl SagittaService {
     let anonymous_handshake = self.anonymous_handshake;
     let metadata = metadata.clone();
     let payload = payload.to_vec();
-    let (outcome, result) = tokio::task::spawn_blocking(move || {
+    let decided = tokio::task::spawn_blocking(move || {
       let _permit = permit;
       Self::decide_handshake(
         user_store.as_ref(),
@@ -514,14 +516,20 @@ impl SagittaService {
         &payload,
       )
     })
-    .await
-    .map_err(|_| Status::internal("authentication failed to run"))?;
-    crate::rpc_metrics::record_handshake(outcome.label());
-    match &result {
-      Ok(_) => debug!(outcome = outcome.label(), "handshake_accepted"),
-      Err(_) => warn!(outcome = outcome.label(), "handshake_refused"),
+    .await;
+    match decided {
+      Ok((outcome, result)) => {
+        crate::rpc_metrics::record_handshake(outcome.label());
+        match &result {
+          Ok(_) => debug!(outcome = outcome.label(), "handshake_accepted"),
+          Err(_) => warn!(outcome = outcome.label(), "handshake_refused"),
+        }
+        result
+      }
+      // A panicking user store panics the handshake, as it did before the blocking pool.
+      Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+      Err(_) => Err(Status::unavailable("authentication was cancelled")),
     }
-    result
   }
 
   #[allow(clippy::result_large_err)]
@@ -5948,16 +5956,21 @@ mod tests {
       tokio::task::yield_now().await;
     }
 
-    let started = std::time::Instant::now();
-    service
-      .list_flights(token_request(Criteria::default(), &token))
+    // The probe runs on a worker too, so it would starve if the password checks held them.
+    let probe = {
+      let service = Arc::clone(&service);
+      tokio::spawn(async move {
+        service
+          .list_flights(token_request(Criteria::default(), &token))
+          .await
+          .map(|_| ())
+      })
+    };
+    tokio::time::timeout(delay / 2, probe)
       .await
+      .expect("ListFlights is not held behind the password checks")
+      .expect("joined")
       .expect("a token-authenticated RPC is served");
-    assert!(
-      started.elapsed() < delay / 2,
-      "ListFlights waited {:?} behind the password checks",
-      started.elapsed()
-    );
 
     for handshake in handshakes {
       let token = handshake
@@ -5972,11 +5985,13 @@ mod tests {
   /// succeed.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn test_handshakes_beyond_the_limit_wait() {
+    // A limit above the worker count: work on the workers would cap the peak at 2, and no
+    // semaphore would let all 8 run.
     let (service, store, password, _) =
-      slow_handshake_service(std::time::Duration::from_millis(50), 2).await;
+      slow_handshake_service(std::time::Duration::from_millis(200), 3).await;
 
     let header = basic_header(&format!("admin:{password}"));
-    let handshakes: Vec<_> = (0..6)
+    let handshakes: Vec<_> = (0..8)
       .map(|_| {
         let service = Arc::clone(&service);
         let header = header.clone();
@@ -5995,7 +6010,7 @@ mod tests {
       assert!(token.is_some());
     }
 
-    assert_eq!(store.peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(store.peak.load(std::sync::atomic::Ordering::SeqCst), 3);
   }
 
   #[tokio::test]
