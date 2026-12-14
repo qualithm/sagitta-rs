@@ -263,6 +263,30 @@ pub trait Store: Send + Sync {
     Ok(Bytes::new())
   }
 
+  /// Authorize a write to `path` for the caller described by `ctx`, before
+  /// any record batch is read.
+  ///
+  /// Flight `DoPut` with a PATH descriptor calls this on the store itself,
+  /// and the demo `exchange/store` mode on the store [`Self::for_caller`]
+  /// returns, each the same store its ingest then runs on. Both call it once
+  /// the descriptor is read and the caller may write at all, so a refused
+  /// caller never makes the server decode or buffer its stream. SQL writes
+  /// carry no client batches and are not covered: they run on the store
+  /// [`Self::for_caller`] returns, which checks them. Return
+  /// [`Error::PermissionDenied`] to refuse; the client receives it as
+  /// `PermissionDenied` with the error's message.
+  ///
+  /// The default implementation allows every write. [`Self::ingest_with_context`]
+  /// still runs afterwards with the decoded batches.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the caller may not write to `path`.
+  async fn authorize_put(&self, ctx: &InterceptContext, path: &DataPath) -> Result<()> {
+    let _ = (ctx, path);
+    Ok(())
+  }
+
   /// Ingest record batches on behalf of the caller described by `ctx`.
   ///
   /// Flight `DoPut` with a PATH descriptor calls this method, not
