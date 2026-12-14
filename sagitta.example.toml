@@ -5,6 +5,17 @@
 # Server listen address
 listen_addr = "0.0.0.0:50051"
 
+# Load the test datasets on startup; installs no users.
+# enable_test_fixtures = false
+
+# Install the insecure test users admin and reader, with passwords from SAGITTA_TEST_ADMIN_PASSWORD
+# and SAGITTA_TEST_READER_PASSWORD. Logs a warning. Tests and local development only.
+# enable_test_users = false
+
+# Serve the demo RPCs: DoExchange exchange/echo and exchange/store/..., and the echo and error
+# actions. Examples and tests only.
+# enable_demo_rpcs = false
+
 # Logging configuration
 [logging]
 # Log level: "trace", "debug", "info", "warn", "error"
@@ -29,6 +40,8 @@ max_connection_age_secs = 300
 max_decompressed_message_bytes = 268435456
 # Most bytes one DoPut, DoExchange or parameter stream may decode to in all (0 for no limit)
 max_decoded_stream_bytes = 0
+# Most handshakes that check a password at once; the rest wait (defaults to one per CPU)
+# max_concurrent_authentications = 8
 
 # Per-principal limits on open prepared statements and transactions
 [sessions]
@@ -54,3 +67,12 @@ handle_idle_timeout_ms = 900000
 # # tls_handshake_timeout_ms = 10000
 # # Most TLS handshakes in flight at once; at the cap accepting pauses until one finishes (> 0)
 # # tls_max_pending_handshakes = 256
+
+# Users the server signs in, each with an Argon2 password hash in PHC string format:
+#   printf '%s' "$PASSWORD" | argon2 "$(openssl rand -hex 16)" -id -e -t 2 -k 19456 -p 1
+# access is "read_only" (default) or "full_access". Without users, every call but the health check
+# is refused.
+# [[users]]
+# username = "ops"
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+# access = "full_access"

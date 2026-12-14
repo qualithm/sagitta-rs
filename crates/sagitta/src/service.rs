@@ -160,6 +160,47 @@ pub trait CustomAction: Send + Sync {
   }
 }
 
+/// What an [`ExchangeHandler`] streams back to the client.
+pub type ExchangeOutput = BoxedFlightStream<FlightData>;
+
+/// The client's DoExchange messages, starting with the one that carries the descriptor.
+pub type ExchangeInput = futures::stream::BoxStream<'static, Result<FlightData, Status>>;
+
+/// A DoExchange endpoint, registered with
+/// [`SagittaServiceBuilder::exchange_handler`] like a [`CustomAction`].
+///
+/// DoExchange dispatches on the first segment of the request's PATH descriptor:
+/// the handler whose [`path`](Self::path) matches it receives the caller and the
+/// client's message stream, and its response stream goes back as it is produced,
+/// so a handler can answer before the client half-closes. With no matching
+/// handler, DoExchange returns `UNIMPLEMENTED`.
+#[tonic::async_trait]
+pub trait ExchangeHandler: Send + Sync {
+  /// The first descriptor path segment this handler serves.
+  fn path(&self) -> &str;
+
+  /// Whether read-only callers are refused. Defaults to `true`.
+  fn requires_write(&self) -> bool {
+    true
+  }
+
+  /// Serve one exchange for the caller in `ctx`.
+  ///
+  /// `descriptor` is the first message's descriptor; `input` yields every
+  /// client message, that first one included.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`tonic::Status`] to refuse the exchange; it reaches the client
+  /// unchanged.
+  async fn exchange(
+    &self,
+    ctx: &InterceptContext,
+    descriptor: FlightDescriptor,
+    input: ExchangeInput,
+  ) -> Result<ExchangeOutput, Status>;
+}
+
 /// Arrow Flight service implementation for Sagitta.
 ///
 /// Handles all Flight and Flight SQL RPCs with pluggable storage,
@@ -187,8 +228,18 @@ pub struct SagittaService {
   sql_engine: SqlEngine,
   metadata_engine: MetadataEngine,
   custom_actions: Vec<Arc<dyn CustomAction>>,
+  exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
+  demo_rpcs: bool,
   ipc_limits: IpcLimits,
   anonymous_handshake: bool,
+  auth_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// The default most handshakes authenticated at once: one per available CPU, since each runs a
+/// blocking [`UserStore::authenticate`] (a password hash, say) on the blocking pool.
+#[must_use]
+pub fn default_max_concurrent_authentications() -> usize {
+  std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
 }
 
 /// What a Handshake's `authorization` header presents.
@@ -250,6 +301,7 @@ pub struct SagittaServiceBuilder {
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
   custom_actions: Vec<Arc<dyn CustomAction>>,
+  exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
 }
 
 impl SagittaServiceBuilder {
@@ -262,6 +314,7 @@ impl SagittaServiceBuilder {
       interceptor: None,
       session_extension: None,
       custom_actions: Vec::new(),
+      exchange_handlers: Vec::new(),
     }
   }
 
@@ -310,6 +363,13 @@ impl SagittaServiceBuilder {
     self
   }
 
+  /// Register an [`ExchangeHandler`] that DoExchange dispatches to by its path.
+  #[must_use]
+  pub fn exchange_handler(mut self, handler: Arc<dyn ExchangeHandler>) -> Self {
+    self.exchange_handlers.push(handler);
+    self
+  }
+
   /// Build the service.
   pub async fn build(self) -> SagittaService {
     let store = self.store;
@@ -329,8 +389,13 @@ impl SagittaServiceBuilder {
         .user_store
         .unwrap_or_else(|| Arc::new(InMemoryUserStore::new())),
       custom_actions: self.custom_actions,
+      exchange_handlers: self.exchange_handlers,
+      demo_rpcs: false,
       ipc_limits: IpcLimits::default(),
       anonymous_handshake: false,
+      auth_permits: Arc::new(tokio::sync::Semaphore::new(
+        default_max_concurrent_authentications(),
+      )),
     }
   }
 }
@@ -382,8 +447,27 @@ impl SagittaService {
     self.anonymous_handshake = enabled;
     self
   }
+  /// Set the most handshakes that authenticate at once. Each runs the user store's
+  /// [`authenticate`](UserStore::authenticate) or token refresh on Tokio's blocking pool; the
+  /// rest wait for a slot, so slow password hashing never runs unbounded or stalls the async
+  /// workers serving other RPCs. Defaults to
+  /// [`default_max_concurrent_authentications`]; `0` is treated as `1`.
+  #[must_use]
+  pub fn with_max_concurrent_authentications(mut self, max: usize) -> Self {
+    self.auth_permits = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+    self
+  }
 
-  /// Set the decode limits for the Arrow IPC that DoPut, DoExchange and parameter streams send.
+  /// Turn on the demo RPCs: DoExchange `exchange/echo` and `exchange/store/...`
+  /// and the `echo` and `error` actions. Off by default; for examples and tests.
+  #[must_use]
+  pub fn with_demo_rpcs(mut self, enabled: bool) -> Self {
+    self.demo_rpcs = enabled;
+    self
+  }
+
+  /// Set the decode limits for the Arrow IPC that DoPut, the demo DoExchange modes and parameter
+  /// streams send. An [`ExchangeHandler`] receives raw messages and applies its own limits.
   /// Returns `self` for chaining.
   #[must_use]
   pub fn with_ipc_limits(mut self, limits: IpcLimits) -> Self {
@@ -405,6 +489,13 @@ impl SagittaService {
   /// `DoAction`. Returns `self` for chaining.
   pub fn register_action(mut self, action: Arc<dyn CustomAction>) -> Self {
     self.custom_actions.push(action);
+    self
+  }
+
+  /// Register an [`ExchangeHandler`] on a built service. Returns `self` for chaining.
+  #[must_use]
+  pub fn register_exchange_handler(mut self, handler: Arc<dyn ExchangeHandler>) -> Self {
+    self.exchange_handlers.push(handler);
     self
   }
 
@@ -469,24 +560,52 @@ impl SagittaService {
   /// count the outcome.
   ///
   /// Returns the token to hand the client, or `None` for an anonymous handshake.
-  #[allow(clippy::result_large_err)]
-  fn authorize_handshake(
+  async fn authorize_handshake(
     &self,
     metadata: &tonic::metadata::MetadataMap,
     payload: &[u8],
   ) -> Result<Option<AuthToken>, Status> {
-    let (outcome, result) = self.decide_handshake(metadata, payload);
-    crate::rpc_metrics::record_handshake(outcome.label());
-    match &result {
-      Ok(_) => debug!(outcome = outcome.label(), "handshake_accepted"),
-      Err(_) => warn!(outcome = outcome.label(), "handshake_refused"),
+    // The user store may block (a password hash, a directory lookup), so the decision runs on the
+    // blocking pool, and the semaphore bounds how many run at once. A client that drops
+    // mid-handshake lets the decision finish, so a dropped refresh has still replaced its token,
+    // but its outcome goes unrecorded.
+    let permit = Arc::clone(&self.auth_permits)
+      .acquire_owned()
+      .await
+      .map_err(|_| Status::unavailable("authentication is unavailable"))?;
+    let user_store = Arc::clone(&self.user_store);
+    let anonymous_handshake = self.anonymous_handshake;
+    let metadata = metadata.clone();
+    let payload = payload.to_vec();
+    let decided = tokio::task::spawn_blocking(move || {
+      let _permit = permit;
+      Self::decide_handshake(
+        user_store.as_ref(),
+        anonymous_handshake,
+        &metadata,
+        &payload,
+      )
+    })
+    .await;
+    match decided {
+      Ok((outcome, result)) => {
+        crate::rpc_metrics::record_handshake(outcome.label());
+        match &result {
+          Ok(_) => debug!(outcome = outcome.label(), "handshake_accepted"),
+          Err(_) => warn!(outcome = outcome.label(), "handshake_refused"),
+        }
+        result
+      }
+      // A panicking user store panics the handshake, as it did before the blocking pool.
+      Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+      Err(_) => Err(Status::unavailable("authentication was cancelled")),
     }
-    result
   }
 
   #[allow(clippy::result_large_err)]
   fn decide_handshake(
-    &self,
+    user_store: &dyn UserStore,
+    anonymous_handshake: bool,
     metadata: &tonic::metadata::MetadataMap,
     payload: &[u8],
   ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
@@ -504,7 +623,7 @@ impl SagittaService {
     // Credentials in the payload, as BasicAuth, take precedence over the header.
     if !payload.is_empty() {
       return match BasicAuth::decode(payload) {
-        Ok(basic) => self.authenticate_basic(&basic.username, &basic.password),
+        Ok(basic) => Self::authenticate_basic(user_store, &basic.username, &basic.password),
         Err(e) => (
           HandshakeOutcome::MalformedCredentials,
           Err(Status::invalid_argument(format!(
@@ -515,12 +634,14 @@ impl SagittaService {
     }
 
     match header {
-      HandshakeHeader::Basic(username, password) => self.authenticate_basic(&username, &password),
-      HandshakeHeader::Bearer(token) => match self.user_store.user_for_token(&token) {
+      HandshakeHeader::Basic(username, password) => {
+        Self::authenticate_basic(user_store, &username, &password)
+      }
+      HandshakeHeader::Bearer(token) => match user_store.user_for_token(&token) {
         Some(user) => {
           // A refresh replaces the token, so repeated refreshes never fill the user's token cap.
-          let fresh = self.user_store.create_token(&user);
-          self.user_store.revoke_token(&token);
+          let fresh = user_store.create_token(&user);
+          user_store.revoke_token(&token);
           (HandshakeOutcome::Refreshed, Ok(Some(fresh)))
         }
         None => (
@@ -528,9 +649,7 @@ impl SagittaService {
           Err(Status::unauthenticated("invalid or expired token")),
         ),
       },
-      HandshakeHeader::Absent if self.anonymous_handshake => {
-        (HandshakeOutcome::Anonymous, Ok(None))
-      }
+      HandshakeHeader::Absent if anonymous_handshake => (HandshakeOutcome::Anonymous, Ok(None)),
       HandshakeHeader::Absent => (
         HandshakeOutcome::MissingCredentials,
         Err(Status::unauthenticated("missing credentials")),
@@ -541,16 +660,16 @@ impl SagittaService {
   /// Check Basic credentials against the user store and issue a token.
   #[allow(clippy::result_large_err)]
   fn authenticate_basic(
-    &self,
+    user_store: &dyn UserStore,
     username: &str,
     password: &str,
   ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
-    match self.user_store.authenticate(username, password) {
+    match user_store.authenticate(username, password) {
       Some(user) => {
         info!(username = %user.username, access = ?user.access, "user_authenticated");
         (
           HandshakeOutcome::Authenticated,
-          Ok(Some(self.user_store.create_token(&user))),
+          Ok(Some(user_store.create_token(&user))),
         )
       }
       None => {
@@ -577,7 +696,9 @@ impl SagittaService {
       .ok_or_else(|| Status::invalid_argument("empty handshake stream"))?
       .map_err(|e| Status::invalid_argument(format!("failed to read handshake: {e}")))?;
 
-    let token = self.authorize_handshake(&metadata, &handshake_request.payload)?;
+    let token = self
+      .authorize_handshake(&metadata, &handshake_request.payload)
+      .await?;
     Self::handshake_response(handshake_request.protocol_version, token)
   }
 
@@ -680,7 +801,8 @@ impl SagittaService {
   /// Inner implementation of do_exchange that works with any stream.
   /// This allows testing without tonic's Streaming type.
   ///
-  /// Supported modes (second path segment after `exchange/`):
+  /// The demo modes, by the second path segment after `exchange/`, which
+  /// DoExchange serves only under [`with_demo_rpcs`](Self::with_demo_rpcs):
   ///
   /// - `echo` — round-trip data back to the caller unchanged.
   /// - `store` — write incoming data to a store path
@@ -785,12 +907,24 @@ impl SagittaService {
         let schema = schema
           .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
+        if batches.is_empty() {
+          return Err(Status::invalid_argument(
+            "store exchange contained a schema but no record batches",
+          ));
+        }
         let total_records: usize = batches.iter().map(|b| b.num_rows()).sum();
 
+        // Through ingest_with_context, so the store checks the caller as it does for DoPut.
         self
           .caller_store(ctx)
           .await?
-          .put(data_path.clone(), schema.clone(), batches)
+          .ingest_with_context(
+            ctx,
+            &data_path,
+            schema.clone(),
+            batches,
+            bytes::Bytes::new(),
+          )
           .await
           .map_err(Status::from)?;
 
@@ -1493,17 +1627,47 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Streaming<FlightData>>,
   ) -> Result<Response<Self::DoExchangeStream>, Status> {
-    // Authenticate and authorize write access for exchange
     let user = self.authenticate_request(&request)?;
-    if !user.can_write() {
-      return Err(Status::permission_denied("write access required"));
+    let ctx = Self::intercept_context(&user);
+    let mut stream = request.into_inner();
+
+    // The first message's descriptor picks the handler. A transport error keeps its own code.
+    let first = stream
+      .next()
+      .await
+      .ok_or_else(|| Status::invalid_argument("empty do_exchange stream"))??;
+    let descriptor = first
+      .flight_descriptor
+      .clone()
+      .ok_or_else(|| Status::invalid_argument("first message must contain descriptor"))?;
+    let route = descriptor
+      .to_data_path()?
+      .and_then(|path| path.segments().first().cloned())
+      .ok_or_else(|| Status::invalid_argument("only PATH descriptors are supported"))?;
+    let input: ExchangeInput = Box::pin(futures::stream::once(async { Ok(first) }).chain(stream));
+
+    if let Some(handler) = self.exchange_handlers.iter().find(|h| h.path() == route) {
+      if handler.requires_write() && !user.can_write() {
+        return Err(Status::permission_denied("write access required"));
+      }
+      let output =
+        crate::rpc_metrics::measure("do_exchange", handler.exchange(&ctx, descriptor, input))
+          .await?;
+      return Ok(Response::new(output));
     }
 
-    let ctx = Self::intercept_context(&user);
-    let stream = request.into_inner();
-    let flight_data = self.do_exchange_inner(stream, &ctx).await?;
-    let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
-    Ok(Response::new(Box::pin(stream)))
+    if self.demo_rpcs && route == "exchange" {
+      if !user.can_write() {
+        return Err(Status::permission_denied("write access required"));
+      }
+      let flight_data = self.do_exchange_inner(input, &ctx).await?;
+      let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
+      return Ok(Response::new(Box::pin(stream)));
+    }
+
+    Err(Status::unimplemented(format!(
+      "no exchange handler for {route}"
+    )))
   }
 
   type DoActionStream = BoxedFlightStream<arrow_flight::Result>;
@@ -1531,13 +1695,13 @@ impl FlightServiceTrait for SagittaService {
         let stream = futures::stream::once(async { Ok(result) });
         Ok(Response::new(Box::pin(stream)))
       }
-      "echo" => {
+      "echo" if self.demo_rpcs => {
         info!(body_len = action.body.len(), "echo action");
         let result = arrow_flight::Result { body: action.body };
         let stream = futures::stream::once(async { Ok(result) });
         Ok(Response::new(Box::pin(stream)))
       }
-      "error" => {
+      "error" if self.demo_rpcs => {
         info!("error action (intentional)");
         Err(Status::internal("intentional error for testing"))
       }
@@ -1834,14 +1998,6 @@ impl FlightServiceTrait for SagittaService {
         description: "Check server health. Returns {\"status\": \"ok\"}.".to_string(),
       },
       ActionType {
-        r#type: "echo".to_string(),
-        description: "Echo back the request body.".to_string(),
-      },
-      ActionType {
-        r#type: "error".to_string(),
-        description: "Return an INTERNAL error for testing.".to_string(),
-      },
-      ActionType {
         r#type: "CreatePreparedStatement".to_string(),
         description: "Create a prepared statement. Body: ActionCreatePreparedStatementRequest."
           .to_string(),
@@ -1875,6 +2031,16 @@ impl FlightServiceTrait for SagittaService {
         description: "Cancel a running query. Body: CancelFlightInfoRequest.".to_string(),
       },
     ];
+    if self.demo_rpcs {
+      actions.push(ActionType {
+        r#type: "echo".to_string(),
+        description: "Echo back the request body.".to_string(),
+      });
+      actions.push(ActionType {
+        r#type: "error".to_string(),
+        description: "Return an INTERNAL error for testing.".to_string(),
+      });
+    }
 
     // Add custom actions
     for action in &self.custom_actions {
@@ -3166,12 +3332,349 @@ mod tests {
     assert!(store.contains(&path).await.unwrap());
   }
 
+  /// Encode one two-row batch as DoExchange messages for a PATH descriptor.
+  async fn exchange_messages(path: &[&str]) -> Vec<FlightData> {
+    use arrow_array::builder::Int64Builder;
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "x",
+      arrow_schema::DataType::Int64,
+      false,
+    )]));
+    let mut column = Int64Builder::new();
+    column.append_value(1);
+    column.append_value(2);
+    let batch =
+      arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(column.finish())]).unwrap();
+    let descriptor = FlightDescriptor::new_path(path.iter().map(|s| (*s).to_string()).collect());
+    FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(descriptor))
+      .build(futures::stream::once(async move { Ok(batch) }))
+      .map(|r| r.unwrap())
+      .collect()
+      .await
+  }
+
+  /// Serve `service` on a loopback port and connect a client to it.
+  async fn loopback_client(
+    service: SagittaService,
+  ) -> arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel> {
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    let incoming =
+      tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    tokio::spawn(
+      tonic::transport::Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+  }
+
+  /// With default settings the demo exchange modes and actions are off.
+  #[tokio::test]
+  async fn test_demo_rpcs_are_refused_by_default() {
+    let (service, _, token) = service_with_auth(Arc::new(crate::MemoryStore::new())).await;
+    let mut client = loopback_client(service).await;
+
+    for path in [
+      &["exchange", "echo"][..],
+      &["exchange", "store", "t", "x"][..],
+    ] {
+      let messages = exchange_messages(path).await;
+      let err = client
+        .do_exchange(token_request(futures::stream::iter(messages), &token))
+        .await
+        .expect_err("demo exchange is off");
+      assert_eq!(err.code(), tonic::Code::Unimplemented, "{path:?}: {err}");
+    }
+
+    let listed: Vec<String> = client
+      .list_actions(token_request(Empty {}, &token))
+      .await
+      .unwrap()
+      .into_inner()
+      .map(|a| a.unwrap().r#type)
+      .collect()
+      .await;
+    for demo in ["echo", "error"] {
+      assert!(!listed.iter().any(|t| t == demo), "{demo} is listed");
+      let action = Action {
+        r#type: demo.to_string(),
+        body: bytes::Bytes::new(),
+      };
+      let refused = client.do_action(token_request(action, &token)).await;
+      assert!(refused.is_err(), "{demo} action ran");
+      assert_ne!(refused.unwrap_err().code(), tonic::Code::Internal);
+    }
+  }
+
+  /// Demo store mode writes through ingest_with_context with the caller, never put.
+  #[tokio::test]
+  async fn test_demo_store_exchange_ingests_with_the_caller_and_never_puts() {
+    let store = Arc::new(CallerStore::refusing("mallory"));
+    let service = SagittaService::builder(store.clone()).build().await;
+    let path = DataPath::from(vec!["t", "x"]);
+    let caller = |name: &str| InterceptContext {
+      principal: Some(name.to_string()),
+      ..InterceptContext::default()
+    };
+
+    let messages = exchange_messages(&["exchange", "store", "t", "x"]).await;
+    let err = service
+      .do_exchange_inner(
+        futures::stream::iter(messages.clone().into_iter().map(Ok)),
+        &caller("mallory"),
+      )
+      .await
+      .expect_err("the store refuses mallory");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert!(!store.inner.contains(&path).await.unwrap());
+
+    service
+      .do_exchange_inner(
+        futures::stream::iter(messages.into_iter().map(Ok)),
+        &caller("alice"),
+      )
+      .await
+      .expect("alice may write");
+    assert!(store.inner.contains(&path).await.unwrap());
+    let seen: Vec<_> = store.seen().into_iter().map(|c| c.principal).collect();
+    assert_eq!(
+      seen,
+      [Some("mallory".to_string()), Some("alice".to_string())]
+    );
+    assert_eq!(store.puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+  }
+
+  /// A handler that answers the first message at once and echoes later ones, so a test can see a
+  /// reply arrive while the client's stream is still open.
+  struct ReplyFirst {
+    seen: std::sync::Mutex<Option<InterceptContext>>,
+  }
+
+  #[tonic::async_trait]
+  impl ExchangeHandler for ReplyFirst {
+    fn path(&self) -> &str {
+      "reply"
+    }
+
+    async fn exchange(
+      &self,
+      ctx: &InterceptContext,
+      descriptor: FlightDescriptor,
+      input: ExchangeInput,
+    ) -> Result<ExchangeOutput, Status> {
+      *self.seen.lock().unwrap() = Some(ctx.clone());
+      assert_eq!(descriptor.path, vec!["reply".to_string()]);
+      Ok(Box::pin(input.map(|message| {
+        message.map(|m| FlightData {
+          app_metadata: m.app_metadata,
+          ..FlightData::default()
+        })
+      })))
+    }
+  }
+
+  #[tokio::test]
+  async fn test_exchange_handler_gets_the_caller_and_streams_before_half_close() {
+    let handler = Arc::new(ReplyFirst {
+      seen: std::sync::Mutex::new(None),
+    });
+    let (service, _, token) = service_with_auth(Arc::new(crate::MemoryStore::new())).await;
+    let service = service.register_exchange_handler(handler.clone());
+    let mut client = loopback_client(service).await;
+
+    let (sender, receiver) = futures::channel::mpsc::unbounded::<FlightData>();
+    sender
+      .unbounded_send(FlightData {
+        flight_descriptor: Some(FlightDescriptor::new_path(vec!["reply".to_string()])),
+        app_metadata: bytes::Bytes::from_static(b"first"),
+        ..FlightData::default()
+      })
+      .unwrap();
+    let mut replies = client
+      .do_exchange(token_request(receiver, &token))
+      .await
+      .expect("the handler serves the exchange")
+      .into_inner();
+
+    // The client has not half-closed: `sender` is still open.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), replies.next())
+      .await
+      .expect("a reply before the client half-closes")
+      .unwrap()
+      .unwrap();
+    assert_eq!(first.app_metadata.as_ref(), b"first");
+    assert_eq!(
+      handler
+        .seen
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|c| c.principal.clone()),
+      Some("admin".to_string())
+    );
+    drop(sender);
+    assert!(replies.next().await.is_none());
+  }
+
+  /// A handler that reads only, served to a read-only caller.
+  struct ReadOnlyReply;
+
+  #[tonic::async_trait]
+  impl ExchangeHandler for ReadOnlyReply {
+    fn path(&self) -> &str {
+      "lookup"
+    }
+
+    fn requires_write(&self) -> bool {
+      false
+    }
+
+    async fn exchange(
+      &self,
+      _ctx: &InterceptContext,
+      _descriptor: FlightDescriptor,
+      _input: ExchangeInput,
+    ) -> Result<ExchangeOutput, Status> {
+      Ok(Box::pin(futures::stream::once(async {
+        Ok(FlightData::default())
+      })))
+    }
+  }
+
+  /// A reader's service, with both handlers registered and the demo RPCs on.
+  async fn reader_service() -> (SagittaService, crate::AuthToken) {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("reader", &password, AccessLevel::ReadOnly);
+    let reader = users.authenticate("reader", &password).unwrap();
+    let token = users.create_token(&reader);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users))
+        .await
+        .with_demo_rpcs(true)
+        .register_exchange_handler(Arc::new(ReadOnlyReply))
+        .register_exchange_handler(Arc::new(ReplyFirst {
+          seen: std::sync::Mutex::new(None),
+        }));
+    (service, token)
+  }
+
+  fn route_message(path: &[&str]) -> FlightData {
+    FlightData {
+      flight_descriptor: Some(FlightDescriptor::new_path(
+        path.iter().map(|s| (*s).to_string()).collect(),
+      )),
+      ..FlightData::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn test_exchange_routes_by_handler_access_and_refuses_unknown_routes() {
+    let (service, token) = reader_service().await;
+    let mut client = loopback_client(service).await;
+    let send = |path: &'static [&'static str]| {
+      token_request(futures::stream::iter(vec![route_message(path)]), &token)
+    };
+
+    // A read-only handler serves the reader.
+    let replies: Vec<_> = client
+      .do_exchange(send(&["lookup"]))
+      .await
+      .expect("a read-only handler serves a reader")
+      .into_inner()
+      .collect()
+      .await;
+    assert_eq!(replies.len(), 1);
+
+    // The demo modes still need write access.
+    let err = client
+      .do_exchange(send(&["exchange", "echo"]))
+      .await
+      .expect_err("reader on the demo exchange");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // A route no handler serves is unimplemented, even with handlers registered.
+    let err = client
+      .do_exchange(send(&["nowhere"]))
+      .await
+      .expect_err("unknown route");
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+  }
+
+  #[tokio::test]
+  async fn test_demo_store_exchange_refuses_a_stream_with_no_batches() {
+    let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+      .build()
+      .await;
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "x",
+      arrow_schema::DataType::Int64,
+      false,
+    )]));
+    let descriptor = FlightDescriptor::new_path(
+      ["exchange", "store", "t", "empty"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect(),
+    );
+    let messages: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(descriptor))
+      .build(futures::stream::empty())
+      .map(|r| r.unwrap())
+      .collect()
+      .await;
+    let err = service
+      .do_exchange_inner(
+        futures::stream::iter(messages.into_iter().map(Ok)),
+        &InterceptContext::default(),
+      )
+      .await
+      .expect_err("no batches");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+  }
+
+  /// Read-only callers are refused a handler that requires write.
+  #[tokio::test]
+  async fn test_exchange_handler_refuses_read_only_callers() {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("reader", &password, AccessLevel::ReadOnly);
+    let reader = users.authenticate("reader", &password).unwrap();
+    let token = users.create_token(&reader);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users))
+        .await
+        .register_exchange_handler(Arc::new(ReplyFirst {
+          seen: std::sync::Mutex::new(None),
+        }));
+    let mut client = loopback_client(service).await;
+    let message = FlightData {
+      flight_descriptor: Some(FlightDescriptor::new_path(vec!["reply".to_string()])),
+      ..FlightData::default()
+    };
+    let err = client
+      .do_exchange(token_request(futures::stream::iter(vec![message]), &token))
+      .await
+      .expect_err("read-only caller");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+  }
+
   /// A store that records the caller each ingest runs for and refuses one
   /// principal, the way a backend checking per-table permissions would.
   struct CallerStore {
     inner: crate::MemoryStore,
     refused: &'static str,
     seen: std::sync::Mutex<Vec<InterceptContext>>,
+    puts: std::sync::atomic::AtomicUsize,
   }
 
   impl CallerStore {
@@ -3180,6 +3683,7 @@ mod tests {
         inner: crate::MemoryStore::new(),
         refused,
         seen: std::sync::Mutex::new(Vec::new()),
+        puts: std::sync::atomic::AtomicUsize::new(0),
       }
     }
 
@@ -3211,6 +3715,7 @@ mod tests {
       schema: arrow_schema::SchemaRef,
       batches: Vec<arrow_array::RecordBatch>,
     ) -> crate::Result<()> {
+      self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
       self.inner.put(path, schema, batches).await
     }
     async fn append_batches(
@@ -4128,6 +4633,7 @@ mod tests {
     use futures::StreamExt;
 
     let (service, _, token) = service_with_auth(Arc::new(MemoryStore::new())).await;
+    let service = service.with_demo_rpcs(true);
 
     let response = service
       .list_actions(token_request(Empty {}, &token))
@@ -4310,7 +4816,9 @@ mod tests {
 
     let (service, _, token, password) =
       service_with_admin(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
-    let service = service.register_action(Arc::new(Probe));
+    let service = service
+      .register_action(Arc::new(Probe))
+      .with_demo_rpcs(true);
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
     let server = tokio::spawn(
@@ -4417,6 +4925,7 @@ mod tests {
 
     let store = Arc::new(MemoryStore::new());
     let (service, _, token) = service_with_auth(store).await;
+    let service = service.with_demo_rpcs(true);
 
     let body = bytes::Bytes::from("hello world");
 
@@ -4448,6 +4957,7 @@ mod tests {
 
     let store = Arc::new(MemoryStore::new());
     let (service, _, token) = service_with_auth(store).await;
+    let service = service.with_demo_rpcs(true);
 
     let result = service
       .do_action(token_request(
@@ -5815,6 +6325,168 @@ mod tests {
     (service, password)
   }
 
+  /// A user store whose `authenticate` blocks its thread for `delay`, like a password hash, and
+  /// records how many calls ran at once.
+  struct SlowUserStore {
+    inner: InMemoryUserStore,
+    delay: std::time::Duration,
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+  }
+
+  impl SlowUserStore {
+    fn new(inner: InMemoryUserStore, delay: std::time::Duration) -> Self {
+      Self {
+        inner,
+        delay,
+        active: std::sync::atomic::AtomicUsize::new(0),
+        peak: std::sync::atomic::AtomicUsize::new(0),
+      }
+    }
+  }
+
+  impl UserStore for SlowUserStore {
+    fn authenticate(&self, username: &str, password: &str) -> Option<crate::User> {
+      use std::sync::atomic::Ordering;
+      let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+      self.peak.fetch_max(now, Ordering::SeqCst);
+      std::thread::sleep(self.delay);
+      self.active.fetch_sub(1, Ordering::SeqCst);
+      self.inner.authenticate(username, password)
+    }
+
+    fn user_for_token(&self, token: &crate::AuthToken) -> Option<crate::User> {
+      self.inner.user_for_token(token)
+    }
+
+    fn create_token(&self, user: &crate::User) -> crate::AuthToken {
+      self.inner.create_token(user)
+    }
+  }
+
+  /// A service over a slow store holding `admin`, its password, and a token minted directly.
+  async fn slow_handshake_service(
+    delay: std::time::Duration,
+    max_authentications: usize,
+  ) -> (
+    Arc<SagittaService>,
+    Arc<SlowUserStore>,
+    String,
+    crate::AuthToken,
+  ) {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let user = users
+      .authenticate("admin", &password)
+      .expect("admin signs in");
+    let token = users.create_token(&user);
+    let store = Arc::new(SlowUserStore::new(users, delay));
+    let service = SagittaService::with_user_store(
+      Arc::new(crate::MemoryStore::new()),
+      Arc::clone(&store) as Arc<dyn UserStore>,
+    )
+    .await
+    .with_max_concurrent_authentications(max_authentications);
+    (Arc::new(service), store, password, token)
+  }
+
+  /// Slow password checks run off the async workers: with every worker's worth of handshakes
+  /// blocked in `authenticate`, a token-authenticated RPC still answers at once.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn test_slow_authenticate_does_not_stall_other_rpcs() {
+    let delay = std::time::Duration::from_millis(400);
+    let (service, store, password, token) = slow_handshake_service(delay, 8).await;
+
+    let header = basic_header(&format!("admin:{password}"));
+    let handshakes: Vec<_> = (0..8)
+      .map(|_| {
+        let service = Arc::clone(&service);
+        let header = header.clone();
+        tokio::spawn(async move {
+          service
+            .authorize_handshake(&auth_metadata(Some(&header)), &[])
+            .await
+        })
+      })
+      .collect();
+    // Let the handshakes reach the blocking pool.
+    while store.active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+      tokio::task::yield_now().await;
+    }
+
+    // The probe runs on a worker too, so it would starve if the password checks held them.
+    let probe = {
+      let service = Arc::clone(&service);
+      tokio::spawn(async move {
+        service
+          .list_flights(token_request(Criteria::default(), &token))
+          .await
+          .map(|_| ())
+      })
+    };
+    tokio::time::timeout(delay / 2, probe)
+      .await
+      .expect("ListFlights is not held behind the password checks")
+      .expect("joined")
+      .expect("a token-authenticated RPC is served");
+
+    for handshake in handshakes {
+      let token = handshake
+        .await
+        .expect("joined")
+        .expect("handshake succeeds");
+      assert!(token.is_some());
+    }
+  }
+
+  /// Handshakes beyond the limit wait for a slot instead of all running at once, and still
+  /// succeed.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn test_handshakes_beyond_the_limit_wait() {
+    // A limit above the worker count: work on the workers would cap the peak at 2, and no
+    // semaphore would let all 8 run.
+    let (service, store, password, _) =
+      slow_handshake_service(std::time::Duration::from_millis(200), 3).await;
+
+    let header = basic_header(&format!("admin:{password}"));
+    let handshakes: Vec<_> = (0..8)
+      .map(|_| {
+        let service = Arc::clone(&service);
+        let header = header.clone();
+        tokio::spawn(async move {
+          service
+            .authorize_handshake(&auth_metadata(Some(&header)), &[])
+            .await
+        })
+      })
+      .collect();
+    for handshake in handshakes {
+      let token = handshake
+        .await
+        .expect("joined")
+        .expect("handshake succeeds");
+      assert!(token.is_some());
+    }
+
+    assert_eq!(store.peak.load(std::sync::atomic::Ordering::SeqCst), 3);
+  }
+
+  #[tokio::test]
+  async fn test_zero_max_authentications_still_serves_one_at_a_time() {
+    let (service, store, password, _) =
+      slow_handshake_service(std::time::Duration::from_millis(1), 0).await;
+    let token = service
+      .authorize_handshake(
+        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+        &[],
+      )
+      .await
+      .expect("handshake succeeds");
+    assert!(token.is_some());
+    assert_eq!(store.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+
   /// The public constructors install no users, so the insecure test users cannot sign in.
   #[tokio::test]
   async fn test_public_constructor_refuses_insecure_test_users() {
@@ -5836,6 +6508,7 @@ mod tests {
             &auth_metadata(Some(&basic_header(&format!("{username}:{password}")))),
             &[],
           )
+          .await
           .unwrap_err();
         assert_eq!(
           err.code(),
@@ -6037,6 +6710,7 @@ mod tests {
     for value in ["Basic not-base64!!".to_string(), basic_header("no-colon")] {
       let err = service
         .authorize_handshake(&auth_metadata(Some(&value)), &[])
+        .await
         .unwrap_err();
       assert_eq!(err.code(), tonic::Code::Unauthenticated, "{value}");
       assert!(err.message().contains("malformed credentials"), "{value}");
@@ -6048,6 +6722,7 @@ mod tests {
     let (service, _) = handshake_service().await;
     let err = service
       .authorize_handshake(&auth_metadata(Some("Digest abc")), &[])
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
     assert_eq!(err.message(), "unsupported authorization scheme");
@@ -6061,6 +6736,7 @@ mod tests {
         &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
         &[],
       )
+      .await
       .unwrap()
       .unwrap();
     assert!(service.user_store.user_for_token(&token).is_some());
@@ -6072,6 +6748,7 @@ mod tests {
     .encode_to_vec();
     let token = service
       .authorize_handshake(&auth_metadata(None), &payload)
+      .await
       .unwrap()
       .unwrap();
     assert!(service.user_store.user_for_token(&token).is_some());
@@ -6083,11 +6760,13 @@ mod tests {
     .encode_to_vec();
     let err = service
       .authorize_handshake(&auth_metadata(None), &wrong)
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
 
     let err = service
       .authorize_handshake(&auth_metadata(None), b"\xff\xff")
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
   }
@@ -6100,6 +6779,7 @@ mod tests {
 
     let fresh = service
       .authorize_handshake(&auth_metadata(Some(&format!("Bearer {old}"))), &[])
+      .await
       .unwrap()
       .unwrap();
     assert_ne!(fresh, old);
@@ -6113,6 +6793,7 @@ mod tests {
     for _ in 0..200 {
       current = service
         .authorize_handshake(&auth_metadata(Some(&format!("Bearer {current}"))), &[])
+        .await
         .unwrap()
         .unwrap();
     }
@@ -6120,6 +6801,7 @@ mod tests {
 
     let err = service
       .authorize_handshake(&auth_metadata(Some("Bearer not-a-token")), &[])
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
     assert_eq!(err.message(), "invalid or expired token");
@@ -6130,6 +6812,7 @@ mod tests {
     let (service, _) = handshake_service().await;
     let err = service
       .authorize_handshake(&auth_metadata(None), &[])
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
     assert_eq!(err.message(), "missing credentials");
@@ -6138,6 +6821,7 @@ mod tests {
     assert!(
       service
         .authorize_handshake(&auth_metadata(None), &[])
+        .await
         .unwrap()
         .is_none()
     );
@@ -6145,25 +6829,40 @@ mod tests {
     assert!(
       service
         .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+        .await
         .is_err()
     );
   }
 
-  #[tokio::test]
-  async fn test_handshake_outcomes_are_counted() {
+  #[test]
+  fn test_handshake_outcomes_are_counted() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-    let (service, password) = handshake_service().await;
+    // The metrics are recorded on the calling task, so a current-thread runtime keeps them under
+    // this thread's local recorder.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .expect("runtime");
+    let (service, password) = runtime.block_on(handshake_service());
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     metrics::with_local_recorder(&recorder, || {
-      let _ = service.authorize_handshake(
-        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
-        &[],
-      );
-      let _ = service.authorize_handshake(&auth_metadata(Some("Basic !!")), &[]);
-      let _ = service.authorize_handshake(&auth_metadata(Some("Digest x")), &[]);
-      let _ = service.authorize_handshake(&auth_metadata(None), &[]);
+      runtime.block_on(async {
+        let _ = service
+          .authorize_handshake(
+            &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+            &[],
+          )
+          .await;
+        let _ = service
+          .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+          .await;
+        let _ = service
+          .authorize_handshake(&auth_metadata(Some("Digest x")), &[])
+          .await;
+        let _ = service.authorize_handshake(&auth_metadata(None), &[]).await;
+      });
     });
 
     let mut outcomes: Vec<(String, u64)> = snapshotter

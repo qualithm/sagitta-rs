@@ -175,6 +175,7 @@ pub struct Sagitta {
   store: Option<Arc<dyn Store>>,
   user_store: Option<Arc<dyn UserStore>>,
   custom_actions: Vec<Arc<dyn CustomAction>>,
+  exchange_handlers: Vec<Arc<dyn crate::ExchangeHandler>>,
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
   anonymous_handshake: bool,
@@ -188,6 +189,7 @@ impl Sagitta {
       store: None,
       user_store: None,
       custom_actions: Vec::new(),
+      exchange_handlers: Vec::new(),
       interceptor: None,
       session_extension: None,
       anonymous_handshake: false,
@@ -215,6 +217,12 @@ impl Sagitta {
   /// Register a custom action handler.
   pub fn action(mut self, action: Arc<dyn CustomAction>) -> Self {
     self.custom_actions.push(action);
+    self
+  }
+
+  /// Register an exchange handler; see [`SagittaServiceBuilder::exchange_handler`](crate::SagittaServiceBuilder::exchange_handler).
+  pub fn exchange_handler(mut self, handler: Arc<dyn crate::ExchangeHandler>) -> Self {
+    self.exchange_handlers.push(handler);
     self
   }
 
@@ -282,18 +290,10 @@ impl Sagitta {
       }
     });
 
-    let user_store: Arc<dyn UserStore> = self.user_store.unwrap_or_else(|| {
-      if config.enable_test_fixtures {
-        let users = InMemoryUserStore::insecure_test_users();
-        warn!(
-          installed = users.user_count(),
-          "test_fixture_users_installed"
-        );
-        Arc::new(users)
-      } else {
-        Arc::new(InMemoryUserStore::new())
-      }
-    });
+    let user_store: Arc<dyn UserStore> = match self.user_store {
+      Some(user_store) => user_store,
+      None => Arc::new(configured_users(config)?),
+    };
 
     let mut builder = SagittaService::builder(store)
       .user_store(user_store)
@@ -312,11 +312,17 @@ impl Sagitta {
       builder = builder.action(action);
     }
 
+    for handler in self.exchange_handlers {
+      builder = builder.exchange_handler(handler);
+    }
+
     let mut service = builder
       .build()
       .await
       .with_handle_limits(config.sessions.handle_limits())
-      .with_anonymous_handshake(self.anonymous_handshake);
+      .with_anonymous_handshake(self.anonymous_handshake)
+      .with_max_concurrent_authentications(config.server.max_concurrent_authentications)
+      .with_demo_rpcs(config.enable_demo_rpcs);
 
     service = service.with_ipc_limits(config.server.ipc_limits());
 
@@ -682,6 +688,28 @@ impl WarnLimiter {
       }
     }
   }
+}
+
+/// The user store the standalone server signs callers in with: the `[[users]]` from `config`,
+/// plus the insecure test users when `enable_test_users` is set, with a warning.
+fn configured_users(config: &Config) -> anyhow::Result<InMemoryUserStore> {
+  let mut users = if config.enable_test_users {
+    let users = InMemoryUserStore::insecure_test_users();
+    warn!(
+      users = "admin,reader",
+      installed = users.user_count(),
+      "test_users_installed"
+    );
+    users
+  } else {
+    InMemoryUserStore::new()
+  };
+  for user in &config.users {
+    users
+      .add_user_with_hash(&user.username, &user.password_hash, user.access.into())
+      .map_err(|e| anyhow::anyhow!("users: `{}` has a bad password_hash: {e}", user.username))?;
+  }
+  Ok(users)
 }
 
 #[cfg(test)]
@@ -1579,9 +1607,9 @@ mod tests {
     }
   }
 
-  /// Installing the fixture users logs a warning.
+  /// Installing the test users logs a warning.
   #[tokio::test]
-  async fn test_run_warns_when_installing_fixture_users() {
+  async fn test_run_warns_when_installing_test_users() {
     #[derive(Clone, Default)]
     struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -1605,7 +1633,7 @@ mod tests {
 
     let config = Config {
       listen_addr: "127.0.0.1:0".to_string(),
-      enable_test_fixtures: true,
+      enable_test_users: true,
       ..Config::default()
     };
     Sagitta::builder()
@@ -1616,7 +1644,60 @@ mod tests {
 
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("WARN"), "{logs}");
-    assert!(logs.contains("test_fixture_users_installed"), "{logs}");
+    assert!(logs.contains("test_users_installed"), "{logs}");
+    assert!(logs.contains("admin,reader"), "{logs}");
+  }
+
+  /// An Argon2 hash of `password`.
+  fn argon2_hash(password: &str) -> String {
+    use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
+    argon2::Argon2::default()
+      .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+      .unwrap()
+      .to_string()
+  }
+
+  #[test]
+  fn test_test_fixtures_install_no_users() {
+    let config = Config {
+      enable_test_fixtures: true,
+      ..Config::default()
+    };
+    let users = configured_users(&config).unwrap();
+    assert_eq!(users.user_count(), 0);
+    assert!(
+      users
+        .authenticate("admin", &crate::auth::random_password())
+        .is_none()
+    );
+  }
+
+  #[test]
+  fn test_configured_users_sign_in_with_their_hashed_password() {
+    let password = crate::auth::random_password();
+    let toml = format!(
+      "enable_test_fixtures = true\n[[users]]\nusername = \"ops\"\npassword_hash = \"{}\"\naccess = \"full_access\"\n[[users]]\nusername = \"viewer\"\npassword_hash = \"{}\"\n",
+      argon2_hash(&password),
+      argon2_hash(&password),
+    );
+    let config: Config = toml::from_str(&toml).unwrap();
+    config.validate().unwrap();
+    let typo = toml.replace("access = ", "acess = ");
+    assert!(toml::from_str::<Config>(&typo).is_err());
+    let users = configured_users(&config).unwrap();
+    let ops = users.authenticate("ops", &password).unwrap();
+    assert!(ops.can_write());
+    assert!(!users.authenticate("viewer", &password).unwrap().can_write());
+    assert!(
+      users
+        .authenticate("ops", &crate::auth::random_password())
+        .is_none()
+    );
+    assert!(
+      users
+        .authenticate("admin", &crate::auth::random_password())
+        .is_none()
+    );
   }
 
   #[test]

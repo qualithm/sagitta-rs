@@ -62,7 +62,9 @@ fuzz_target!(|data: &[u8]| {
   default_panic_hook();
   runtime().block_on(async {
     let service =
-      SagittaService::with_user_store(Arc::new(MemoryStore::new()), Arc::new(Writer)).await;
+      SagittaService::with_user_store(Arc::new(MemoryStore::new()), Arc::new(Writer))
+        .await
+        .with_demo_rpcs(true);
 
     // The body is gRPC-framed `FlightData` messages; the first one's descriptor picks the mode
     // (`exchange/echo` or `exchange/store/<path>`).

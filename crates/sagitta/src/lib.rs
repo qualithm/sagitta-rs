@@ -25,9 +25,12 @@ mod types;
 
 pub use auth::{
   AccessLevel, AuthToken, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS_PER_USER, InMemoryUserStore,
-  TEST_ADMIN_PASSWORD_ENV, TEST_READER_PASSWORD_ENV, User, UserStore, client_cert_common_name,
+  TEST_ADMIN_PASSWORD_ENV, TEST_READER_PASSWORD_ENV, User, UserStore, check_password_hash,
+  client_cert_common_name,
 };
-pub use config::{Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig};
+pub use config::{
+  Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig, UserAccess, UserConfig,
+};
 pub use error::{Error, Result};
 pub use extension::{SessionExtension, SharedSessionExtension};
 pub use interceptor::{
@@ -36,7 +39,10 @@ pub use interceptor::{
 pub use ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 pub use memory::MemoryStore;
 pub use server::Sagitta;
-pub use service::{CustomAction, SagittaService, SagittaServiceBuilder};
+pub use service::{
+  CustomAction, ExchangeHandler, ExchangeInput, ExchangeOutput, SagittaService,
+  SagittaServiceBuilder, default_max_concurrent_authentications,
+};
 pub use sql::{
   DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
   DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL, HandleLimits, SqlError, SqlResult, read_only_sql_options,
