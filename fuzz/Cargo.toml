@@ -12,10 +12,12 @@ libfuzzer-sys = "0.4"
 sagitta = { path = "../crates/sagitta" }
 arrow-flight = "60"
 bytes = "1"
+futures = "0.3"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["rt"] }
 tonic = "0.14"
 tonic-prost = "0.14"
+prost = "0.14"
 
 # Not a member of the repo workspace.
 [workspace]
@@ -23,6 +25,20 @@ tonic-prost = "0.14"
 [[bin]]
 name = "do_put_ingest"
 path = "fuzz_targets/do_put_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "do_exchange"
+path = "fuzz_targets/do_exchange.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "do_put_parameters"
+path = "fuzz_targets/do_put_parameters.rs"
 test = false
 doc = false
 bench = false
