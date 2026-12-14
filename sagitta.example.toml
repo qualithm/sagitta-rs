@@ -63,10 +63,10 @@ handle_idle_timeout_ms = 900000
 # # tls_max_pending_handshakes = 256
 
 # Users the server signs in, each with an Argon2 password hash in PHC string format:
-#   printf '%s' "$PASSWORD" | argon2 "$(openssl rand -hex 16)" -id -e
+#   printf '%s' "$PASSWORD" | argon2 "$(openssl rand -hex 16)" -id -e -t 2 -k 19456 -p 1
 # access is "read_only" (default) or "full_access". Without users, every call but the health check
 # is refused.
 # [[users]]
 # username = "ops"
-# password_hash = "$argon2id$v=19$m=65536,t=3,p=4$..."
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
 # access = "full_access"

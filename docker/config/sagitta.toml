@@ -1,0 +1,12 @@
+# Config for the compose service, mounted at /etc/sagitta/config.toml (SAGITTA_CONFIG).
+# See sagitta.example.toml at the repo root for every option.
+
+listen_addr = "0.0.0.0:50051"
+
+# Add a user to sign in; until one is listed, every call but the health check is refused.
+# Hash the password with:
+#   printf '%s' "$PASSWORD" | argon2 "$(openssl rand -hex 16)" -id -e -t 2 -k 19456 -p 1
+# [[users]]
+# username = "ops"
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+# access = "full_access"

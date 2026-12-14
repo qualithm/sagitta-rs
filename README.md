@@ -137,17 +137,19 @@ The standalone server signs in the users its `[[users]]` tables list, each with 
 its password. Hash a password with the `argon2` CLI and a random salt:
 
 ```bash
-printf '%s' "$PASSWORD" | argon2 "$(openssl rand -hex 16)" -id -e
+printf '%s' "$PASSWORD" | argon2 "$(openssl rand -hex 16)" -id -e -t 2 -k 19456 -p 1
 ```
 
 ```toml
 [[users]]
 username = "ops"
-password_hash = "$argon2id$v=19$m=65536,t=3,p=4$..."
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
 access = "full_access"
 ```
 
-A client signs in with the Flight handshake (HTTP Basic) and uses the bearer token it returns. With
+These costs keep a sign-in cheap enough for a server that verifies passwords itself; raise them
+only with a rate limit in front. A client signs in with the Flight handshake (HTTP Basic) and uses
+the bearer token it returns. With
 no `[[users]]` and no `enable_test_users`, every call but the health check is refused. An embedder
 that passes its own `UserStore` to the builder skips both.
 

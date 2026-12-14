@@ -287,6 +287,7 @@ fn default_schema_name() -> String {
 
 /// A user the standalone server signs in, from a `[[users]]` table.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct UserConfig {
   /// The username.
   pub username: String,
@@ -406,8 +407,10 @@ impl Config {
   /// # Errors
   ///
   /// Returns an error if `listen_addr` is not a socket address, `logging.format` is neither
-  /// `json` nor `pretty`, `logging.level` is not a valid filter, or
-  /// `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0.
+  /// `json` nor `pretty`, `logging.level` is not a valid filter,
+  /// `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0, or a `[[users]]`
+  /// entry has an empty or repeated username or a password hash that is not a usable Argon2 PHC
+  /// string.
   pub fn validate(&self) -> anyhow::Result<()> {
     if let Err(e) = self.listen_addr.parse::<SocketAddr>() {
       anyhow::bail!(
@@ -456,6 +459,24 @@ mod tests {
   use super::*;
 
   #[test]
+  fn test_shipped_configs_parse_and_validate() {
+    for (name, text) in [
+      (
+        "sagitta.example.toml",
+        include_str!("../../../sagitta.example.toml"),
+      ),
+      (
+        "docker/config/sagitta.toml",
+        include_str!("../../../docker/config/sagitta.toml"),
+      ),
+    ] {
+      let config: Config = toml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+      config.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+      assert!(config.users.is_empty(), "{name}");
+    }
+  }
+
+  #[test]
   fn test_validate_refuses_bad_users() {
     let user = |username: &str, password_hash: &str| UserConfig {
       username: username.to_string(),
@@ -476,6 +497,10 @@ mod tests {
       (
         vec![user("ops", "$pbkdf2-sha256$i=1000$c29tZXNhbHQ$AAAA")],
         "bad password_hash",
+      ),
+      (
+        vec![user("ops", "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ")],
+        "no salt or no output",
       ),
     ] {
       let err = with(users).validate().unwrap_err().to_string();

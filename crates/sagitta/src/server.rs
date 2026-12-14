@@ -681,7 +681,11 @@ impl WarnLimiter {
 fn configured_users(config: &Config) -> anyhow::Result<InMemoryUserStore> {
   let mut users = if config.enable_test_users {
     let users = InMemoryUserStore::insecure_test_users();
-    warn!(installed = users.user_count(), "test_users_installed");
+    warn!(
+      users = "admin,reader",
+      installed = users.user_count(),
+      "test_users_installed"
+    );
     users
   } else {
     InMemoryUserStore::new()
@@ -1627,6 +1631,7 @@ mod tests {
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("WARN"), "{logs}");
     assert!(logs.contains("test_users_installed"), "{logs}");
+    assert!(logs.contains("admin,reader"), "{logs}");
   }
 
   /// An Argon2 hash of `password`.
@@ -1659,6 +1664,8 @@ mod tests {
     );
     let config: Config = toml::from_str(&toml).unwrap();
     config.validate().unwrap();
+    let typo = toml.replace("access = ", "acess = ");
+    assert!(toml::from_str::<Config>(&typo).is_err());
     let users = configured_users(&config).unwrap();
     let ops = users.authenticate("ops", &password).unwrap();
     assert!(ops.can_write());

@@ -22,12 +22,12 @@ services:
       - "50051:50051"
     environment:
       - RUST_LOG=info
-    # Without a config listing [[users]] (see sagitta.example.toml), every call but the health check
-    # is refused: mount one at /etc/sagitta/config.toml, where SAGITTA_CONFIG points.
-    # volumes:
-    # - ./config/sagitta.toml:/etc/sagitta/config.toml:ro
-    # Optional: Mount TLS certificates
-    # - ./certs:/certs:ro
+    # The image reads /etc/sagitta/config.toml (SAGITTA_CONFIG). Add a [[users]] entry to
+    # config/sagitta.toml to sign in; until then every call but the health check is refused.
+    volumes:
+      - ./config/sagitta.toml:/etc/sagitta/config.toml:ro
+      # Optional: Mount TLS certificates
+      # - ./certs:/certs:ro
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "50051"]
       interval: 10s

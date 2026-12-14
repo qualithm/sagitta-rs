@@ -247,10 +247,29 @@ impl Credential {
 pub fn check_password_hash(hash: &str) -> std::result::Result<(), String> {
   let parsed =
     argon2::PasswordHash::new(hash).map_err(|e| format!("not a PHC password hash: {e}"))?;
-  if !parsed.algorithm.as_str().starts_with("argon2") {
-    return Err(format!("`{}` is not an Argon2 algorithm", parsed.algorithm));
+  argon2::Algorithm::try_from(parsed.algorithm)
+    .map_err(|_| format!("`{}` is not an Argon2 algorithm", parsed.algorithm))?;
+  if parsed.salt.is_none() || parsed.hash.is_none() {
+    return Err("the hash has no salt or no output".to_string());
   }
+  argon2::Params::try_from(&parsed).map_err(|e| format!("bad Argon2 parameters: {e}"))?;
   Ok(())
+}
+
+/// A hash of a random password with the crate's default costs, checked when no user has the name
+/// given, so an unknown name takes as long to refuse as a wrong password and timing does not tell
+/// which names exist.
+fn dummy_argon2_hash() -> &'static str {
+  use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
+  static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+  HASH.get_or_init(|| {
+    let mut password = [0u8; 16];
+    OsRng.fill_bytes(&mut password);
+    argon2::Argon2::default()
+      .hash_password(&password, &SaltString::generate(&mut OsRng))
+      .map(|hash| hash.to_string())
+      .unwrap_or_default()
+  })
 }
 
 /// The live tokens, oldest first both overall and per user.
@@ -368,7 +387,7 @@ impl InMemoryUserStore {
   }
 
   /// The store behind [`with_insecure_test_users`](Self::with_insecure_test_users), also used by
-  /// `Sagitta` when `enable_test_fixtures` is set.
+  /// `Sagitta` when `enable_test_users` is set.
   pub(crate) fn insecure_test_users() -> Self {
     Self::insecure_test_users_from(env_lookup)
   }
@@ -480,11 +499,17 @@ impl InMemoryUserStore {
 
 impl UserStore for InMemoryUserStore {
   fn authenticate(&self, username: &str, password: &str) -> Option<User> {
-    self
-      .users
-      .get(username)
-      .filter(|(credential, _)| credential.accepts(password))
-      .map(|(_, access)| User::new(username, *access))
+    self.users.get(username).map_or_else(
+      || {
+        let _ = Credential::Argon2(dummy_argon2_hash().to_string()).accepts(password);
+        None
+      },
+      |(credential, access)| {
+        credential
+          .accepts(password)
+          .then(|| User::new(username, *access))
+      },
+    )
   }
 
   fn user_for_token(&self, token: &AuthToken) -> Option<User> {
