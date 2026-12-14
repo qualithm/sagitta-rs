@@ -48,7 +48,9 @@ cp sagitta.example.toml sagitta.toml
 cargo run -p sagitta
 ```
 
-The server listens on `0.0.0.0:50051` by default.
+The server listens on `0.0.0.0:50051` by default. Add a `[[users]]` entry to `sagitta.toml` to sign
+in (see [Users](#users)); for local testing, `enable_test_users = true` with
+`SAGITTA_TEST_ADMIN_PASSWORD` set installs a test admin instead.
 
 ## Usage
 
@@ -93,7 +95,11 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | _(root)_     | `listen_addr`                           | `0.0.0.0:50051` | Server listen address                                                              |
 | _(root)_     | `catalog_name`                          | `default`       | Catalog name for SQL queries                                                       |
 | _(root)_     | `default_schema`                        | `public`        | Default schema name                                                                |
-| _(root)_     | `enable_test_fixtures`                  | `false`         | Load test datasets, plus test users `admin`/`reader` (warns; see below)            |
+| _(root)_     | `enable_test_fixtures`                  | `false`         | Load test datasets; installs no users                                              |
+| _(root)_     | `enable_test_users`                     | `false`         | Install test users `admin`/`reader` (warns; see below); tests and local use only   |
+| `[[users]]`  | `username`                              | —               | A user the server signs in (see below)                                             |
+| `[[users]]`  | `password_hash`                         | —               | The user's Argon2 password hash, PHC string format                                 |
+| `[[users]]`  | `access`                                | `read_only`     | `read_only` or `full_access`                                                       |
 | `[logging]`  | `level`                                 | `info`          | Log level (trace/debug/info/warn/error)                                            |
 | `[logging]`  | `format`                                | `pretty`        | Log format (`pretty` or `json`)                                                    |
 | `[server]`   | `shutdown_timeout_secs`                 | `30`            | Graceful shutdown timeout                                                          |
@@ -115,15 +121,35 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 
 ### Environment variables
 
-| Variable                       | Description                                                                         |
-| ------------------------------ | ----------------------------------------------------------------------------------- |
-| `SAGITTA_CONFIG`               | Path to the TOML config file, which must exist when set (else `./sagitta.toml`)     |
-| `RUST_LOG`                     | Log filter; overrides `[logging] level`                                             |
-| `SAGITTA_TEST_ADMIN_PASSWORD`  | Password of test user `admin` (full access) under `enable_test_fixtures`            |
-| `SAGITTA_TEST_READER_PASSWORD` | Password of test user `reader` (read-only) under `enable_test_fixtures`             |
+| Variable                       | Description                                                                     |
+| ------------------------------ | ------------------------------------------------------------------------------- |
+| `SAGITTA_CONFIG`               | Path to the TOML config file, which must exist when set (else `./sagitta.toml`) |
+| `RUST_LOG`                     | Log filter; overrides `[logging] level`                                         |
+| `SAGITTA_TEST_ADMIN_PASSWORD`  | Password of test user `admin` (full access) under `enable_test_users`           |
+| `SAGITTA_TEST_READER_PASSWORD` | Password of test user `reader` (read-only) under `enable_test_users`            |
 
 A test user whose variable is unset or empty is not installed, and the server warns naming the
 variable. Test users are for tests and local development only; no password is built in.
+
+### Users
+
+The standalone server signs in the users its `[[users]]` tables list, each with an Argon2 hash of
+its password. Hash a password with the `argon2` CLI and a random salt:
+
+```bash
+printf '%s' "$PASSWORD" | argon2 "$(openssl rand -hex 16)" -id -e
+```
+
+```toml
+[[users]]
+username = "ops"
+password_hash = "$argon2id$v=19$m=65536,t=3,p=4$..."
+access = "full_access"
+```
+
+A client signs in with the Flight handshake (HTTP Basic) and uses the bearer token it returns. With
+no `[[users]]` and no `enable_test_users`, every call but the health check is refused. An embedder
+that passes its own `UserStore` to the builder skips both.
 
 ### Error Handling
 

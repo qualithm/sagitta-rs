@@ -205,7 +205,7 @@ pub fn client_cert_common_name(cert: &CertificateDer<'_>) -> Option<String> {
 /// against an identity provider. `Debug` lists usernames and access levels and redacts
 /// passwords and tokens.
 pub struct InMemoryUserStore {
-  users: HashMap<String, (String, AccessLevel)>,
+  users: HashMap<String, (Credential, AccessLevel)>,
   tokens: std::sync::RwLock<Tokens>,
   /// Token time-to-live in seconds. Zero means tokens never expire.
   token_ttl_secs: u64,
@@ -213,6 +213,44 @@ pub struct InMemoryUserStore {
   max_tokens: usize,
   /// Most live tokens one user may hold.
   max_tokens_per_user: usize,
+}
+
+/// How a user's password is checked.
+enum Credential {
+  /// A plaintext password, compared in constant time; for tests and development.
+  Plain(String),
+  /// An Argon2 password hash in PHC string format.
+  Argon2(String),
+}
+
+impl Credential {
+  fn accepts(&self, password: &str) -> bool {
+    match self {
+      Self::Plain(stored) => bool::from(stored.as_bytes().ct_eq(password.as_bytes())),
+      Self::Argon2(hash) => argon2::PasswordHash::new(hash).is_ok_and(|hash| {
+        argon2::PasswordVerifier::verify_password(
+          &argon2::Argon2::default(),
+          password.as_bytes(),
+          &hash,
+        )
+        .is_ok()
+      }),
+    }
+  }
+}
+
+/// Check that `hash` is an Argon2 password hash in PHC string format.
+///
+/// # Errors
+///
+/// Returns a message naming what is wrong with it.
+pub fn check_password_hash(hash: &str) -> std::result::Result<(), String> {
+  let parsed =
+    argon2::PasswordHash::new(hash).map_err(|e| format!("not a PHC password hash: {e}"))?;
+  if !parsed.algorithm.as_str().starts_with("argon2") {
+    return Err(format!("`{}` is not an Argon2 algorithm", parsed.algorithm));
+  }
+  Ok(())
 }
 
 /// The live tokens, oldest first both overall and per user.
@@ -352,11 +390,32 @@ impl InMemoryUserStore {
     self.users.len()
   }
 
-  /// Add a user to the store.
+  /// Add a user to the store with a plaintext password, for tests and development.
   pub fn add_user(&mut self, username: &str, password: &str, access: AccessLevel) {
-    self
-      .users
-      .insert(username.to_string(), (password.to_string(), access));
+    self.users.insert(
+      username.to_string(),
+      (Credential::Plain(password.to_string()), access),
+    );
+  }
+
+  /// Add a user whose password is checked against an Argon2 hash in PHC string format, as
+  /// `argon2 <salt> -id -e` prints it.
+  ///
+  /// # Errors
+  ///
+  /// Returns a message when `password_hash` is not an Argon2 PHC string.
+  pub fn add_user_with_hash(
+    &mut self,
+    username: &str,
+    password_hash: &str,
+    access: AccessLevel,
+  ) -> std::result::Result<(), String> {
+    check_password_hash(password_hash)?;
+    self.users.insert(
+      username.to_string(),
+      (Credential::Argon2(password_hash.to_string()), access),
+    );
+    Ok(())
   }
 
   /// The token TTL, or `None` when tokens never expire.
@@ -424,13 +483,8 @@ impl UserStore for InMemoryUserStore {
     self
       .users
       .get(username)
-      .and_then(|(stored_password, access)| {
-        if bool::from(stored_password.as_bytes().ct_eq(password.as_bytes())) {
-          Some(User::new(username, *access))
-        } else {
-          None
-        }
-      })
+      .filter(|(credential, _)| credential.accepts(password))
+      .map(|(_, access)| User::new(username, *access))
   }
 
   fn user_for_token(&self, token: &AuthToken) -> Option<User> {
