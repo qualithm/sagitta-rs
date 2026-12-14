@@ -178,6 +178,12 @@ pub struct ServerConfig {
   /// (0 for no limit).
   #[serde(default)]
   pub max_decoded_stream_bytes: u64,
+
+  /// The most handshakes that authenticate at once; the rest wait. Each runs the user store's
+  /// password check on the blocking pool. Defaults to one per available CPU; `0` is treated as
+  /// `1`.
+  #[serde(default = "crate::service::default_max_concurrent_authentications")]
+  pub max_concurrent_authentications: usize,
 }
 
 impl Default for ServerConfig {
@@ -189,6 +195,7 @@ impl Default for ServerConfig {
       max_connection_age_secs: default_max_connection_age_secs(),
       max_decompressed_message_bytes: default_max_decompressed_message_bytes(),
       max_decoded_stream_bytes: 0,
+      max_concurrent_authentications: crate::service::default_max_concurrent_authentications(),
     }
   }
 }
