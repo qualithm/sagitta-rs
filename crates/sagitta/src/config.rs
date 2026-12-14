@@ -57,6 +57,11 @@ pub struct Config {
   #[serde(default)]
   pub enable_test_users: bool,
 
+  /// Whether to serve the demo RPCs: DoExchange `exchange/echo` and `exchange/store/...` and the
+  /// `echo` and `error` actions. Off by default; only for examples and tests.
+  #[serde(default)]
+  pub enable_demo_rpcs: bool,
+
   /// The users the server signs in when the builder gives no user store, each with an Argon2
   /// password hash.
   #[serde(default)]
@@ -337,6 +342,7 @@ impl Default for Config {
       default_schema: default_schema_name(),
       enable_test_fixtures: false,
       enable_test_users: false,
+      enable_demo_rpcs: false,
       users: Vec::new(),
       store_options: HashMap::new(),
     }
