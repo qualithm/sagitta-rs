@@ -398,10 +398,43 @@ async fn bind(listener: Option<TcpListener>, addr: SocketAddr) -> io::Result<Tcp
   }
 }
 
-/// The tonic transport for `server`: TCP keepalive, and a connection age after which the server
-/// sends GOAWAY so clients reconnect and spread over replicas behind a per-connection balancer.
+/// The admission limits `transport` applies, with each count of 0 raised to 1 so no setting
+/// leaves a limit unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Admission {
+  max_concurrent_streams: u32,
+  concurrency_limit_per_connection: usize,
+  load_shed: bool,
+  http2_max_pending_accept_reset_streams: Option<usize>,
+  http2_max_local_error_reset_streams: Option<usize>,
+}
+
+impl Admission {
+  fn new(server: &ServerConfig) -> Self {
+    Self {
+      max_concurrent_streams: server.max_concurrent_streams.max(1),
+      concurrency_limit_per_connection: server.max_concurrent_requests_per_connection.max(1),
+      load_shed: server.load_shed,
+      http2_max_pending_accept_reset_streams: Some(
+        server.http2_max_pending_accept_reset_streams.max(1),
+      ),
+      http2_max_local_error_reset_streams: Some(server.http2_max_local_error_reset_streams.max(1)),
+    }
+  }
+}
+
+/// The tonic transport for `server`: TCP keepalive, a connection age after which the server
+/// sends GOAWAY so clients reconnect and spread over replicas behind a per-connection balancer,
+/// and the per-connection admission limits. tonic's own defaults leave streams per connection
+/// uncapped and h2's reset-flood guards off, so every limit is set explicitly.
 fn transport(server: &ServerConfig) -> Server {
-  let mut builder = Server::builder();
+  let admission = Admission::new(server);
+  let mut builder = Server::builder()
+    .max_concurrent_streams(admission.max_concurrent_streams)
+    .concurrency_limit_per_connection(admission.concurrency_limit_per_connection)
+    .load_shed(admission.load_shed)
+    .http2_max_pending_accept_reset_streams(admission.http2_max_pending_accept_reset_streams)
+    .http2_max_local_error_reset_streams(admission.http2_max_local_error_reset_streams);
   if server.tcp_keepalive_secs > 0 {
     builder = builder.tcp_keepalive(Some(Duration::from_secs(server.tcp_keepalive_secs)));
   }
@@ -908,6 +941,206 @@ mod tests {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     healthcheck(&mut client).await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn test_admission_sets_every_limit() {
+    let defaults = Admission::new(&ServerConfig::default());
+    assert_eq!(
+      defaults,
+      Admission {
+        max_concurrent_streams: 200,
+        concurrency_limit_per_connection: 128,
+        load_shed: true,
+        http2_max_pending_accept_reset_streams: Some(20),
+        http2_max_local_error_reset_streams: Some(1024),
+      }
+    );
+
+    let zeroed = Admission::new(&ServerConfig {
+      max_concurrent_streams: 0,
+      max_concurrent_requests_per_connection: 0,
+      http2_max_pending_accept_reset_streams: 0,
+      http2_max_local_error_reset_streams: 0,
+      ..ServerConfig::default()
+    });
+    assert_eq!(zeroed.max_concurrent_streams, 1);
+    assert_eq!(zeroed.concurrency_limit_per_connection, 1);
+    assert_eq!(zeroed.http2_max_pending_accept_reset_streams, Some(1));
+    assert_eq!(zeroed.http2_max_local_error_reset_streams, Some(1));
+  }
+
+  /// A custom action that counts the calls inside it and holds each until `release` gives it a
+  /// permit.
+  struct HeldAction {
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::watch::Sender<usize>,
+    release: Semaphore,
+  }
+
+  impl HeldAction {
+    fn new() -> Arc<Self> {
+      Arc::new(Self {
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        entered: tokio::sync::watch::channel(0).0,
+        release: Semaphore::new(0),
+      })
+    }
+
+    /// Wait until `count` calls have entered the action in all.
+    async fn wait_entered(&self, count: usize) {
+      let mut entered = self.entered.subscribe();
+      tokio::time::timeout(Duration::from_secs(10), entered.wait_for(|n| *n >= count))
+        .await
+        .expect("calls never entered the action")
+        .unwrap();
+    }
+  }
+
+  #[tonic::async_trait]
+  impl CustomAction for HeldAction {
+    fn action_type(&self) -> &str {
+      "held"
+    }
+    fn description(&self) -> &str {
+      "waits for the test to release it"
+    }
+    async fn execute_with_context(
+      &self,
+      _ctx: &crate::InterceptContext,
+      _body: bytes::Bytes,
+    ) -> Result<Vec<bytes::Bytes>, tonic::Status> {
+      use std::sync::atomic::Ordering;
+
+      let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+      self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+      self.entered.send_modify(|n| *n += 1);
+      self.release.acquire().await.unwrap().forget();
+      self.in_flight.fetch_sub(1, Ordering::SeqCst);
+      Ok(vec![bytes::Bytes::from_static(b"done")])
+    }
+  }
+
+  /// Serve `server`'s transport with `action` on an ephemeral port; returns one client connection
+  /// and a token for it.
+  async fn serve_held(
+    server: &ServerConfig,
+    action: Arc<HeldAction>,
+  ) -> (
+    arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+    AuthToken,
+  ) {
+    let password = "admission-test-password";
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", password, AccessLevel::FullAccess);
+    let users = Arc::new(users);
+    let token = users.create_token(&users.authenticate("admin", password).unwrap());
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .user_store(users)
+      .action(action)
+      .build()
+      .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = transport(server).add_service(FlightServiceServer::new(service));
+    tokio::spawn(
+      router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let mut client = flight_client(addr).await;
+    // One round trip first, so the client has the server's SETTINGS and its stream limit;
+    // streams opened before then over the limit are refused rather than held.
+    healthcheck(&mut client).await;
+    (client, token)
+  }
+
+  /// Call the `held` action on `client`, returning its status code.
+  async fn call_held(
+    mut client: arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+    token: AuthToken,
+  ) -> tonic::Code {
+    let mut request = tonic::Request::new(arrow_flight::Action {
+      r#type: "held".to_string(),
+      body: bytes::Bytes::new(),
+    });
+    request
+      .metadata_mut()
+      .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    match client.do_action(request).await {
+      Ok(response) => {
+        let mut stream = response.into_inner();
+        while stream.message().await.unwrap().is_some() {}
+        tonic::Code::Ok
+      }
+      Err(status) => status.code(),
+    }
+  }
+
+  /// Over one connection, a call past the per-connection request limit fails at once with
+  /// RESOURCE_EXHAUSTED, tonic's code for a shed call, while the running call holds its slot, and the connection serves again after.
+  #[tokio::test]
+  async fn test_calls_over_the_request_limit_are_shed() {
+    let server = ServerConfig {
+      max_concurrent_streams: 2,
+      max_concurrent_requests_per_connection: 1,
+      load_shed: true,
+      ..ServerConfig::default()
+    };
+    let action = HeldAction::new();
+    let (client, token) = serve_held(&server, action.clone()).await;
+
+    let first = tokio::spawn(call_held(client.clone(), token.clone()));
+    action.wait_entered(1).await;
+
+    for _ in 0..3 {
+      assert_eq!(
+        call_held(client.clone(), token.clone()).await,
+        tonic::Code::ResourceExhausted
+      );
+    }
+
+    action.release.add_permits(2);
+    assert_eq!(first.await.unwrap(), tonic::Code::Ok);
+    assert_eq!(call_held(client, token).await, tonic::Code::Ok);
+    assert_eq!(
+      action
+        .max_in_flight
+        .load(std::sync::atomic::Ordering::SeqCst),
+      1
+    );
+  }
+
+  /// Over one connection, calls past the stream limit wait for a stream rather than fail: every
+  /// call succeeds, and no more than the limit run at once.
+  #[tokio::test]
+  async fn test_calls_over_the_stream_limit_wait() {
+    use std::sync::atomic::Ordering;
+
+    let server = ServerConfig {
+      max_concurrent_streams: 2,
+      max_concurrent_requests_per_connection: 10,
+      load_shed: true,
+      ..ServerConfig::default()
+    };
+    let action = HeldAction::new();
+    let (client, token) = serve_held(&server, action.clone()).await;
+
+    let calls: Vec<_> = (0..6)
+      .map(|_| tokio::spawn(call_held(client.clone(), token.clone())))
+      .collect();
+    action.wait_entered(2).await;
+    // The other calls are queued behind the stream limit, not refused: none has finished.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*action.entered.borrow(), 2);
+    assert!(calls.iter().all(|call| !call.is_finished()));
+
+    action.release.add_permits(6);
+    for call in calls {
+      assert_eq!(call.await.unwrap(), tonic::Code::Ok);
+    }
+    assert_eq!(*action.entered.borrow(), 6);
+    assert_eq!(action.max_in_flight.load(Ordering::SeqCst), 2);
   }
 
   #[test]
