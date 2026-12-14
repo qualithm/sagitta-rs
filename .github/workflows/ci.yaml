@@ -46,6 +46,7 @@ jobs:
         ${{ (github.event_name == 'schedule' && steps.fresh.outputs.fresh != 'true') ||
         steps.f.outputs.code == 'true' || steps.f.outputs.ci == 'true' }}
       is-main: ${{ steps.tier.outputs.is-main }}
+      deps: ${{ steps.deps.outputs.deps == 'true' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
@@ -71,6 +72,17 @@ jobs:
             # The one file under .github/ that changes what these jobs run.
             ci:
               - '.github/workflows/ci.yaml'
+      # A dependency change must pass the advisory scan before it merges.
+      - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
+        id: deps
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          filters: |
+            deps:
+              - '**/Cargo.toml'
+              - 'Cargo.lock'
+              - 'deny.toml'
+              - '.cargo/**'
       # A scheduled run re-saves main's caches before they go 7 days unread.
       # When every cache on main was read in the last 6 days, none is near
       # eviction, so the scheduled run skips (qualithm/pm#3014). A push to main
@@ -566,13 +578,67 @@ jobs:
           path: target/criterion
           retention-days: 30
 
+  # Blocks a PR or merge group that changes a dependency on an unignored
+  # RustSec advisory or a cargo-deny licence, ban or source finding; the audit
+  # workflow's scheduled runs file what lands anyway.
+  dependency-check:
+    name: Dependency Check
+    needs: changes
+    # Not skipped on a reused tree: a promotion re-scans every dependency change
+    # it carries against today's advisories.
+    if: needs.changes.outputs.deps == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Read advisory ignores from deny.toml
+        id: ignores
+        shell: bash
+        run: |
+          # The same ignore list the audit workflow reads, so the two agree.
+          ids=""
+          if [ -f deny.toml ]; then
+            ids=$(
+              awk '/^\[advisories\]/{a=1;next} /^\[/{a=0} a && /ignore/ && /\[/ {i=1} i {print} i && /\]/ {i=0}' deny.toml \
+                | sed 's/#.*//' | { grep -oE 'RUSTSEC-[0-9]+-[0-9]+' || true; } | sort -u | paste -sd, -
+            )
+          fi
+          echo "advisories=${ids}" >> "$GITHUB_OUTPUT"
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-audit@0.22.2
+      - name: RustSec audit
+        shell: bash
+        env:
+          IGNORES: ${{ steps.ignores.outputs.advisories }}
+        run: |
+          args=()
+          IFS=, read -ra ids <<< "$IGNORES"
+          for id in "${ids[@]}"; do args+=(--ignore "$id"); done
+          cargo audit "${args[@]}"
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1 # v2.0.18
+        with:
+          command-arguments: licenses bans sources
+
   # Runs only when a job failed or was cancelled, and fails then. On a green
   # run it skips, which bills nothing and still satisfies the required check:
   # GitHub reports a job skipped by its `if` as successful (qualithm/pm#3010).
   ci-required:
     name: CI Required
     if: failure() || cancelled()
-    needs: [changes, coverage-upload, build, coverage, doc, benchmark-regression, benchmarks]
+    needs:
+      [
+        changes,
+        coverage-upload,
+        build,
+        coverage,
+        doc,
+        benchmark-regression,
+        benchmarks,
+        dependency-check
+      ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
