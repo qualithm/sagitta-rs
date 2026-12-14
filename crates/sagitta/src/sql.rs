@@ -132,12 +132,34 @@ impl From<SqlError> for tonic::Status {
       SqlError::TransactionNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::SavepointNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::InvalidTransactionAction(msg) => tonic::Status::invalid_argument(msg),
-      SqlError::Internal(msg) => tonic::Status::internal(msg),
-      SqlError::Arrow(e) => tonic::Status::internal(e.to_string()),
-      SqlError::QueryExecution(msg) => tonic::Status::internal(msg),
+      SqlError::Internal(msg) => crate::error::internal_status(msg),
+      SqlError::Arrow(e) => crate::error::internal_status(e),
+      SqlError::QueryExecution(msg) => crate::error::internal_status(msg),
       SqlError::ResourceExhausted(msg) => tonic::Status::resource_exhausted(msg),
       SqlError::Store(e) => tonic::Status::from(e),
     }
+  }
+}
+
+/// A planning failure as the caller's error: a store refusal keeps its status, an unknown table
+/// is not found, and anything else is the statement's fault. Planning reads no stored rows, so
+/// the message quotes only the caller's own statement.
+fn planning_error(e: datafusion::error::DataFusionError) -> SqlError {
+  if let Some(refusal) = store_refusal(&e) {
+    return refusal;
+  }
+  let msg = e.to_string();
+  if msg.contains("not found") && msg.contains("table") {
+    // Extract the table name from a message like "table 'catalog.schema.table' not found".
+    if let Some(start) = msg.find('\'')
+      && let Some(end) = msg[start + 1..].find('\'')
+    {
+      let table_name = &msg[start + 1..start + 1 + end];
+      return SqlError::TableNotFound(table_name.to_string());
+    }
+    SqlError::TableNotFound(msg)
+  } else {
+    SqlError::SyntaxError(msg)
   }
 }
 
@@ -745,7 +767,7 @@ impl SqlEngine {
     ctx
       .sql_with_options(query, read_only_sql_options())
       .await
-      .map_err(|e| SqlError::QueryExecution(e.to_string()))
+      .map_err(planning_error)
   }
 
   /// Parse a CMD descriptor into a Flight SQL command.
@@ -1085,25 +1107,11 @@ impl SqlEngine {
     let ctx = self.statement_context(store).await;
 
     // Use DataFusion to create a logical plan - this handles qualified name resolution
-    let plan = ctx.state().create_logical_plan(query).await.map_err(|e| {
-      if let Some(refusal) = store_refusal(&e) {
-        return refusal;
-      }
-      let msg = e.to_string();
-      // Check if this is a table not found error
-      if msg.contains("not found") && msg.contains("table") {
-        // Extract table name from message like "table 'catalog.schema.table' not found"
-        if let Some(start) = msg.find('\'')
-          && let Some(end) = msg[start + 1..].find('\'')
-        {
-          let table_name = &msg[start + 1..start + 1 + end];
-          return SqlError::TableNotFound(table_name.to_string());
-        }
-        SqlError::TableNotFound(msg)
-      } else {
-        SqlError::SyntaxError(msg)
-      }
-    })?;
+    let plan = ctx
+      .state()
+      .create_logical_plan(query)
+      .await
+      .map_err(planning_error)?;
 
     // Extract table reference and operation from the plan
     match &plan {
@@ -5520,7 +5528,10 @@ mod tests {
     };
 
     let result = engine.execute_statement_query(&cmd).await;
-    assert!(matches!(result, Err(SqlError::QueryExecution(_))));
+    assert!(
+      matches!(result, Err(SqlError::TableNotFound(_))),
+      "{result:?}"
+    );
   }
 
   #[tokio::test]
@@ -6425,7 +6436,10 @@ mod tests {
     };
 
     let result = engine.create_prepared_statement(&request).await;
-    assert!(matches!(result, Err(SqlError::QueryExecution(_))));
+    assert!(
+      matches!(result, Err(SqlError::TableNotFound(_))),
+      "{result:?}"
+    );
   }
 
   #[tokio::test]
