@@ -167,9 +167,11 @@ replacing it.
 
 ### DoPut authorization
 
-A PATH `DoPut` calls `Store::authorize_put` with the caller and path before it reads any record
-batch, so a store that checks per-table write permissions refuses a write without decoding its
-stream. The default allows every write; `Store::ingest_with_context` still runs with the batches.
+A PATH `DoPut` and the demo `exchange/store` mode call `Store::authorize_put` with the caller and
+path before they read any record batch, so a store that checks per-table write permissions refuses a
+write without decoding its stream. The default allows every write; `Store::ingest_with_context`
+still runs with the batches. SQL writes are not covered: they run on the store `Store::for_caller`
+returns.
 
 ### Error Handling
 

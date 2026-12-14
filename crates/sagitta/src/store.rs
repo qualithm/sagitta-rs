@@ -266,9 +266,13 @@ pub trait Store: Send + Sync {
   /// Authorize a write to `path` for the caller described by `ctx`, before
   /// any record batch is read.
   ///
-  /// Flight `DoPut` with a PATH descriptor calls this once the descriptor is
-  /// read and the caller may write at all, so a refused caller never makes
-  /// the server decode or buffer its stream. Return
+  /// Flight `DoPut` with a PATH descriptor calls this on the store itself,
+  /// and the demo `exchange/store` mode on the store [`Self::for_caller`]
+  /// returns, each the same store its ingest then runs on. Both call it once
+  /// the descriptor is read and the caller may write at all, so a refused
+  /// caller never makes the server decode or buffer its stream. SQL writes
+  /// carry no client batches and are not covered: they run on the store
+  /// [`Self::for_caller`] returns, which checks them. Return
   /// [`Error::PermissionDenied`] to refuse; the client receives it as
   /// `PermissionDenied` with the error's message.
   ///

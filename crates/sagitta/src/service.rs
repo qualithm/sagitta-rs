@@ -4153,6 +4153,57 @@ mod tests {
     );
   }
 
+  /// Demo exchange store mode also refuses before reading a batch.
+  #[tokio::test]
+  async fn test_authorize_put_refuses_exchange_store_mode_before_reading() {
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+
+    let mut store = CallerStore::refusing("nobody");
+    store.refused_up_front = Some("writer");
+    let store = Arc::new(store);
+    let service = SagittaService::builder(store.clone())
+      .build()
+      .await
+      .with_demo_rpcs(true);
+
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "x",
+      arrow_schema::DataType::Int64,
+      false,
+    )]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64]))],
+    )
+    .unwrap();
+    let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(FlightDescriptor::new_path(vec![
+        "exchange".to_string(),
+        "store".to_string(),
+        "put".to_string(),
+        "test".to_string(),
+      ])))
+      .build(futures::stream::iter([Ok(batch)]))
+      .try_collect()
+      .await
+      .unwrap();
+    let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = pulled.clone();
+    let stream = futures::stream::iter(flight_data.into_iter().map(Ok)).inspect(move |_| {
+      counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    let err = service
+      .do_exchange_inner(Box::pin(stream), &caller("writer"))
+      .await
+      .expect_err("refused up front");
+
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(pulled.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(store.seen().is_empty(), "ingest never runs");
+  }
+
   #[tokio::test]
   async fn test_do_put_simple() {
     use crate::MemoryStore;
