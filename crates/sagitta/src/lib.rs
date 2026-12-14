@@ -42,7 +42,7 @@ pub use sql::{
   DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL, HandleLimits, SqlError, SqlResult, read_only_sql_options,
   restricted_session_state,
 };
-pub use store::{Dataset, Store};
+pub use store::{Dataset, Store, store_for_caller};
 /// The DER certificate type [`UserStore::user_for_certificate`] takes, re-exported so
 /// implementors need no matching `tonic` dependency.
 pub use tonic::transport::CertificateDer;
