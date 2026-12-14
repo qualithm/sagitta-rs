@@ -40,7 +40,8 @@ pub use ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 pub use memory::MemoryStore;
 pub use server::Sagitta;
 pub use service::{
-  CustomAction, SagittaService, SagittaServiceBuilder, default_max_concurrent_authentications,
+  CustomAction, ExchangeHandler, ExchangeInput, ExchangeOutput, SagittaService,
+  SagittaServiceBuilder, default_max_concurrent_authentications,
 };
 pub use sql::{
   DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,

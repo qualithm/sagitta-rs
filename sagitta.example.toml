@@ -12,6 +12,10 @@ listen_addr = "0.0.0.0:50051"
 # and SAGITTA_TEST_READER_PASSWORD. Logs a warning. Tests and local development only.
 # enable_test_users = false
 
+# Serve the demo RPCs: DoExchange exchange/echo and exchange/store/..., and the echo and error
+# actions. Examples and tests only.
+# enable_demo_rpcs = false
+
 # Logging configuration
 [logging]
 # Log level: "trace", "debug", "info", "warn", "error"
