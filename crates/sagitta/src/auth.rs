@@ -1,7 +1,8 @@
 //! Authentication types and utilities.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,6 +14,15 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 /// Random bytes in each token minted by [`InMemoryUserStore`].
 const TOKEN_BYTES: usize = 32;
+
+/// Default cap on live tokens in an [`InMemoryUserStore`], across every user.
+pub const DEFAULT_MAX_TOKENS: usize = 100_000;
+
+/// Default cap on live tokens one user may hold in an [`InMemoryUserStore`].
+pub const DEFAULT_MAX_TOKENS_PER_USER: usize = 100;
+
+/// Inserts between full sweeps of expired tokens, whatever the TTL.
+const SWEEP_EVERY_INSERTS: usize = 1024;
 
 /// Environment variable holding the password of the insecure test user `admin`.
 pub const TEST_ADMIN_PASSWORD_ENV: &str = "SAGITTA_TEST_ADMIN_PASSWORD";
@@ -151,6 +161,13 @@ pub trait UserStore: Send + Sync {
   /// Create and store a token for an authenticated user.
   fn create_token(&self, user: &User) -> AuthToken;
 
+  /// Revoke a token, so later lookups no longer find it.
+  ///
+  /// The default does nothing, for stores whose tokens can't be revoked.
+  fn revoke_token(&self, token: &AuthToken) {
+    let _ = token;
+  }
+
   /// Look up the user a verified mTLS client certificate belongs to.
   ///
   /// Called with the leaf certificate when a request carries no bearer token; `None` refuses the
@@ -181,13 +198,71 @@ pub fn client_cert_common_name(cert: &CertificateDer<'_>) -> Option<String> {
 ///
 /// Passwords are kept in plaintext and compared in constant time; tokens are 32 random bytes
 /// from the OS CSPRNG, held in memory and lost on restart. Tokens expire after `token_ttl_secs`
-/// seconds (default 3600). For production, implement [`UserStore`] against an identity provider.
-/// `Debug` lists usernames and access levels and redacts passwords and tokens.
+/// seconds (default 3600). At most [`DEFAULT_MAX_TOKENS`] tokens live at once, and at most
+/// [`DEFAULT_MAX_TOKENS_PER_USER`] per user; minting past either cap evicts the oldest token
+/// first ([`with_token_limits`](Self::with_token_limits) changes both). A lookup takes only a
+/// read lock; expired tokens are swept while minting. For production, implement [`UserStore`]
+/// against an identity provider. `Debug` lists usernames and access levels and redacts
+/// passwords and tokens.
 pub struct InMemoryUserStore {
   users: HashMap<String, (String, AccessLevel)>,
-  tokens: std::sync::RwLock<HashMap<AuthToken, (User, std::time::Instant)>>,
+  tokens: std::sync::RwLock<Tokens>,
   /// Token time-to-live in seconds. Zero means tokens never expire.
   token_ttl_secs: u64,
+  /// Most live tokens across every user.
+  max_tokens: usize,
+  /// Most live tokens one user may hold.
+  max_tokens_per_user: usize,
+}
+
+/// The live tokens, oldest first both overall and per user.
+#[derive(Default)]
+struct Tokens {
+  by_token: HashMap<AuthToken, (User, Instant)>,
+  /// Every token in minting order; may still name tokens already removed.
+  order: VecDeque<AuthToken>,
+  /// Each user's live tokens in minting order.
+  by_user: HashMap<String, VecDeque<AuthToken>>,
+  inserts_since_sweep: usize,
+  last_sweep: Option<Instant>,
+}
+
+impl Tokens {
+  fn len(&self) -> usize {
+    self.by_token.len()
+  }
+
+  /// Remove `token`, returning whether it was live.
+  fn remove(&mut self, token: &AuthToken) -> bool {
+    let Some((user, _)) = self.by_token.remove(token) else {
+      return false;
+    };
+    if let Some(tokens) = self.by_user.get_mut(&user.username) {
+      tokens.retain(|t| t != token);
+      if tokens.is_empty() {
+        self.by_user.remove(&user.username);
+      }
+    }
+    true
+  }
+
+  /// Remove every token at least `ttl` old and drop removed tokens from the minting order.
+  fn sweep(&mut self, ttl: Option<Duration>, now: Instant) {
+    if let Some(ttl) = ttl {
+      self
+        .by_token
+        .retain(|_, (_, created_at)| now.duration_since(*created_at) < ttl);
+      let live = &self.by_token;
+      self.by_user.retain(|_, tokens| {
+        tokens.retain(|t| live.contains_key(t));
+        !tokens.is_empty()
+      });
+    }
+    let live = &self.by_token;
+    self.order.retain(|t| live.contains_key(t));
+    self.inserts_since_sweep = 0;
+    self.last_sweep = Some(now);
+  }
 }
 
 impl std::fmt::Debug for InMemoryUserStore {
@@ -203,6 +278,8 @@ impl std::fmt::Debug for InMemoryUserStore {
       .field("users", &users)
       .field("token_count", &token_count)
       .field("token_ttl_secs", &self.token_ttl_secs)
+      .field("max_tokens", &self.max_tokens)
+      .field("max_tokens_per_user", &self.max_tokens_per_user)
       .finish()
   }
 }
@@ -216,11 +293,7 @@ impl Default for InMemoryUserStore {
 impl InMemoryUserStore {
   /// Create a new empty user store with a 1-hour token TTL.
   pub fn new() -> Self {
-    Self {
-      users: HashMap::new(),
-      tokens: std::sync::RwLock::new(HashMap::new()),
-      token_ttl_secs: 3600,
-    }
+    Self::with_token_ttl(3600)
   }
 
   /// Create a new empty user store with a custom token TTL.
@@ -229,9 +302,20 @@ impl InMemoryUserStore {
   pub fn with_token_ttl(token_ttl_secs: u64) -> Self {
     Self {
       users: HashMap::new(),
-      tokens: std::sync::RwLock::new(HashMap::new()),
+      tokens: std::sync::RwLock::new(Tokens::default()),
       token_ttl_secs,
+      max_tokens: DEFAULT_MAX_TOKENS,
+      max_tokens_per_user: DEFAULT_MAX_TOKENS_PER_USER,
     }
+  }
+
+  /// Set the most live tokens across every user and per user; each is at least 1. Minting past
+  /// either evicts the oldest token it covers.
+  #[must_use]
+  pub fn with_token_limits(mut self, max_tokens: usize, max_tokens_per_user: usize) -> Self {
+    self.max_tokens = max_tokens.max(1);
+    self.max_tokens_per_user = max_tokens_per_user.max(1);
+    self
   }
 
   /// Create a user store holding the insecure test users `admin` (full access) and `reader`
@@ -275,15 +359,22 @@ impl InMemoryUserStore {
       .insert(username.to_string(), (password.to_string(), access));
   }
 
-  /// Remove expired tokens from the store.
-  fn evict_expired(&self) {
-    if self.token_ttl_secs == 0 {
-      return;
+  /// The token TTL, or `None` when tokens never expire.
+  fn ttl(&self) -> Option<Duration> {
+    (self.token_ttl_secs > 0).then(|| Duration::from_secs(self.token_ttl_secs))
+  }
+
+  /// Whether a full sweep is due: every [`SWEEP_EVERY_INSERTS`] mints, or once a tenth of the
+  /// TTL has passed since the last one.
+  fn sweep_due(&self, tokens: &Tokens, now: Instant) -> bool {
+    if tokens.inserts_since_sweep >= SWEEP_EVERY_INSERTS {
+      return true;
     }
-    let now = std::time::Instant::now();
-    let ttl = std::time::Duration::from_secs(self.token_ttl_secs);
-    let mut tokens = self.tokens.write().unwrap();
-    tokens.retain(|_, (_, created_at)| now.duration_since(*created_at) < ttl);
+    match (self.ttl(), tokens.last_sweep) {
+      (Some(ttl), Some(last)) => now.duration_since(last) >= ttl / 10,
+      (Some(_), None) => true,
+      (None, _) => false,
+    }
   }
 
   /// Generate and store a token for a user.
@@ -298,8 +389,31 @@ impl InMemoryUserStore {
     OsRng.fill_bytes(&mut bytes);
     let token = AuthToken::new(URL_SAFE_NO_PAD.encode(bytes));
 
+    let now = Instant::now();
     let mut tokens = self.tokens.write().unwrap();
-    tokens.insert(token.clone(), (user.clone(), std::time::Instant::now()));
+    if self.sweep_due(&tokens, now) {
+      tokens.sweep(self.ttl(), now);
+    }
+    tokens.inserts_since_sweep += 1;
+    tokens.by_token.insert(token.clone(), (user.clone(), now));
+    tokens.order.push_back(token.clone());
+    let Tokens {
+      by_token, by_user, ..
+    } = &mut *tokens;
+    let mine = by_user.entry(user.username.clone()).or_default();
+    mine.push_back(token.clone());
+    while mine.len() > self.max_tokens_per_user {
+      let Some(oldest) = mine.pop_front() else {
+        break;
+      };
+      by_token.remove(&oldest);
+    }
+    while tokens.len() > self.max_tokens {
+      let Some(oldest) = tokens.order.pop_front() else {
+        break;
+      };
+      tokens.remove(&oldest);
+    }
 
     token
   }
@@ -320,24 +434,21 @@ impl UserStore for InMemoryUserStore {
   }
 
   fn user_for_token(&self, token: &AuthToken) -> Option<User> {
-    self.evict_expired();
+    // A read lock only: expired tokens are swept while minting, so a lookup checks expiry itself.
     let tokens = self.tokens.read().unwrap();
-    if self.token_ttl_secs == 0 {
-      tokens.get(token).map(|(user, _)| user.clone())
-    } else {
-      let ttl = std::time::Duration::from_secs(self.token_ttl_secs);
-      tokens.get(token).and_then(|(user, created_at)| {
-        if std::time::Instant::now().duration_since(*created_at) < ttl {
-          Some(user.clone())
-        } else {
-          None
-        }
-      })
+    let (user, created_at) = tokens.by_token.get(token)?;
+    match self.ttl() {
+      Some(ttl) if Instant::now().duration_since(*created_at) >= ttl => None,
+      _ => Some(user.clone()),
     }
   }
 
   fn create_token(&self, user: &User) -> AuthToken {
     InMemoryUserStore::create_token(self, user)
+  }
+
+  fn revoke_token(&self, token: &AuthToken) {
+    self.tokens.write().unwrap().remove(token);
   }
 }
 
@@ -353,11 +464,142 @@ impl UserStore for Arc<InMemoryUserStore> {
   fn create_token(&self, user: &User) -> AuthToken {
     self.as_ref().create_token(user)
   }
+
+  fn revoke_token(&self, token: &AuthToken) {
+    self.as_ref().revoke_token(token);
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn alice() -> User {
+    User::new("alice", AccessLevel::FullAccess)
+  }
+
+  #[test]
+  fn test_token_map_keeps_at_most_the_total_cap_evicting_the_oldest() {
+    let store = InMemoryUserStore::new().with_token_limits(5, 100);
+    let tokens: Vec<AuthToken> = (0..15)
+      .map(|i| store.create_token(&User::new(format!("user{i}"), AccessLevel::ReadOnly)))
+      .collect();
+    assert_eq!(store.tokens.read().unwrap().len(), 5);
+    for (i, token) in tokens.iter().enumerate() {
+      assert_eq!(store.user_for_token(token).is_some(), i >= 10, "token {i}");
+    }
+  }
+
+  #[test]
+  fn test_per_user_cap_keeps_the_newest_and_spares_other_users() {
+    let store = InMemoryUserStore::new().with_token_limits(100, 3);
+    let bob = store.create_token(&User::new("bob", AccessLevel::ReadOnly));
+    let mine: Vec<AuthToken> = (0..5).map(|_| store.create_token(&alice())).collect();
+    for (i, token) in mine.iter().enumerate() {
+      assert_eq!(store.user_for_token(token).is_some(), i >= 2, "token {i}");
+    }
+    assert!(store.user_for_token(&bob).is_some());
+    assert_eq!(store.tokens.read().unwrap().len(), 4);
+  }
+
+  #[test]
+  fn test_lookup_takes_no_write_lock() {
+    let store = Arc::new(InMemoryUserStore::new());
+    let token = store.create_token(&alice());
+    let (held, hold) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let holder = {
+      let store = store.clone();
+      std::thread::spawn(move || {
+        let _guard = store.tokens.read().unwrap();
+        held.send(()).unwrap();
+        wait.recv().unwrap();
+      })
+    };
+    hold.recv().unwrap();
+    // A write lock here would wait for the reader on the other thread forever.
+    let (found, done) = std::sync::mpsc::channel();
+    let lookup = {
+      let store = store.clone();
+      std::thread::spawn(move || {
+        found
+          .send(store.user_for_token(&token).map(|u| u.username))
+          .unwrap();
+      })
+    };
+    let user = done
+      .recv_timeout(Duration::from_secs(5))
+      .expect("lookup blocked behind a reader");
+    assert_eq!(user.as_deref(), Some("alice"));
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    lookup.join().unwrap();
+  }
+
+  #[test]
+  fn test_expired_token_is_refused_before_any_sweep() {
+    let store = InMemoryUserStore::with_token_ttl(1);
+    let token = store.create_token(&alice());
+    store
+      .tokens
+      .write()
+      .unwrap()
+      .by_token
+      .get_mut(&token)
+      .unwrap()
+      .1 = Instant::now() - Duration::from_secs(2);
+    assert!(store.user_for_token(&token).is_none());
+    assert_eq!(store.tokens.read().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn test_minting_sweeps_expired_tokens() {
+    let store = InMemoryUserStore::with_token_ttl(10);
+    let old = store.create_token(&alice());
+    {
+      let mut tokens = store.tokens.write().unwrap();
+      tokens.by_token.get_mut(&old).unwrap().1 = Instant::now() - Duration::from_secs(20);
+      tokens.last_sweep = Some(Instant::now() - Duration::from_secs(5));
+    }
+    let fresh = store.create_token(&alice());
+    let tokens = store.tokens.read().unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert!(tokens.by_token.contains_key(&fresh));
+    assert_eq!(tokens.order.len(), 1);
+    assert_eq!(tokens.by_user["alice"].len(), 1);
+  }
+
+  #[test]
+  fn test_revoke_token_ends_it() {
+    let store = Arc::new(InMemoryUserStore::new());
+    let token = UserStore::create_token(&store, &alice());
+    store.revoke_token(&token);
+    assert!(store.user_for_token(&token).is_none());
+    assert!(!store.tokens.read().unwrap().by_user.contains_key("alice"));
+    // The default does nothing.
+    struct Fixed;
+    impl UserStore for Fixed {
+      fn authenticate(&self, _: &str, _: &str) -> Option<User> {
+        None
+      }
+      fn user_for_token(&self, _: &AuthToken) -> Option<User> {
+        Some(alice())
+      }
+      fn create_token(&self, _: &User) -> AuthToken {
+        AuthToken::new("t")
+      }
+    }
+    Fixed.revoke_token(&AuthToken::new("t"));
+    assert!(Fixed.user_for_token(&AuthToken::new("t")).is_some());
+  }
+
+  #[test]
+  fn test_token_limits_are_at_least_one() {
+    let store = InMemoryUserStore::new().with_token_limits(0, 0);
+    let token = store.create_token(&alice());
+    assert!(store.user_for_token(&token).is_some());
+    assert!(format!("{store:?}").contains("max_tokens: 1"));
+  }
 
   #[test]
   fn test_client_cert_common_name() {
