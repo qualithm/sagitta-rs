@@ -38,6 +38,34 @@ pub struct Dataset {
 /// or other backends.
 #[async_trait]
 pub trait Store: Send + Sync {
+  /// The store a request from this caller reads and writes through: the
+  /// authorization seam for every RPC and statement that touches stored data.
+  ///
+  /// The server calls this once per request with the authenticated caller
+  /// (`ctx.principal` is the username) and uses the store it returns for
+  /// `ListFlights`, `GetFlightInfo`, `PollFlightInfo`, `GetSchema`, `DoGet`
+  /// with a path ticket and `DoExchange` store mode. The SQL engine calls it
+  /// once per update statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, upserts,
+  /// `CREATE TABLE`, `CREATE TABLE AS`, `ALTER TABLE` and `DROP TABLE`) and runs
+  /// the statement's reads and writes against it. A backend that authorizes per
+  /// table returns a store that lists only what the caller may see and refuses
+  /// the rest with [`Error::PermissionDenied`].
+  ///
+  /// `DoPut` writes go through [`Self::ingest_with_context`] instead.
+  ///
+  /// SQL transactions begin, commit and roll back on this store, not the one
+  /// returned, so a returned store must share this store's transaction state.
+  ///
+  /// The default returns `None`, meaning this store, unchanged.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the caller may use no store at all.
+  async fn for_caller(&self, ctx: &InterceptContext) -> Result<Option<Arc<dyn Store>>> {
+    let _ = ctx;
+    Ok(None)
+  }
+
   /// List all available datasets, optionally filtered by schema name.
   ///
   /// When `schema_filter` is `Some`, only datasets whose path starts with
@@ -246,7 +274,8 @@ pub trait Store: Send + Sync {
   /// as `PermissionDenied` with the error's message.
   ///
   /// The default implementation ignores `ctx` and calls [`Self::ingest`].
-  /// Backends that check per-table permissions override this method.
+  /// Backends that check per-table permissions override this method; every
+  /// other RPC and SQL statement reaches the store [`Self::for_caller`] returns.
   ///
   /// # Errors
   ///
@@ -385,6 +414,24 @@ pub trait Store: Send + Sync {
   async fn rollback_transaction(&self, _id: &Bytes) -> Result<()> {
     Ok(())
   }
+}
+
+/// The store `ctx`'s caller uses: what [`Store::for_caller`] returns, or
+/// `store` itself when it returns `None`.
+///
+/// # Errors
+///
+/// Returns the error [`Store::for_caller`] returns.
+pub async fn store_for_caller(
+  store: &Arc<dyn Store>,
+  ctx: &InterceptContext,
+) -> Result<Arc<dyn Store>> {
+  Ok(
+    store
+      .for_caller(ctx)
+      .await?
+      .unwrap_or_else(|| store.clone()),
+  )
 }
 
 #[cfg(test)]
