@@ -466,7 +466,8 @@ impl SagittaService {
     self
   }
 
-  /// Set the decode limits for the Arrow IPC that DoPut, DoExchange and parameter streams send.
+  /// Set the decode limits for the Arrow IPC that DoPut, the demo DoExchange modes and parameter
+  /// streams send. An [`ExchangeHandler`] receives raw messages and applies its own limits.
   /// Returns `self` for chaining.
   #[must_use]
   pub fn with_ipc_limits(mut self, limits: IpcLimits) -> Self {
@@ -906,6 +907,11 @@ impl SagittaService {
         let schema = schema
           .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
+        if batches.is_empty() {
+          return Err(Status::invalid_argument(
+            "store exchange contained a schema but no record batches",
+          ));
+        }
         let total_records: usize = batches.iter().map(|b| b.num_rows()).sum();
 
         // Through ingest_with_context, so the store checks the caller as it does for DoPut.
@@ -1625,12 +1631,11 @@ impl FlightServiceTrait for SagittaService {
     let ctx = Self::intercept_context(&user);
     let mut stream = request.into_inner();
 
-    // The first message's descriptor picks the handler.
+    // The first message's descriptor picks the handler. A transport error keeps its own code.
     let first = stream
       .next()
       .await
-      .ok_or_else(|| Status::invalid_argument("empty do_exchange stream"))?
-      .map_err(|e| Status::invalid_argument(format!("failed to read first message: {e}")))?;
+      .ok_or_else(|| Status::invalid_argument("empty do_exchange stream"))??;
     let descriptor = first
       .flight_descriptor
       .clone()
@@ -1645,7 +1650,9 @@ impl FlightServiceTrait for SagittaService {
       if handler.requires_write() && !user.can_write() {
         return Err(Status::permission_denied("write access required"));
       }
-      let output = handler.exchange(&ctx, descriptor, input).await?;
+      let output =
+        crate::rpc_metrics::measure("do_exchange", handler.exchange(&ctx, descriptor, input))
+          .await?;
       return Ok(Response::new(output));
     }
 
@@ -3515,6 +3522,124 @@ mod tests {
     );
     drop(sender);
     assert!(replies.next().await.is_none());
+  }
+
+  /// A handler that reads only, served to a read-only caller.
+  struct ReadOnlyReply;
+
+  #[tonic::async_trait]
+  impl ExchangeHandler for ReadOnlyReply {
+    fn path(&self) -> &str {
+      "lookup"
+    }
+
+    fn requires_write(&self) -> bool {
+      false
+    }
+
+    async fn exchange(
+      &self,
+      _ctx: &InterceptContext,
+      _descriptor: FlightDescriptor,
+      _input: ExchangeInput,
+    ) -> Result<ExchangeOutput, Status> {
+      Ok(Box::pin(futures::stream::once(async {
+        Ok(FlightData::default())
+      })))
+    }
+  }
+
+  /// A reader's service, with both handlers registered and the demo RPCs on.
+  async fn reader_service() -> (SagittaService, crate::AuthToken) {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("reader", &password, AccessLevel::ReadOnly);
+    let reader = users.authenticate("reader", &password).unwrap();
+    let token = users.create_token(&reader);
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users))
+        .await
+        .with_demo_rpcs(true)
+        .register_exchange_handler(Arc::new(ReadOnlyReply))
+        .register_exchange_handler(Arc::new(ReplyFirst {
+          seen: std::sync::Mutex::new(None),
+        }));
+    (service, token)
+  }
+
+  fn route_message(path: &[&str]) -> FlightData {
+    FlightData {
+      flight_descriptor: Some(FlightDescriptor::new_path(
+        path.iter().map(|s| (*s).to_string()).collect(),
+      )),
+      ..FlightData::default()
+    }
+  }
+
+  #[tokio::test]
+  async fn test_exchange_routes_by_handler_access_and_refuses_unknown_routes() {
+    let (service, token) = reader_service().await;
+    let mut client = loopback_client(service).await;
+    let send = |path: &'static [&'static str]| {
+      token_request(futures::stream::iter(vec![route_message(path)]), &token)
+    };
+
+    // A read-only handler serves the reader.
+    let replies: Vec<_> = client
+      .do_exchange(send(&["lookup"]))
+      .await
+      .expect("a read-only handler serves a reader")
+      .into_inner()
+      .collect()
+      .await;
+    assert_eq!(replies.len(), 1);
+
+    // The demo modes still need write access.
+    let err = client
+      .do_exchange(send(&["exchange", "echo"]))
+      .await
+      .expect_err("reader on the demo exchange");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // A route no handler serves is unimplemented, even with handlers registered.
+    let err = client
+      .do_exchange(send(&["nowhere"]))
+      .await
+      .expect_err("unknown route");
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+  }
+
+  #[tokio::test]
+  async fn test_demo_store_exchange_refuses_a_stream_with_no_batches() {
+    let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+      .build()
+      .await;
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "x",
+      arrow_schema::DataType::Int64,
+      false,
+    )]));
+    let descriptor = FlightDescriptor::new_path(
+      ["exchange", "store", "t", "empty"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect(),
+    );
+    let messages: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(descriptor))
+      .build(futures::stream::empty())
+      .map(|r| r.unwrap())
+      .collect()
+      .await;
+    let err = service
+      .do_exchange_inner(
+        futures::stream::iter(messages.into_iter().map(Ok)),
+        &InterceptContext::default(),
+      )
+      .await
+      .expect_err("no batches");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
   }
 
   /// Read-only callers are refused a handler that requires write.

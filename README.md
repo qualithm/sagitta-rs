@@ -161,8 +161,9 @@ DoExchange dispatches on the first segment of the request's PATH descriptor to a
 registered with `exchange_handler` on the builder. The handler receives the caller and the client's
 message stream, and streams its replies back as it produces them. With no matching handler,
 DoExchange returns `UNIMPLEMENTED`. The `exchange/echo` and `exchange/store/...` demo modes and the
-`echo` and `error` actions run only with `enable_demo_rpcs = true`; demo store mode writes through
-`Store::ingest_with_context` with the caller.
+`echo` and `error` actions run only with `enable_demo_rpcs = true`. Demo store mode writes through
+`Store::ingest_with_context` with the caller, so it appends to an existing table rather than
+replacing it.
 
 ### Error Handling
 
