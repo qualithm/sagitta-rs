@@ -46,10 +46,21 @@ pub struct Config {
   #[serde(default = "default_schema_name")]
   pub default_schema: String,
 
-  /// Whether to load test fixtures on startup. Without a user store from the builder, this also
-  /// installs the users `admin` and `reader`, whose passwords are public, and logs a warning.
+  /// Whether to load the test datasets on startup. Installs no users.
   #[serde(default)]
   pub enable_test_fixtures: bool,
+
+  /// Whether to install the insecure test users `admin` (full access) and `reader` (read-only),
+  /// with passwords from `SAGITTA_TEST_ADMIN_PASSWORD` and `SAGITTA_TEST_READER_PASSWORD`, when
+  /// the builder gives no user store. Logs a warning at startup. Only for tests and local
+  /// development.
+  #[serde(default)]
+  pub enable_test_users: bool,
+
+  /// The users the server signs in when the builder gives no user store, each with an Argon2
+  /// password hash.
+  #[serde(default)]
+  pub users: Vec<UserConfig>,
 
   /// Arbitrary key-value options forwarded to the storage backend.
   ///
@@ -274,6 +285,39 @@ fn default_schema_name() -> String {
   "public".to_string()
 }
 
+/// A user the standalone server signs in, from a `[[users]]` table.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+  /// The username.
+  pub username: String,
+  /// The password's Argon2 hash in PHC string format, such as `argon2 <salt> -id -e` prints.
+  pub password_hash: String,
+  /// What the user may do; read-only unless set.
+  #[serde(default)]
+  pub access: UserAccess,
+}
+
+/// A configured user's access level.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UserAccess {
+  /// Reads only.
+  #[default]
+  ReadOnly,
+  /// Reads and writes.
+  FullAccess,
+}
+
+impl From<UserAccess> for crate::AccessLevel {
+  fn from(access: UserAccess) -> Self {
+    match access {
+      UserAccess::ReadOnly => Self::ReadOnly,
+      UserAccess::FullAccess => Self::FullAccess,
+    }
+  }
+}
+
 impl Default for Config {
   fn default() -> Self {
     Self {
@@ -285,6 +329,8 @@ impl Default for Config {
       catalog_name: default_catalog_name(),
       default_schema: default_schema_name(),
       enable_test_fixtures: false,
+      enable_test_users: false,
+      users: Vec::new(),
       store_options: HashMap::new(),
     }
   }
@@ -361,8 +407,10 @@ impl Config {
   /// # Errors
   ///
   /// Returns an error if `listen_addr` is not a socket address, `logging.format` is neither
-  /// `json` nor `pretty`, `logging.level` is not a valid filter, or
-  /// `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0.
+  /// `json` nor `pretty`, `logging.level` is not a valid filter,
+  /// `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0, or a `[[users]]`
+  /// entry has an empty or repeated username or a password hash that is not a usable Argon2 PHC
+  /// string.
   pub fn validate(&self) -> anyhow::Result<()> {
     if let Err(e) = self.listen_addr.parse::<SocketAddr>() {
       anyhow::bail!(
@@ -382,6 +430,18 @@ impl Config {
         self.logging.level
       );
     }
+    let mut usernames = std::collections::HashSet::new();
+    for user in &self.users {
+      if user.username.is_empty() {
+        anyhow::bail!("users: a user has an empty username");
+      }
+      if !usernames.insert(user.username.as_str()) {
+        anyhow::bail!("users: `{}` is listed twice", user.username);
+      }
+      if let Err(e) = crate::auth::check_password_hash(&user.password_hash) {
+        anyhow::bail!("users: `{}` has a bad password_hash: {e}", user.username);
+      }
+    }
     if let Some(tls) = &self.tls {
       if tls.tls_handshake_timeout_ms == 0 {
         anyhow::bail!("tls.tls_handshake_timeout_ms must be greater than 0");
@@ -397,6 +457,56 @@ impl Config {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn test_shipped_configs_parse_and_validate() {
+    for (name, text) in [
+      (
+        "sagitta.example.toml",
+        include_str!("../../../sagitta.example.toml"),
+      ),
+      (
+        "docker/config/sagitta.toml",
+        include_str!("../../../docker/config/sagitta.toml"),
+      ),
+    ] {
+      let config: Config = toml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+      config.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+      assert!(config.users.is_empty(), "{name}");
+    }
+  }
+
+  #[test]
+  fn test_validate_refuses_bad_users() {
+    let user = |username: &str, password_hash: &str| UserConfig {
+      username: username.to_string(),
+      password_hash: password_hash.to_string(),
+      access: UserAccess::ReadOnly,
+    };
+    let hash =
+      "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$2fOVMTVVwAbUr2KlVkw5wYXXU4nc3sTXl3w2Q3dtaQc";
+    let with = |users: Vec<UserConfig>| Config {
+      users,
+      ..Config::default()
+    };
+    with(vec![user("ops", hash)]).validate().unwrap();
+    for (users, message) in [
+      (vec![user("", hash)], "empty username"),
+      (vec![user("ops", hash), user("ops", hash)], "listed twice"),
+      (vec![user("ops", "plaintext")], "bad password_hash"),
+      (
+        vec![user("ops", "$pbkdf2-sha256$i=1000$c29tZXNhbHQ$AAAA")],
+        "bad password_hash",
+      ),
+      (
+        vec![user("ops", "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ")],
+        "no salt or no output",
+      ),
+    ] {
+      let err = with(users).validate().unwrap_err().to_string();
+      assert!(err.contains(message), "{err}");
+    }
+  }
 
   #[test]
   fn test_session_limits_default_and_parse() {
