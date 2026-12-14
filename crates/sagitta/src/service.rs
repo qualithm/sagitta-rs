@@ -643,6 +643,14 @@ impl SagittaService {
     }
   }
 
+  /// The store `ctx`'s caller reads and writes through ([`Store::for_caller`]).
+  #[allow(clippy::result_large_err)]
+  async fn caller_store(&self, ctx: &InterceptContext) -> Result<Arc<dyn Store>, Status> {
+    crate::store::store_for_caller(&self.store, ctx)
+      .await
+      .map_err(Status::from)
+  }
+
   /// Convert a stored dataset to a FlightInfo.
   #[allow(clippy::result_large_err)]
   fn dataset_to_info(&self, stored: Dataset) -> Result<FlightInfo, Status> {
@@ -677,15 +685,23 @@ impl SagittaService {
   ///   (`exchange/store/<segment1>/<segment2>/...`). Returns a single-row
   ///   batch with a `rows_written: i64` column.
   #[allow(clippy::result_large_err)]
-  async fn do_exchange_inner<S>(&self, stream: S) -> Result<Vec<FlightData>, Status>
+  async fn do_exchange_inner<S>(
+    &self,
+    stream: S,
+    ctx: &InterceptContext,
+  ) -> Result<Vec<FlightData>, Status>
   where
     S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
   {
-    crate::rpc_metrics::measure("do_exchange", self.do_exchange_impl(stream)).await
+    crate::rpc_metrics::measure("do_exchange", self.do_exchange_impl(stream, ctx)).await
   }
 
   #[allow(clippy::result_large_err)]
-  async fn do_exchange_impl<S>(&self, mut stream: S) -> Result<Vec<FlightData>, Status>
+  async fn do_exchange_impl<S>(
+    &self,
+    mut stream: S,
+    ctx: &InterceptContext,
+  ) -> Result<Vec<FlightData>, Status>
   where
     S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
   {
@@ -809,7 +825,8 @@ impl SagittaService {
         let total_records: usize = batches.iter().map(|b| b.num_rows()).sum();
 
         self
-          .store
+          .caller_store(ctx)
+          .await?
           .put(data_path.clone(), schema.clone(), batches)
           .await
           .map_err(Status::from)?;
@@ -1277,8 +1294,9 @@ impl SagittaService {
       TicketKind::Path(path) => {
         let path = DataPath::try_new(path.segments)?;
         debug!(path = %path, "do_get: path");
-        let schema = self.store.get_schema(&path).await.map_err(Status::from)?;
-        let batches = self.store.get_batches(&path).await.map_err(Status::from)?;
+        let store = self.caller_store(ctx).await?;
+        let schema = store.get_schema(&path).await.map_err(Status::from)?;
+        let batches = store.get_batches(&path).await.map_err(Status::from)?;
         let batches = batches.map_err(|e| FlightError::ExternalError(Box::new(e)));
         (schema, Box::pin(batches))
       }
@@ -1325,40 +1343,30 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Criteria>,
   ) -> Result<Response<Self::ListFlightsStream>, Status> {
-    self.authenticate_request(&request)?;
+    let user = self.authenticate_request(&request)?;
     let criteria = request.into_inner();
     debug!(expression_len = criteria.expression.len(), "list_flights");
 
-    // Get all datasets from store
-    let stored_datasets = self
-      .store
+    // The criteria expression is a substring of the dataset path.
+    let filter = std::str::from_utf8(&criteria.expression)
+      .map_err(|_| Status::invalid_argument("criteria expression is not valid UTF-8"))?
+      .trim();
+
+    // Get the datasets the caller may see
+    let store = self.caller_store(&Self::intercept_context(&user)).await?;
+    let stored_datasets = store
       .list(None)
       .await
       .map_err(|e| Status::internal(format!("failed to list datasets: {e}")))?;
 
-    // Apply criteria filter if expression is provided
-    let filtered_datasets = if criteria.expression.is_empty() {
+    let filtered_datasets: Vec<Dataset> = if filter.is_empty() {
       stored_datasets
     } else {
-      // Parse filter expression as UTF-8 string (path prefix pattern)
-      match std::str::from_utf8(&criteria.expression) {
-        Ok(filter) => {
-          let filter = filter.trim();
-          debug!(filter = %filter, "applying criteria filter");
-          stored_datasets
-            .into_iter()
-            .filter(|f| {
-              let path_str = f.path.to_string();
-              path_str.starts_with(filter) || path_str.contains(filter)
-            })
-            .collect()
-        }
-        Err(_) => {
-          // Invalid UTF-8, return all datasets
-          warn!("criteria expression is not valid UTF-8, ignoring filter");
-          stored_datasets
-        }
-      }
+      debug!(filter = %filter, "applying criteria filter");
+      stored_datasets
+        .into_iter()
+        .filter(|f| f.path.to_string().contains(filter))
+        .collect()
     };
 
     // Convert to FlightInfo
@@ -1395,8 +1403,9 @@ impl FlightServiceTrait for SagittaService {
 
       debug!(path = %path, "get_flight_info");
 
-      // Look up dataset in store
-      let stored = self.store.get(&path).await.map_err(Status::from)?;
+      // Look up dataset in the caller's store
+      let store = self.caller_store(&Self::intercept_context(&user)).await?;
+      let stored = store.get(&path).await.map_err(Status::from)?;
 
       let info = self.dataset_to_info(stored)?;
 
@@ -1431,7 +1440,8 @@ impl FlightServiceTrait for SagittaService {
 
       debug!(path = %path, "poll_flight_info");
 
-      let stored = self.store.get(&path).await.map_err(Status::from)?;
+      let store = self.caller_store(&Self::intercept_context(&user)).await?;
+      let stored = store.get(&path).await.map_err(Status::from)?;
       self.dataset_to_info(stored)?
     };
 
@@ -1451,7 +1461,7 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<FlightDescriptor>,
   ) -> Result<Response<SchemaResult>, Status> {
-    self.authenticate_request(&request)?;
+    let user = self.authenticate_request(&request)?;
     let descriptor = request.into_inner();
 
     // Extract path from descriptor
@@ -1461,8 +1471,9 @@ impl FlightServiceTrait for SagittaService {
 
     debug!(path = %path, "get_schema");
 
-    // Look up schema in store
-    let schema = self.store.get_schema(&path).await.map_err(Status::from)?;
+    // Look up schema in the caller's store
+    let store = self.caller_store(&Self::intercept_context(&user)).await?;
+    let schema = store.get_schema(&path).await.map_err(Status::from)?;
 
     // Convert to IPC format
     let options = IpcWriteOptions::default();
@@ -1524,8 +1535,9 @@ impl FlightServiceTrait for SagittaService {
       return Err(Status::permission_denied("write access required"));
     }
 
+    let ctx = Self::intercept_context(&user);
     let stream = request.into_inner();
-    let flight_data = self.do_exchange_inner(stream).await?;
+    let flight_data = self.do_exchange_inner(stream, &ctx).await?;
     let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
     Ok(Response::new(Box::pin(stream)))
   }
@@ -2658,7 +2670,10 @@ mod tests {
         .collect()
         .await;
       let status = service
-        .do_exchange_inner(futures::stream::iter(flight_data.into_iter().map(Ok)))
+        .do_exchange_inner(
+          futures::stream::iter(flight_data.into_iter().map(Ok)),
+          &InterceptContext::default(),
+        )
         .await
         .unwrap_err();
       assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
@@ -4441,7 +4456,10 @@ mod tests {
 
     // Create stream and call do_exchange_inner
     let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
-    let result = service.do_exchange_inner(stream).await.unwrap();
+    let result = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await
+      .unwrap();
 
     // Should return FlightData messages
     assert!(!result.is_empty());
@@ -4481,7 +4499,9 @@ mod tests {
     let flight_data: Vec<FlightData> = flight_stream.map(|r| r.unwrap()).collect().await;
     let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
 
-    let result = service.do_exchange_inner(stream).await;
+    let result = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await;
     match result {
       Ok(_) => panic!("expected error"),
       Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
@@ -4514,7 +4534,9 @@ mod tests {
     let flight_data: Vec<FlightData> = flight_stream.map(|r| r.unwrap()).collect().await;
     let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
 
-    let result = service.do_exchange_inner(stream).await;
+    let result = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await;
     match result {
       Ok(_) => panic!("expected error"),
       Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
@@ -4530,7 +4552,9 @@ mod tests {
 
     // Empty stream should error
     let stream = futures::stream::empty::<Result<FlightData, Status>>();
-    let result = service.do_exchange_inner(stream).await;
+    let result = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await;
 
     match result {
       Ok(_) => panic!("expected error"),
@@ -5153,7 +5177,10 @@ mod tests {
       .await
       .unwrap();
     service
-      .do_exchange_inner(futures::stream::iter(flight_data.into_iter().map(Ok)))
+      .do_exchange_inner(
+        futures::stream::iter(flight_data.into_iter().map(Ok)),
+        &InterceptContext::default(),
+      )
       .await
       .unwrap();
 
@@ -6163,7 +6190,10 @@ mod tests {
 
     let flight_data: Vec<FlightData> = flight_stream.map(|r| r.unwrap()).collect().await;
     let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
-    let result = service.do_exchange_inner(stream).await.unwrap();
+    let result = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await
+      .unwrap();
 
     assert!(!result.is_empty());
 
@@ -6198,7 +6228,9 @@ mod tests {
 
     let flight_data: Vec<FlightData> = flight_stream.map(|r| r.unwrap()).collect().await;
     let stream = futures::stream::iter(flight_data.into_iter().map(Ok));
-    let result = service.do_exchange_inner(stream).await;
+    let result = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await;
 
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
@@ -6235,7 +6267,10 @@ mod tests {
     }
 
     let stream = futures::stream::iter(flight_data_vec.into_iter().map(Ok));
-    let err = service.do_exchange_inner(stream).await.unwrap_err();
+    let err = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await
+      .unwrap_err();
 
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("unknown exchange mode"), "{err}");
@@ -6276,8 +6311,440 @@ mod tests {
     }
 
     let stream = futures::stream::iter(flight_data_vec.into_iter().map(Ok));
-    let result = service.do_exchange_inner(stream).await;
+    let result = service
+      .do_exchange_inner(stream, &InterceptContext::default())
+      .await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+  }
+
+  /// A [`Store`] that refuses table `billing` to the caller it was scoped for, and lists only the
+  /// other tables.
+  struct DenyBilling {
+    inner: Arc<dyn crate::Store>,
+  }
+
+  impl DenyBilling {
+    fn check(path: &DataPath) -> crate::Result<()> {
+      if path
+        .segments()
+        .last()
+        .is_some_and(|table| table == "billing")
+      {
+        return Err(crate::Error::PermissionDenied(
+          "billing is not yours".to_string(),
+        ));
+      }
+      Ok(())
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl crate::Store for DenyBilling {
+    async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<Dataset>> {
+      let all = self.inner.list(schema_filter).await?;
+      Ok(
+        all
+          .into_iter()
+          .filter(|d| Self::check(&d.path).is_ok())
+          .collect(),
+      )
+    }
+    async fn get(&self, path: &DataPath) -> crate::Result<Dataset> {
+      Self::check(path)?;
+      self.inner.get(path).await
+    }
+    async fn get_schema(&self, path: &DataPath) -> crate::Result<arrow_schema::SchemaRef> {
+      Self::check(path)?;
+      self.inner.get_schema(path).await
+    }
+    async fn get_batches(
+      &self,
+      path: &DataPath,
+    ) -> crate::Result<datafusion::execution::SendableRecordBatchStream> {
+      Self::check(path)?;
+      self.inner.get_batches(path).await
+    }
+    async fn put(
+      &self,
+      path: DataPath,
+      schema: arrow_schema::SchemaRef,
+      batches: Vec<arrow_array::RecordBatch>,
+    ) -> crate::Result<()> {
+      Self::check(&path)?;
+      self.inner.put(path, schema, batches).await
+    }
+    async fn append_batches(
+      &self,
+      path: &DataPath,
+      batches: Vec<arrow_array::RecordBatch>,
+    ) -> crate::Result<()> {
+      Self::check(path)?;
+      self.inner.append_batches(path, batches).await
+    }
+    async fn truncate(&self, path: &DataPath) -> crate::Result<()> {
+      Self::check(path)?;
+      self.inner.truncate(path).await
+    }
+    async fn update_schema(
+      &self,
+      path: &DataPath,
+      schema: arrow_schema::SchemaRef,
+    ) -> crate::Result<()> {
+      Self::check(path)?;
+      self.inner.update_schema(path, schema).await
+    }
+    async fn contains(&self, path: &DataPath) -> crate::Result<bool> {
+      Self::check(path)?;
+      self.inner.contains(path).await
+    }
+    async fn remove(&self, path: &DataPath) -> crate::Result<()> {
+      Self::check(path)?;
+      self.inner.remove(path).await
+    }
+    async fn copy(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      Self::check(src)?;
+      Self::check(&dst)?;
+      self.inner.copy(src, dst).await
+    }
+    async fn rename(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      Self::check(src)?;
+      Self::check(&dst)?;
+      self.inner.rename(src, dst).await
+    }
+    async fn create_schema(&self, name: &str) -> crate::Result<()> {
+      self.inner.create_schema(name).await
+    }
+    async fn drop_schema(&self, name: &str) -> crate::Result<bool> {
+      self.inner.drop_schema(name).await
+    }
+    async fn list_schemas(&self) -> crate::Result<Vec<String>> {
+      self.inner.list_schemas().await
+    }
+    async fn schema_exists(&self, name: &str) -> crate::Result<bool> {
+      self.inner.schema_exists(name).await
+    }
+  }
+
+  /// A store that scopes `bob` to [`DenyBilling`] and records every caller it is asked for.
+  struct ScopedStore {
+    inner: Arc<dyn crate::Store>,
+    seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+  }
+
+  #[async_trait::async_trait]
+  impl crate::Store for ScopedStore {
+    async fn for_caller(
+      &self,
+      ctx: &InterceptContext,
+    ) -> crate::Result<Option<Arc<dyn crate::Store>>> {
+      self.seen.lock().unwrap().push(ctx.principal.clone());
+      if ctx.principal.as_deref() == Some("bob") {
+        return Ok(Some(Arc::new(DenyBilling {
+          inner: self.inner.clone(),
+        })));
+      }
+      Ok(None)
+    }
+    async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<Dataset>> {
+      self.inner.list(schema_filter).await
+    }
+    async fn get(&self, path: &DataPath) -> crate::Result<Dataset> {
+      self.inner.get(path).await
+    }
+    async fn get_schema(&self, path: &DataPath) -> crate::Result<arrow_schema::SchemaRef> {
+      self.inner.get_schema(path).await
+    }
+    async fn get_batches(
+      &self,
+      path: &DataPath,
+    ) -> crate::Result<datafusion::execution::SendableRecordBatchStream> {
+      self.inner.get_batches(path).await
+    }
+    async fn put(
+      &self,
+      path: DataPath,
+      schema: arrow_schema::SchemaRef,
+      batches: Vec<arrow_array::RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.put(path, schema, batches).await
+    }
+    async fn append_batches(
+      &self,
+      path: &DataPath,
+      batches: Vec<arrow_array::RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.append_batches(path, batches).await
+    }
+    async fn truncate(&self, path: &DataPath) -> crate::Result<()> {
+      self.inner.truncate(path).await
+    }
+    async fn update_schema(
+      &self,
+      path: &DataPath,
+      schema: arrow_schema::SchemaRef,
+    ) -> crate::Result<()> {
+      self.inner.update_schema(path, schema).await
+    }
+    async fn contains(&self, path: &DataPath) -> crate::Result<bool> {
+      self.inner.contains(path).await
+    }
+    async fn remove(&self, path: &DataPath) -> crate::Result<()> {
+      self.inner.remove(path).await
+    }
+    async fn copy(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      self.inner.copy(src, dst).await
+    }
+    async fn rename(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      self.inner.rename(src, dst).await
+    }
+    async fn create_schema(&self, name: &str) -> crate::Result<()> {
+      self.inner.create_schema(name).await
+    }
+    async fn drop_schema(&self, name: &str) -> crate::Result<bool> {
+      self.inner.drop_schema(name).await
+    }
+    async fn list_schemas(&self) -> crate::Result<Vec<String>> {
+      self.inner.list_schemas().await
+    }
+    async fn schema_exists(&self, name: &str) -> crate::Result<bool> {
+      self.inner.schema_exists(name).await
+    }
+  }
+
+  /// A service over tables `test.billing` and `test.open`, its call log, and bob's and alice's
+  /// tokens.
+  async fn scoped_service() -> (
+    SagittaService,
+    Arc<dyn crate::Store>,
+    Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    crate::AuthToken,
+    crate::AuthToken,
+  ) {
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    let inner: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    for table in ["billing", "open"] {
+      let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+      inner
+        .put(
+          DataPath::new(vec!["test".to_string(), table.to_string()]),
+          schema.clone(),
+          vec![batch],
+        )
+        .await
+        .unwrap();
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store: Arc<dyn crate::Store> = Arc::new(ScopedStore {
+      inner: inner.clone(),
+      seen: seen.clone(),
+    });
+    let users = Arc::new(TestUsers::new().store);
+    let bob = users.create_token(&User::new("bob", AccessLevel::FullAccess));
+    let alice = users.create_token(&User::new("alice", AccessLevel::FullAccess));
+    let service = SagittaService::with_user_store(store, users).await;
+    (service, inner, seen, bob, alice)
+  }
+
+  fn billing() -> DataPath {
+    DataPath::new(vec!["test".to_string(), "billing".to_string()])
+  }
+
+  async fn row_count(store: &Arc<dyn crate::Store>, path: &DataPath) -> Option<usize> {
+    store.get(path).await.ok().map(|d| d.total_records)
+  }
+
+  #[tokio::test]
+  async fn test_for_caller_scopes_sql_updates() {
+    use arrow_flight::sql::{CommandStatementUpdate, ProstMessageExt};
+    let (service, inner, seen, _, _) = scoped_service().await;
+    let bob = InterceptContext {
+      principal: Some("bob".to_string()),
+      read_only: false,
+    };
+    for query in [
+      "INSERT INTO test.billing VALUES (3)",
+      "UPDATE test.billing SET id = 9",
+      "DELETE FROM test.billing",
+      "CREATE TABLE test.billing_copy AS SELECT * FROM test.open",
+      "DROP TABLE test.billing",
+    ] {
+      let query = query.replace("billing_copy", "billing");
+      let cmd = CommandStatementUpdate {
+        query: query.clone(),
+        transaction_id: None,
+      };
+      let bytes: bytes::Bytes = cmd.as_any().encode_to_vec().into();
+      let err = service.do_put_cmd(bytes, &bob).await.unwrap_err();
+      assert_eq!(err.code(), tonic::Code::PermissionDenied, "{query}: {err}");
+      assert_eq!(row_count(&inner, &billing()).await, Some(2), "{query}");
+    }
+    assert!(
+      seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|p| p.as_deref() == Some("bob"))
+    );
+
+    let alice = InterceptContext {
+      principal: Some("alice".to_string()),
+      read_only: false,
+    };
+    let cmd = CommandStatementUpdate {
+      query: "INSERT INTO test.billing VALUES (3)".to_string(),
+      transaction_id: None,
+    };
+    let bytes: bytes::Bytes = cmd.as_any().encode_to_vec().into();
+    service.do_put_cmd(bytes, &alice).await.unwrap();
+    assert_eq!(row_count(&inner, &billing()).await, Some(3));
+  }
+
+  #[tokio::test]
+  async fn test_for_caller_scopes_exchange_store_mode() {
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    let (service, inner, seen, _, _) = scoped_service().await;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch =
+      RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![7]))]).unwrap();
+    let descriptor = FlightDescriptor::new_path(vec![
+      "exchange".to_string(),
+      "store".to_string(),
+      "test".to_string(),
+      "billing".to_string(),
+    ]);
+    let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_schema(schema)
+      .with_flight_descriptor(Some(descriptor))
+      .build(futures::stream::iter(vec![Ok(batch)]))
+      .try_collect()
+      .await
+      .unwrap();
+    let bob = InterceptContext {
+      principal: Some("bob".to_string()),
+      read_only: false,
+    };
+    let err = service
+      .do_exchange_inner(futures::stream::iter(flight_data.into_iter().map(Ok)), &bob)
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(row_count(&inner, &billing()).await, Some(2));
+    assert_eq!(seen.lock().unwrap().as_slice(), &[Some("bob".to_string())]);
+  }
+
+  #[tokio::test]
+  async fn test_for_caller_scopes_metadata_and_path_reads() {
+    let (service, _, seen, bob, alice) = scoped_service().await;
+    let names = |infos: Vec<FlightInfo>| -> Vec<String> {
+      infos
+        .into_iter()
+        .map(|info| info.flight_descriptor.unwrap().path.join("."))
+        .collect()
+    };
+    let list = |token| {
+      let service = &service;
+      async move {
+        let stream = service
+          .list_flights(token_request(Criteria::default(), token))
+          .await
+          .unwrap()
+          .into_inner();
+        stream.try_collect::<Vec<_>>().await.unwrap()
+      }
+    };
+    assert_eq!(names(list(&bob).await), vec!["test.open"]);
+    let mut all = names(list(&alice).await);
+    all.sort();
+    assert_eq!(all, vec!["test.billing", "test.open"]);
+
+    let descriptor = || FlightDescriptor::new_path(vec!["test".to_string(), "billing".to_string()]);
+    let denied = |result: Result<_, Status>| result.err().map(|e| e.code());
+    assert_eq!(
+      denied(
+        service
+          .get_flight_info(token_request(descriptor(), &bob))
+          .await
+          .map(|_| ())
+      ),
+      Some(tonic::Code::PermissionDenied)
+    );
+    assert_eq!(
+      denied(
+        service
+          .poll_flight_info(token_request(descriptor(), &bob))
+          .await
+          .map(|_| ())
+      ),
+      Some(tonic::Code::PermissionDenied)
+    );
+    assert_eq!(
+      denied(
+        service
+          .get_schema(token_request(descriptor(), &bob))
+          .await
+          .map(|_| ())
+      ),
+      Some(tonic::Code::PermissionDenied)
+    );
+    assert_eq!(
+      denied(
+        service
+          .do_get(token_request(path_ticket(&["test", "billing"]), &bob))
+          .await
+          .map(|_| ())
+      ),
+      Some(tonic::Code::PermissionDenied)
+    );
+    service
+      .get_flight_info(token_request(descriptor(), &alice))
+      .await
+      .unwrap();
+    service
+      .poll_flight_info(token_request(descriptor(), &alice))
+      .await
+      .unwrap();
+    service
+      .get_schema(token_request(descriptor(), &alice))
+      .await
+      .unwrap();
+    service
+      .do_get(token_request(path_ticket(&["test", "billing"]), &alice))
+      .await
+      .unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert!(
+      seen.iter().all(Option::is_some),
+      "a path ran with no caller: {seen:?}"
+    );
+    assert_eq!(
+      seen.iter().filter(|p| p.as_deref() == Some("bob")).count(),
+      5
+    );
+  }
+
+  #[tokio::test]
+  async fn test_list_flights_refuses_non_utf8_criteria_and_list_actions_needs_auth() {
+    let (service, _, _, bob, _) = scoped_service().await;
+    let criteria = Criteria {
+      expression: bytes::Bytes::from_static(&[0xff, 0xfe]),
+    };
+    let err = service
+      .list_flights(token_request(criteria, &bob))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    let err = service
+      .list_actions(Request::new(Empty {}))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
   }
 }

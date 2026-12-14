@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::DataPath;
 use crate::Store;
+use crate::store::store_for_caller;
 use arrow_array::RecordBatch;
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
@@ -110,6 +111,10 @@ pub enum SqlError {
   /// A per-principal limit on open prepared statements or transactions was reached.
   #[error("resource exhausted: {0}")]
   ResourceExhausted(String),
+
+  /// The caller's store refused the statement's read or write.
+  #[error("permission denied: {0}")]
+  PermissionDenied(String),
 }
 
 impl From<SqlError> for tonic::Status {
@@ -129,7 +134,26 @@ impl From<SqlError> for tonic::Status {
       SqlError::Arrow(e) => tonic::Status::internal(e.to_string()),
       SqlError::QueryExecution(msg) => tonic::Status::internal(msg),
       SqlError::ResourceExhausted(msg) => tonic::Status::resource_exhausted(msg),
+      SqlError::PermissionDenied(msg) => tonic::Status::permission_denied(msg),
     }
+  }
+}
+
+/// A store error looking up `table`: a refusal stays a refusal, anything else means the table is
+/// not there.
+fn table_error(error: crate::Error, table: String) -> SqlError {
+  match error {
+    crate::Error::PermissionDenied(msg) => SqlError::PermissionDenied(msg),
+    _ => SqlError::TableNotFound(table),
+  }
+}
+
+/// A store error from a statement's read or write: a refusal stays a refusal, anything else is
+/// internal.
+fn store_error(error: crate::Error) -> SqlError {
+  match error {
+    crate::Error::PermissionDenied(msg) => SqlError::PermissionDenied(msg),
+    other => SqlError::Internal(other.to_string()),
   }
 }
 
@@ -911,7 +935,11 @@ impl SqlEngine {
       None => None,
     };
 
-    let (path, record_count) = self.parse_and_execute_update_async(query).await?;
+    // The statement reads and writes through the caller's store.
+    let store = store_for_caller(&self.store, ctx)
+      .await
+      .map_err(store_error)?;
+    let (path, record_count) = self.parse_and_execute_update_async(&store, query).await?;
 
     // If within a transaction, buffer the operation
     if let Some(ref txn_id) = cmd.transaction_id {
@@ -979,22 +1007,26 @@ impl SqlEngine {
   ///
   /// Uses DataFusion to parse SQL and resolve qualified table names,
   /// then executes the DML operation.
-  async fn parse_and_execute_update_async(&self, query: &str) -> SqlResult<(DataPath, i64)> {
+  async fn parse_and_execute_update_async(
+    &self,
+    store: &Arc<dyn Store>,
+    query: &str,
+  ) -> SqlResult<(DataPath, i64)> {
     let query_upper = query.trim().to_uppercase();
 
     // Handle ALTER TABLE (not supported by DataFusion)
     if query_upper.starts_with("ALTER") {
-      return self.execute_alter_table(query).await;
+      return self.execute_alter_table(store, query).await;
     }
 
     // Handle MERGE / UPSERT (not supported by DataFusion)
     if query_upper.starts_with("MERGE") {
-      return self.execute_merge(query).await;
+      return self.execute_merge(store, query).await;
     }
 
     // Handle INSERT...ON CONFLICT (not supported by DataFusion)
     if query_upper.starts_with("INSERT") && query_upper.contains("ON CONFLICT") {
-      return self.execute_upsert(query).await;
+      return self.execute_upsert(store, query).await;
     }
 
     let ctx = self.ctx.read().unwrap().clone();
@@ -1044,11 +1076,10 @@ impl SqlEngine {
 
             // Actually insert the batches into the store
             if record_count > 0 {
-              self
-                .store
+              store
                 .append_batches(&path, batches)
                 .await
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
+                .map_err(store_error)?;
             }
 
             info!(
@@ -1074,11 +1105,10 @@ impl SqlEngine {
 
             let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
-            self
-              .store
+            store
               .put(path.clone(), schema, batches)
               .await
-              .map_err(|e| SqlError::Internal(e.to_string()))?;
+              .map_err(store_error)?;
 
             self.register_table_in_catalog(&path).await;
 
@@ -1091,16 +1121,14 @@ impl SqlEngine {
             Ok((path, record_count))
           }
           WriteOp::Update => {
-            let info = self
-              .store
+            let info = store
               .get(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
-            let schema = self
-              .store
+              .map_err(|e| table_error(e, path.to_string()))?;
+            let schema = store
               .get_schema(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
+              .map_err(|e| table_error(e, path.to_string()))?;
 
             let has_filter = self.plan_has_filter(input);
 
@@ -1139,11 +1167,10 @@ impl SqlEngine {
               }
             }
 
-            self
-              .store
+            store
               .put(path.clone(), schema, modified_batches)
               .await
-              .map_err(|e| SqlError::Internal(e.to_string()))?;
+              .map_err(store_error)?;
 
             let record_count = if has_filter {
               affected_count
@@ -1160,27 +1187,21 @@ impl SqlEngine {
             Ok((path, record_count))
           }
           WriteOp::Delete => {
-            let info = self
-              .store
+            let info = store
               .get(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
-            let schema = self
-              .store
+              .map_err(|e| table_error(e, path.to_string()))?;
+            let schema = store
               .get_schema(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
+              .map_err(|e| table_error(e, path.to_string()))?;
             let old_count = info.total_records as i64;
 
             let has_filter = self.plan_has_filter(input);
 
             if !has_filter {
               // DELETE without WHERE: remove all rows
-              self
-                .store
-                .truncate(&path)
-                .await
-                .map_err(|e| SqlError::Internal(e.to_string()))?;
+              store.truncate(&path).await.map_err(store_error)?;
 
               info!(
                   path = %path,
@@ -1217,11 +1238,10 @@ impl SqlEngine {
             // is the number of rows that matched.
             let deleted_count = old_count - new_count;
 
-            self
-              .store
+            store
               .put(path.clone(), schema, surviving_batches)
               .await
-              .map_err(|e| SqlError::Internal(e.to_string()))?;
+              .map_err(store_error)?;
 
             info!(
                 path = %path,
@@ -1232,18 +1252,13 @@ impl SqlEngine {
             Ok((path, deleted_count))
           }
           WriteOp::Truncate => {
-            let info = self
-              .store
+            let info = store
               .get(&path)
               .await
-              .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
+              .map_err(|e| table_error(e, path.to_string()))?;
             let old_count = info.total_records as i64;
 
-            self
-              .store
-              .truncate(&path)
-              .await
-              .map_err(|e| SqlError::Internal(e.to_string()))?;
+            store.truncate(&path).await.map_err(store_error)?;
 
             info!(
                 path = %path,
@@ -1256,7 +1271,7 @@ impl SqlEngine {
           other => Err(unsupported_write_op(other)),
         }
       }
-      LogicalPlan::Ddl(ddl) => self.execute_ddl(ddl).await,
+      LogicalPlan::Ddl(ddl) => self.execute_ddl(store, ddl).await,
       other => Err(SqlError::UnsupportedCommand(format!(
         "unsupported statement type: {}",
         other.display()
@@ -1265,18 +1280,17 @@ impl SqlEngine {
   }
 
   /// Execute a DDL statement (CREATE TABLE, DROP TABLE, etc.).
-  async fn execute_ddl(&self, ddl: &DdlStatement) -> SqlResult<(DataPath, i64)> {
+  async fn execute_ddl(
+    &self,
+    store: &Arc<dyn Store>,
+    ddl: &DdlStatement,
+  ) -> SqlResult<(DataPath, i64)> {
     match ddl {
       DdlStatement::CreateMemoryTable(create) => {
         let path = self.table_reference_to_path(&create.name)?;
 
         // Check if table already exists
-        if self
-          .store
-          .contains(&path)
-          .await
-          .map_err(|e| SqlError::Internal(e.to_string()))?
-        {
+        if store.contains(&path).await.map_err(store_error)? {
           if create.if_not_exists {
             info!(
                 path = %path,
@@ -1288,11 +1302,7 @@ impl SqlEngine {
             return Err(SqlError::TableAlreadyExists(path.to_string()));
           }
           // Remove existing table for OR REPLACE
-          self
-            .store
-            .remove(&path)
-            .await
-            .map_err(|e| SqlError::Internal(e.to_string()))?;
+          store.remove(&path).await.map_err(store_error)?;
         }
 
         // Get schema from the input plan
@@ -1314,11 +1324,10 @@ impl SqlEngine {
         let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
         // Store the table
-        self
-          .store
+        store
           .put(path.clone(), arrow_schema, batches)
           .await
-          .map_err(|e| SqlError::Internal(e.to_string()))?;
+          .map_err(store_error)?;
 
         self.register_table_in_catalog(&path).await;
 
@@ -1335,12 +1344,7 @@ impl SqlEngine {
       }) => {
         let path = self.table_reference_to_path(name)?;
 
-        if !self
-          .store
-          .contains(&path)
-          .await
-          .map_err(|e| SqlError::Internal(e.to_string()))?
-        {
+        if !store.contains(&path).await.map_err(store_error)? {
           if *if_exists {
             info!(
                 path = %path,
@@ -1352,11 +1356,7 @@ impl SqlEngine {
         }
 
         // Remove the table
-        self
-          .store
-          .remove(&path)
-          .await
-          .map_err(|e| SqlError::Internal(e.to_string()))?;
+        store.remove(&path).await.map_err(store_error)?;
 
         self.deregister_table_from_catalog(&path);
 
@@ -1429,11 +1429,10 @@ impl SqlEngine {
       }) => {
         let schema_name_str = schema_name.to_string();
 
-        if self
-          .store
+        if store
           .schema_exists(&schema_name_str)
           .await
-          .map_err(|e| SqlError::Internal(e.to_string()))?
+          .map_err(store_error)?
         {
           if *if_not_exists {
             info!(
@@ -1447,11 +1446,10 @@ impl SqlEngine {
           )));
         }
 
-        self
-          .store
+        store
           .create_schema(&schema_name_str)
           .await
-          .map_err(|e| SqlError::Internal(e.to_string()))?;
+          .map_err(store_error)?;
         self.rebuild_catalog().await;
 
         info!(
@@ -1466,11 +1464,10 @@ impl SqlEngine {
       }) => {
         let schema_name_str = name.to_string();
 
-        let existed = self
-          .store
+        let existed = store
           .drop_schema(&schema_name_str)
           .await
-          .map_err(|e| SqlError::Internal(e.to_string()))?;
+          .map_err(store_error)?;
 
         if !existed && !*if_exists {
           return Err(SqlError::TableNotFound(format!(
@@ -1670,7 +1667,11 @@ impl SqlEngine {
   /// - ALTER TABLE table_name ADD [COLUMN] column_name data_type
   /// - ALTER TABLE table_name DROP [COLUMN] column_name
   /// - ALTER TABLE table_name RENAME [COLUMN] old_name TO new_name
-  async fn execute_alter_table(&self, query: &str) -> SqlResult<(DataPath, i64)> {
+  async fn execute_alter_table(
+    &self,
+    store: &Arc<dyn Store>,
+    query: &str,
+  ) -> SqlResult<(DataPath, i64)> {
     let query_lower = query.trim().to_lowercase();
 
     // Parse: ALTER TABLE table_name ...
@@ -1698,20 +1699,15 @@ impl SqlEngine {
     let path = self.parse_table_name(table_name)?;
 
     // Get current schema
-    let current_schema = self
-      .store
+    let current_schema = store
       .get_schema(&path)
       .await
-      .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
+      .map_err(|e| table_error(e, path.to_string()))?;
 
     // Get current batches
     let current_batches: Vec<Arc<RecordBatch>> = {
       use futures::TryStreamExt;
-      let stream = self
-        .store
-        .get_batches(&path)
-        .await
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
+      let stream = store.get_batches(&path).await.map_err(store_error)?;
       let owned: Vec<RecordBatch> = stream
         .try_collect()
         .await
@@ -1731,18 +1727,13 @@ impl SqlEngine {
     };
 
     // Replace the table with the new schema and data
-    self
-      .store
-      .remove(&path)
-      .await
-      .map_err(|e| SqlError::Internal(e.to_string()))?;
+    store.remove(&path).await.map_err(store_error)?;
 
     let batches: Vec<RecordBatch> = new_batches.into_iter().map(|b| (*b).clone()).collect();
-    self
-      .store
+    store
       .put(path.clone(), new_schema, batches)
       .await
-      .map_err(|e| SqlError::Internal(e.to_string()))?;
+      .map_err(store_error)?;
 
     self.register_table_in_catalog(&path).await;
 
@@ -2030,7 +2021,7 @@ impl SqlEngine {
   ///
   /// Executes the merge by building equivalent SQL queries for each WHEN
   /// clause and combining results via UNION ALL.
-  async fn execute_merge(&self, query: &str) -> SqlResult<(DataPath, i64)> {
+  async fn execute_merge(&self, store: &Arc<dyn Store>, query: &str) -> SqlResult<(DataPath, i64)> {
     let lower = query.trim().to_lowercase();
     let original = query.trim();
 
@@ -2057,16 +2048,14 @@ impl SqlEngine {
     let source_path = self.parse_table_name(&source_table.to_lowercase())?;
 
     // Verify both tables exist
-    let target_schema = self
-      .store
+    let target_schema = store
       .get_schema(&target_path)
       .await
-      .map_err(|_| SqlError::TableNotFound(target_path.to_string()))?;
-    self
-      .store
+      .map_err(|e| table_error(e, target_path.to_string()))?;
+    store
       .get_schema(&source_path)
       .await
-      .map_err(|_| SqlError::TableNotFound(source_path.to_string()))?;
+      .map_err(|e| table_error(e, source_path.to_string()))?;
 
     let target_sql = self.qualified_table_sql(&target_path)?;
     let source_sql = self.qualified_table_sql(&source_path)?;
@@ -2218,11 +2207,10 @@ impl SqlEngine {
     }
 
     // Write back to target
-    self
-      .store
+    store
       .put(target_path.clone(), target_schema, all_batches)
       .await
-      .map_err(|e| SqlError::Internal(e.to_string()))?;
+      .map_err(store_error)?;
 
     info!(
         target = %target_path,
@@ -2238,7 +2226,11 @@ impl SqlEngine {
   /// For DO NOTHING: inserts only non-conflicting rows.
   /// For DO UPDATE: updates conflicting rows and inserts non-conflicting ones.
   /// A NULL conflict key never conflicts, on either side.
-  async fn execute_upsert(&self, query: &str) -> SqlResult<(DataPath, i64)> {
+  async fn execute_upsert(
+    &self,
+    store: &Arc<dyn Store>,
+    query: &str,
+  ) -> SqlResult<(DataPath, i64)> {
     let lower = query.trim().to_lowercase();
     let original = query.trim();
 
@@ -2253,11 +2245,10 @@ impl SqlEngine {
     let table_name = after_into[..table_end].trim();
     let path = self.parse_table_name(&table_name.to_lowercase())?;
 
-    let target_schema = self
-      .store
+    let target_schema = store
       .get_schema(&path)
       .await
-      .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
+      .map_err(|e| table_error(e, path.to_string()))?;
     let target_qualified = self.qualified_table_sql(&path)?;
 
     // Parse column list from the original query (after table name)
@@ -2456,11 +2447,10 @@ impl SqlEngine {
     }
 
     // Write back to target
-    self
-      .store
+    store
       .put(path.clone(), target_schema, all_batches)
       .await
-      .map_err(|e| SqlError::Internal(e.to_string()))?;
+      .map_err(store_error)?;
 
     info!(
         path = %path,
@@ -2803,7 +2793,7 @@ impl SqlEngine {
         .store
         .get_schema(&path)
         .await
-        .map_err(|_| SqlError::TableNotFound(path.to_string()))?;
+        .map_err(|e| table_error(e, path.to_string()))?;
 
       let params = self.extract_parameter_schema(query);
       (None, params)
@@ -3156,7 +3146,10 @@ impl SqlEngine {
     }
 
     // Execute the stored update via DataFusion
-    let (path, record_count) = self.parse_and_execute_update_async(&query).await?;
+    let store = store_for_caller(&self.store, ctx)
+      .await
+      .map_err(store_error)?;
+    let (path, record_count) = self.parse_and_execute_update_async(&store, &query).await?;
 
     info!(
         handle = %String::from_utf8_lossy(handle),
@@ -3419,11 +3412,7 @@ impl SqlEngine {
       armed: true,
     };
 
-    let store_txn_id = self
-      .store
-      .begin_transaction()
-      .await
-      .map_err(|e| SqlError::Internal(e.to_string()))?;
+    let store_txn_id = self.store.begin_transaction().await.map_err(store_error)?;
 
     if let Some(transaction) = self.handles.transactions.write().unwrap().get_mut(&id) {
       transaction.store_transaction_id = store_txn_id;
@@ -3613,13 +3602,13 @@ impl SqlEngine {
         .store
         .commit_transaction(&store_txn_id)
         .await
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
+        .map_err(store_error)?;
     } else {
       self
         .store
         .rollback_transaction(&store_txn_id)
         .await
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
+        .map_err(store_error)?;
     }
 
     Ok(())

@@ -22,10 +22,16 @@ pub struct QueryInterception {
 
 /// Request context describing the caller that issued a request.
 ///
-/// Passed to the `*_with_context` interceptor methods and to
+/// Passed to the `*_with_context` interceptor methods, to
+/// [`Store::for_caller`](crate::Store::for_caller) and to
 /// [`Store::ingest_with_context`](crate::Store::ingest_with_context) so an
-/// embedder can attribute a statement or write to the authenticated caller (for
-/// example, to record an audit principal or check a per-table permission). The struct is `#[non_exhaustive]`: construct it with
+/// embedder can attribute a statement or write to the authenticated caller.
+/// Per-table authorization belongs in [`Store::for_caller`](crate::Store::for_caller):
+/// `ListFlights`, `GetFlightInfo`, `PollFlightInfo`, `GetSchema`, `DoGet` with a
+/// path ticket, `DoExchange` store mode and every SQL update statement read and
+/// write through the store it returns, and `DoPut` with a path descriptor
+/// through `ingest_with_context`. An interceptor sees only the statement text.
+/// The struct is `#[non_exhaustive]`: construct it with
 /// [`InterceptContext::default`] and set the fields you need, so new fields can
 /// be added without breaking embedders.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
