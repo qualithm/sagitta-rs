@@ -724,7 +724,7 @@ impl SagittaService {
         "authorization",
         format!("Bearer {token}")
           .parse()
-          .map_err(|_| Status::internal("failed to create authorization header"))?,
+          .map_err(|_| crate::error::internal_status("failed to create authorization header"))?,
       );
     }
     Ok(response)
@@ -789,7 +789,7 @@ impl SagittaService {
 
     let info = FlightInfo::new()
       .try_with_schema(&stored.schema)
-      .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
+      .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
       .with_descriptor(descriptor)
       .with_endpoint(endpoint)
       .with_total_records(stored.total_records as i64)
@@ -882,7 +882,9 @@ impl SagittaService {
           .build(batch_stream)
           .try_collect()
           .await
-          .map_err(|e| Status::internal(format!("failed to encode flight data: {e}")))?;
+          .map_err(|e| {
+            crate::error::internal_status(format!("failed to encode flight data: {e}"))
+          })?;
 
         Ok(flight_data)
       }
@@ -946,7 +948,7 @@ impl SagittaService {
           result_schema.clone(),
           vec![Arc::new(Int64Array::from(vec![total_records as i64]))],
         )
-        .map_err(|e| Status::internal(format!("failed to build result batch: {e}")))?;
+        .map_err(|e| crate::error::internal_status(format!("failed to build result batch: {e}")))?;
 
         let batch_stream = futures::stream::iter(vec![Ok::<_, FlightError>(count_batch)]);
         let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
@@ -954,7 +956,7 @@ impl SagittaService {
           .build(batch_stream)
           .try_collect()
           .await
-          .map_err(|e| Status::internal(format!("failed to encode result: {e}")))?;
+          .map_err(|e| crate::error::internal_status(format!("failed to encode result: {e}")))?;
 
         Ok(flight_data)
       }
@@ -1191,7 +1193,7 @@ impl SagittaService {
       let ticket = ticket(TicketKind::MetadataCmd(cmd.clone()));
       let info = FlightInfo::new()
         .try_with_schema(&schema)
-        .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
+        .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
         .with_descriptor(FlightDescriptor::new_cmd(cmd))
         .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
         .with_total_records(total_records)
@@ -1219,7 +1221,7 @@ impl SagittaService {
 
         let info = FlightInfo::new()
           .try_with_schema(&result.schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
+          .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
           .with_descriptor(response_descriptor)
           .with_endpoint(endpoint)
           .with_total_records(result.total_records)
@@ -1250,7 +1252,7 @@ impl SagittaService {
 
         let info = FlightInfo::new()
           .try_with_schema(&result.schema)
-          .map_err(|e| Status::internal(format!("failed to encode schema: {e}")))?
+          .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
           .with_descriptor(response_descriptor)
           .with_endpoint(endpoint)
           .with_total_records(result.total_records)
@@ -1409,7 +1411,9 @@ impl SagittaService {
     let flight_stream = FlightDataEncoderBuilder::new()
       .with_schema(schema)
       .build(stream)
-      .map(|result| result.map_err(|e| Status::internal(format!("encoding error: {e}"))));
+      .map(|result| {
+        result.map_err(|e| crate::error::internal_status(format!("encoding error: {e}")))
+      });
 
     Ok(Box::pin(flight_stream))
   }
@@ -1548,7 +1552,7 @@ impl FlightServiceTrait for SagittaService {
     let poll_info = PollInfo::new()
       .with_info(info)
       .try_with_progress(1.0)
-      .map_err(|e| Status::internal(format!("failed to set progress: {e}")))?;
+      .map_err(|e| crate::error::internal_status(format!("failed to set progress: {e}")))?;
 
     info!("poll_flight_info returning completed result");
 
@@ -1579,7 +1583,7 @@ impl FlightServiceTrait for SagittaService {
     let result: SchemaResult = schema_ipc
       .try_into()
       .map_err(|e: arrow_schema::ArrowError| {
-        Status::internal(format!("failed to encode schema: {e}"))
+        crate::error::internal_status(format!("failed to encode schema: {e}"))
       })?;
 
     info!(path = %path, "returning schema");
@@ -1731,7 +1735,7 @@ impl FlightServiceTrait for SagittaService {
         // Encode the response
         let response = create_prepared_statement_result(&result)?;
         let response_any = Any::pack(&response)
-          .map_err(|e| Status::internal(format!("failed to encode response: {e}")))?;
+          .map_err(|e| crate::error::internal_status(format!("failed to encode response: {e}")))?;
 
         info!(
             handle = %String::from_utf8_lossy(&result.handle),
@@ -1800,7 +1804,7 @@ impl FlightServiceTrait for SagittaService {
           transaction_id: transaction_id.clone(),
         };
         let response_any = Any::pack(&response)
-          .map_err(|e| Status::internal(format!("failed to encode response: {e}")))?;
+          .map_err(|e| crate::error::internal_status(format!("failed to encode response: {e}")))?;
 
         info!(
             transaction_id = %String::from_utf8_lossy(&transaction_id),
@@ -1877,7 +1881,7 @@ impl FlightServiceTrait for SagittaService {
           savepoint_id: savepoint_id.clone(),
         };
         let response_any = Any::pack(&response)
-          .map_err(|e| Status::internal(format!("failed to encode response: {e}")))?;
+          .map_err(|e| crate::error::internal_status(format!("failed to encode response: {e}")))?;
 
         info!(
             transaction_id = %String::from_utf8_lossy(&request.transaction_id),
@@ -5829,6 +5833,141 @@ mod tests {
       .filter(|event| event.contains(&sentinel))
       .collect();
     assert!(leaks.is_empty(), "{leaks:#?}");
+  }
+
+  /// Intercepted queries, query data and updates log no literal from the SQL either.
+  #[tokio::test]
+  async fn test_intercepted_statement_events_never_carry_sql_literals() {
+    use arrow_flight::sql::{CommandStatementQuery, CommandStatementUpdate, ProstMessageExt};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct Claims;
+    #[tonic::async_trait]
+    impl crate::StatementInterceptor for Claims {
+      async fn intercept_update(&self, _sql: &str) -> crate::SqlResult<Option<i64>> {
+        Ok(Some(1))
+      }
+      async fn intercept_query(
+        &self,
+        _sql: &str,
+      ) -> crate::SqlResult<Option<crate::QueryInterception>> {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+          "n",
+          arrow_schema::DataType::Int64,
+          false,
+        )]));
+        let batch = arrow_array::RecordBatch::try_new(
+          schema.clone(),
+          vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64]))],
+        )
+        .unwrap();
+        Ok(Some(crate::QueryInterception {
+          schema,
+          batches: vec![batch],
+        }))
+      }
+    }
+
+    let sentinel = format!("sentinel{:032x}", rand::random::<u128>());
+    let captured = CapturedEvents::default();
+    let subscriber = tracing_subscriber::registry()
+      .with(captured.clone())
+      .with(tracing_subscriber::filter::LevelFilter::TRACE);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (service, _, token) =
+      service_with_auth(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
+    let service = service.with_interceptor(Arc::new(Claims));
+
+    let command = CommandStatementQuery {
+      query: format!("SELECT * FROM test.strings WHERE name = '{sentinel}'"),
+      transaction_id: None,
+    };
+    let info = service
+      .get_flight_info(token_request(
+        FlightDescriptor::new_cmd(command.as_any().encode_to_vec()),
+        &token,
+      ))
+      .await
+      .unwrap()
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let _: Vec<FlightData> = service
+      .do_get(token_request(ticket, &token))
+      .await
+      .unwrap()
+      .into_inner()
+      .try_collect()
+      .await
+      .unwrap();
+    service
+      .do_put_cmd(
+        CommandStatementUpdate {
+          query: format!("DELETE FROM test.strings WHERE name = '{sentinel}'"),
+          transaction_id: None,
+        }
+        .as_any()
+        .encode_to_vec()
+        .into(),
+        &caller("admin"),
+      )
+      .await
+      .unwrap();
+
+    let events = captured.0.lock().unwrap();
+    for name in ["query_intercepted", "update_intercepted"] {
+      let event = events
+        .iter()
+        .find(|event| event.contains(&format!("message={name}")))
+        .unwrap_or_else(|| panic!("no {name} event in {events:#?}"));
+      assert!(event.contains("statement_fingerprint="), "{event}");
+    }
+    let leaks: Vec<&String> = events
+      .iter()
+      .filter(|event| event.contains(&sentinel))
+      .collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+  }
+
+  /// An internal failure reaches the client as a generic message with a request id; the
+  /// detail is logged under that id and never sent.
+  #[test]
+  fn test_internal_errors_send_a_request_id_and_log_the_detail() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let sentinel = format!("sentinel{:032x}", rand::random::<u128>());
+    let captured = CapturedEvents::default();
+    let subscriber = tracing_subscriber::registry()
+      .with(captured.clone())
+      .with(tracing_subscriber::filter::LevelFilter::TRACE);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let statuses = [
+      Status::from(crate::SqlError::QueryExecution(format!(
+        "cannot cast '{sentinel}'"
+      ))),
+      Status::from(crate::SqlError::Internal(sentinel.clone())),
+      Status::from(crate::Error::Internal(sentinel.clone())),
+    ];
+
+    let events = captured.0.lock().unwrap();
+    assert_eq!(events.len(), statuses.len(), "{events:#?}");
+    for (status, event) in statuses.iter().zip(events.iter()) {
+      assert_eq!(status.code(), tonic::Code::Internal);
+      assert!(
+        !status.message().contains(&sentinel),
+        "{}",
+        status.message()
+      );
+      let request_id = status
+        .message()
+        .strip_prefix("internal error (request id ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("no request id in {}", status.message()));
+      assert!(event.contains("message=internal_error"), "{event}");
+      assert!(event.contains(request_id), "{event}");
+      assert!(event.contains(&sentinel), "{event}");
+    }
   }
 
   /// No `tracing` macro in this crate's source records a `query` or `sql` value, which would

@@ -132,9 +132,9 @@ impl From<SqlError> for tonic::Status {
       SqlError::TransactionNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::SavepointNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::InvalidTransactionAction(msg) => tonic::Status::invalid_argument(msg),
-      SqlError::Internal(msg) => tonic::Status::internal(msg),
-      SqlError::Arrow(e) => tonic::Status::internal(e.to_string()),
-      SqlError::QueryExecution(msg) => tonic::Status::internal(msg),
+      SqlError::Internal(msg) => crate::error::internal_status(msg),
+      SqlError::Arrow(e) => crate::error::internal_status(e),
+      SqlError::QueryExecution(msg) => crate::error::internal_status(msg),
       SqlError::ResourceExhausted(msg) => tonic::Status::resource_exhausted(msg),
       SqlError::Store(e) => tonic::Status::from(e),
     }
