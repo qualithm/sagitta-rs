@@ -517,10 +517,12 @@ impl SagittaService {
     match header {
       HandshakeHeader::Basic(username, password) => self.authenticate_basic(&username, &password),
       HandshakeHeader::Bearer(token) => match self.user_store.user_for_token(&token) {
-        Some(user) => (
-          HandshakeOutcome::Refreshed,
-          Ok(Some(self.user_store.create_token(&user))),
-        ),
+        Some(user) => {
+          // A refresh replaces the token, so repeated refreshes never fill the user's token cap.
+          let fresh = self.user_store.create_token(&user);
+          self.user_store.revoke_token(&token);
+          (HandshakeOutcome::Refreshed, Ok(Some(fresh)))
+        }
         None => (
           HandshakeOutcome::InvalidToken,
           Err(Status::unauthenticated("invalid or expired token")),
@@ -5995,6 +5997,16 @@ mod tests {
       service.user_store.user_for_token(&fresh).unwrap().username,
       "admin"
     );
+    // The refreshed token is revoked, so refreshing never fills the user's token cap.
+    assert!(service.user_store.user_for_token(&old).is_none());
+    let mut current = fresh;
+    for _ in 0..200 {
+      current = service
+        .authorize_handshake(&auth_metadata(Some(&format!("Bearer {current}"))), &[])
+        .unwrap()
+        .unwrap();
+    }
+    assert!(service.user_store.user_for_token(&current).is_some());
 
     let err = service
       .authorize_handshake(&auth_metadata(Some("Bearer not-a-token")), &[])

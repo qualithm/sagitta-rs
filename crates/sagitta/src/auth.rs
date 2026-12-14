@@ -540,6 +540,10 @@ mod tests {
   fn test_expired_token_is_refused_before_any_sweep() {
     let store = InMemoryUserStore::with_token_ttl(1);
     let token = store.create_token(&alice());
+    // A machine up for under two seconds has no instant that old to backdate to.
+    let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(2)) else {
+      return;
+    };
     store
       .tokens
       .write()
@@ -547,7 +551,7 @@ mod tests {
       .by_token
       .get_mut(&token)
       .unwrap()
-      .1 = Instant::now() - Duration::from_secs(2);
+      .1 = backdated;
     assert!(store.user_for_token(&token).is_none());
     assert_eq!(store.tokens.read().unwrap().len(), 1);
   }
@@ -556,10 +560,17 @@ mod tests {
   fn test_minting_sweeps_expired_tokens() {
     let store = InMemoryUserStore::with_token_ttl(10);
     let old = store.create_token(&alice());
+    let now = Instant::now();
+    let (Some(expired), Some(swept)) = (
+      now.checked_sub(Duration::from_secs(20)),
+      now.checked_sub(Duration::from_secs(5)),
+    ) else {
+      return;
+    };
     {
       let mut tokens = store.tokens.write().unwrap();
-      tokens.by_token.get_mut(&old).unwrap().1 = Instant::now() - Duration::from_secs(20);
-      tokens.last_sweep = Some(Instant::now() - Duration::from_secs(5));
+      tokens.by_token.get_mut(&old).unwrap().1 = expired;
+      tokens.last_sweep = Some(swept);
     }
     let fresh = store.create_token(&alice());
     let tokens = store.tokens.read().unwrap();
@@ -591,6 +602,21 @@ mod tests {
     }
     Fixed.revoke_token(&AuthToken::new("t"));
     assert!(Fixed.user_for_token(&AuthToken::new("t")).is_some());
+  }
+
+  #[test]
+  fn test_minting_order_stays_bounded_without_expiry() {
+    let store = InMemoryUserStore::with_token_ttl(0).with_token_limits(1000, 10);
+    for _ in 0..3000 {
+      store.create_token(&alice());
+    }
+    let tokens = store.tokens.read().unwrap();
+    assert_eq!(tokens.len(), 10);
+    assert!(
+      tokens.order.len() <= 10 + SWEEP_EVERY_INSERTS,
+      "{}",
+      tokens.order.len()
+    );
   }
 
   #[test]
