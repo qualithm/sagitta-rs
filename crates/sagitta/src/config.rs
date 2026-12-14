@@ -189,6 +189,38 @@ pub struct ServerConfig {
   /// `1`.
   #[serde(default = "crate::service::default_max_concurrent_authentications")]
   pub max_concurrent_authentications: usize,
+
+  /// The most HTTP/2 streams one connection may have open at once; a client holds further calls
+  /// until a stream closes. Defaults to 200; `0` is treated as `1`.
+  #[serde(default = "default_max_concurrent_streams")]
+  pub max_concurrent_streams: u32,
+
+  /// The most calls on one connection whose handler has not yet returned its response. A call
+  /// holds its slot until then, not until its stream ends: a DoGet, ListFlights or DoAction
+  /// result streams without one, while DoPut holds one for its whole upload, DoExchange while its
+  /// handler runs, and Handshake for the whole handshake. Keep it at or above
+  /// [`ServerConfig::max_concurrent_streams`] so calls past the limit wait for a stream rather
+  /// than meet [`ServerConfig::load_shed`]. Defaults to 200; `0` is treated as `1`.
+  #[serde(default = "default_max_concurrent_requests_per_connection")]
+  pub max_concurrent_requests_per_connection: usize,
+
+  /// Whether a call over [`ServerConfig::max_concurrent_requests_per_connection`] fails at once
+  /// with `RESOURCE_EXHAUSTED`, which default gRPC and Flight clients do not retry, rather than
+  /// waiting for a slot. Each shed call is counted in `sagitta_flight_rpc_shed_total` and logged.
+  /// Defaults to `true`.
+  #[serde(default = "default_load_shed")]
+  pub load_shed: bool,
+
+  /// The most streams a client may open and reset before the server accepts them, held at once,
+  /// before the server closes the connection; guards against a reset flood. Defaults to 20; `0`
+  /// is treated as `1`.
+  #[serde(default = "default_http2_max_pending_accept_reset_streams")]
+  pub http2_max_pending_accept_reset_streams: usize,
+
+  /// The most streams the server may reset for a protocol error on one connection before it
+  /// closes the connection. Defaults to 1024; `0` is treated as `1`.
+  #[serde(default = "default_http2_max_local_error_reset_streams")]
+  pub http2_max_local_error_reset_streams: usize,
 }
 
 impl Default for ServerConfig {
@@ -201,6 +233,11 @@ impl Default for ServerConfig {
       max_decompressed_message_bytes: default_max_decompressed_message_bytes(),
       max_decoded_stream_bytes: 0,
       max_concurrent_authentications: crate::service::default_max_concurrent_authentications(),
+      max_concurrent_streams: default_max_concurrent_streams(),
+      max_concurrent_requests_per_connection: default_max_concurrent_requests_per_connection(),
+      load_shed: default_load_shed(),
+      http2_max_pending_accept_reset_streams: default_http2_max_pending_accept_reset_streams(),
+      http2_max_local_error_reset_streams: default_http2_max_local_error_reset_streams(),
     }
   }
 }
@@ -214,6 +251,26 @@ impl ServerConfig {
       max_decoded_stream_bytes: self.max_decoded_stream_bytes,
     }
   }
+}
+
+fn default_max_concurrent_streams() -> u32 {
+  200
+}
+
+fn default_max_concurrent_requests_per_connection() -> usize {
+  200
+}
+
+fn default_load_shed() -> bool {
+  true
+}
+
+fn default_http2_max_pending_accept_reset_streams() -> usize {
+  20
+}
+
+fn default_http2_max_local_error_reset_streams() -> usize {
+  1024
 }
 
 fn default_max_decompressed_message_bytes() -> u64 {
@@ -554,6 +611,51 @@ handle_idle_timeout_ms = 1500
       DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES
     );
     assert_eq!(config.server.max_decoded_stream_bytes, 0);
+    assert_eq!(config.server.max_concurrent_streams, 200);
+    assert_eq!(config.server.max_concurrent_requests_per_connection, 200);
+    assert!(config.server.load_shed);
+    assert_eq!(config.server.http2_max_pending_accept_reset_streams, 20);
+    assert_eq!(config.server.http2_max_local_error_reset_streams, 1024);
+  }
+
+  #[test]
+  fn test_parse_admission_limits() {
+    let toml = r#"
+            [server]
+            max_concurrent_streams = 50
+            max_concurrent_requests_per_connection = 10
+            load_shed = false
+            http2_max_pending_accept_reset_streams = 5
+            http2_max_local_error_reset_streams = 64
+        "#;
+
+    let server = Config::parse_toml(toml).unwrap().server;
+    assert_eq!(server.max_concurrent_streams, 50);
+    assert_eq!(server.max_concurrent_requests_per_connection, 10);
+    assert!(!server.load_shed);
+    assert_eq!(server.http2_max_pending_accept_reset_streams, 5);
+    assert_eq!(server.http2_max_local_error_reset_streams, 64);
+
+    // An empty [server] table takes the same values as ServerConfig::default.
+    let parsed = Config::parse_toml("[server]\n").unwrap().server;
+    let default = ServerConfig::default();
+    assert_eq!(
+      parsed.max_concurrent_streams,
+      default.max_concurrent_streams
+    );
+    assert_eq!(
+      parsed.max_concurrent_requests_per_connection,
+      default.max_concurrent_requests_per_connection
+    );
+    assert_eq!(parsed.load_shed, default.load_shed);
+    assert_eq!(
+      parsed.http2_max_pending_accept_reset_streams,
+      default.http2_max_pending_accept_reset_streams
+    );
+    assert_eq!(
+      parsed.http2_max_local_error_reset_streams,
+      default.http2_max_local_error_reset_streams
+    );
   }
 
   #[test]
