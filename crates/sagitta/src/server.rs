@@ -1768,6 +1768,104 @@ mod tests {
     }
   }
 
+  /// Records the peer each handshake's `authenticate_from` receives.
+  #[derive(Default)]
+  struct PeerRecordingStore {
+    inner: InMemoryUserStore,
+    peers: std::sync::Mutex<Vec<Option<SocketAddr>>>,
+  }
+
+  impl UserStore for PeerRecordingStore {
+    fn authenticate(&self, _: &str, _: &str) -> Option<User> {
+      unreachable!("the handshake calls authenticate_from")
+    }
+    fn authenticate_from(
+      &self,
+      peer: Option<SocketAddr>,
+      username: &str,
+      password: &str,
+    ) -> Option<User> {
+      self.peers.lock().unwrap().push(peer);
+      self.inner.authenticate(username, password)
+    }
+    fn user_for_token(&self, token: &AuthToken) -> Option<User> {
+      self.inner.user_for_token(token)
+    }
+    fn create_token(&self, user: &User) -> AuthToken {
+      self.inner.create_token(user)
+    }
+  }
+
+  /// A Flight handshake over the wire hands the user store the caller's socket address, over
+  /// plain TCP with and without a connection limit and over TLS.
+  #[tokio::test]
+  async fn test_handshake_passes_peer_address_to_user_store() {
+    use prost::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pki = write_pki(dir.path());
+    let password = crate::auth::random_password();
+    for (tls, max_connections) in [(false, 0), (false, 4), (true, 0)] {
+      let mut store = PeerRecordingStore::default();
+      store
+        .inner
+        .add_user("admin", &password, AccessLevel::FullAccess);
+      let store = Arc::new(store);
+      let mut config = if tls {
+        Config::parse_toml(&format!(
+          "[tls]\ncert_path = \"{}\"\nkey_path = \"{}\"\n",
+          pki.cert_path, pki.key_path
+        ))
+        .unwrap()
+      } else {
+        Config::default()
+      };
+      config.server.max_connections = max_connections;
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let addr = listener.local_addr().unwrap();
+      let server = tokio::spawn(
+        Sagitta::builder()
+          .config(config)
+          .user_store(Arc::clone(&store) as Arc<dyn UserStore>)
+          .run(Some(listener), std::future::pending()),
+      );
+
+      let mut client = if tls {
+        tls_flight_client(addr, &pki, false).await
+      } else {
+        flight_client(addr).await
+      };
+      let payload = arrow_flight::BasicAuth {
+        username: "admin".to_string(),
+        password: password.clone(),
+      }
+      .encode_to_vec();
+      let request = arrow_flight::HandshakeRequest {
+        protocol_version: 0,
+        payload: payload.into(),
+      };
+      let mut responses = client
+        .handshake(futures::stream::iter([request]))
+        .await
+        .unwrap()
+        .into_inner();
+      while responses.message().await.unwrap().is_some() {}
+
+      let peers = store.peers.lock().unwrap().clone();
+      let [Some(peer)] = peers.as_slice() else {
+        panic!("tls={tls}: expected one handshake with a peer, got {peers:?}");
+      };
+      assert!(peer.ip().is_loopback(), "tls={tls}: {peer}");
+      assert_ne!(
+        peer.port(),
+        addr.port(),
+        "tls={tls}: got the server's own address"
+      );
+      assert_ne!(peer.port(), 0, "tls={tls}");
+      server.abort();
+    }
+  }
+
   /// Hold one TCP connection open without a ClientHello and assert a second client still
   /// completes its handshake and a Flight call.
   async fn assert_handshake_beside_idle_connection(mtls: bool) {

@@ -1,6 +1,7 @@
 //! Authentication types and utilities.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -154,8 +155,9 @@ impl std::fmt::Display for AuthToken {
 ///
 /// # Threading
 ///
-/// Handshake calls [`authenticate`](Self::authenticate), [`create_token`](Self::create_token)
-/// and [`revoke_token`](Self::revoke_token) on Tokio's blocking pool, at most
+/// Handshake calls [`authenticate_from`](Self::authenticate_from),
+/// [`create_token`](Self::create_token) and [`revoke_token`](Self::revoke_token) on Tokio's
+/// blocking pool, at most
 /// [`with_max_concurrent_authentications`](crate::SagittaService::with_max_concurrent_authentications)
 /// at once, so they may be slow: a password hash or a directory lookup. Every other RPC calls
 /// [`user_for_token`](Self::user_for_token) and
@@ -170,6 +172,23 @@ pub trait UserStore: Send + Sync {
   /// Validate credentials and return user if valid. Runs on the blocking pool; see the
   /// threading notes above.
   fn authenticate(&self, username: &str, password: &str) -> Option<User>;
+
+  /// Validate credentials sent from `peer`, the handshake caller's address, and return the user
+  /// if valid. Runs on the blocking pool; see the threading notes above.
+  ///
+  /// The Flight handshake calls this, so a store can key policy such as failure backoff on the
+  /// caller. `peer` is `None` when the transport has no socket address, such as a Unix socket
+  /// or an in-process call. The default ignores `peer` and calls
+  /// [`authenticate`](Self::authenticate).
+  fn authenticate_from(
+    &self,
+    peer: Option<SocketAddr>,
+    username: &str,
+    password: &str,
+  ) -> Option<User> {
+    let _ = peer;
+    self.authenticate(username, password)
+  }
 
   /// Look up user by token. Runs on the request path, so it must be cheap.
   fn user_for_token(&self, token: &AuthToken) -> Option<User>;

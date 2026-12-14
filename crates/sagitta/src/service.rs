@@ -562,6 +562,7 @@ impl SagittaService {
   /// Returns the token to hand the client, or `None` for an anonymous handshake.
   async fn authorize_handshake(
     &self,
+    peer: Option<std::net::SocketAddr>,
     metadata: &tonic::metadata::MetadataMap,
     payload: &[u8],
   ) -> Result<Option<AuthToken>, Status> {
@@ -581,6 +582,7 @@ impl SagittaService {
       let _permit = permit;
       Self::decide_handshake(
         user_store.as_ref(),
+        peer,
         anonymous_handshake,
         &metadata,
         &payload,
@@ -605,6 +607,7 @@ impl SagittaService {
   #[allow(clippy::result_large_err)]
   fn decide_handshake(
     user_store: &dyn UserStore,
+    peer: Option<std::net::SocketAddr>,
     anonymous_handshake: bool,
     metadata: &tonic::metadata::MetadataMap,
     payload: &[u8],
@@ -623,7 +626,7 @@ impl SagittaService {
     // Credentials in the payload, as BasicAuth, take precedence over the header.
     if !payload.is_empty() {
       return match BasicAuth::decode(payload) {
-        Ok(basic) => Self::authenticate_basic(user_store, &basic.username, &basic.password),
+        Ok(basic) => Self::authenticate_basic(user_store, peer, &basic.username, &basic.password),
         Err(e) => (
           HandshakeOutcome::MalformedCredentials,
           Err(Status::invalid_argument(format!(
@@ -635,7 +638,7 @@ impl SagittaService {
 
     match header {
       HandshakeHeader::Basic(username, password) => {
-        Self::authenticate_basic(user_store, &username, &password)
+        Self::authenticate_basic(user_store, peer, &username, &password)
       }
       HandshakeHeader::Bearer(token) => match user_store.user_for_token(&token) {
         Some(user) => {
@@ -657,14 +660,15 @@ impl SagittaService {
     }
   }
 
-  /// Check Basic credentials against the user store and issue a token.
+  /// Check Basic credentials from `peer` against the user store and issue a token.
   #[allow(clippy::result_large_err)]
   fn authenticate_basic(
     user_store: &dyn UserStore,
+    peer: Option<std::net::SocketAddr>,
     username: &str,
     password: &str,
   ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
-    match user_store.authenticate(username, password) {
+    match user_store.authenticate_from(peer, username, password) {
       Some(user) => {
         info!(username = %user.username, access = ?user.access, "user_authenticated");
         (
@@ -689,6 +693,8 @@ impl SagittaService {
     request: Request<Streaming<HandshakeRequest>>,
   ) -> Result<Response<BoxedFlightStream<HandshakeResponse>>, Status> {
     let metadata = request.metadata().clone();
+    // `None` when the transport has no socket address, such as a Unix socket.
+    let peer = request.remote_addr();
     let mut stream = request.into_inner();
     let handshake_request = stream
       .next()
@@ -697,7 +703,7 @@ impl SagittaService {
       .map_err(|e| Status::invalid_argument(format!("failed to read handshake: {e}")))?;
 
     let token = self
-      .authorize_handshake(&metadata, &handshake_request.payload)
+      .authorize_handshake(peer, &metadata, &handshake_request.payload)
       .await?;
     Self::handshake_response(handshake_request.protocol_version, token)
   }
@@ -6707,7 +6713,7 @@ mod tests {
         let header = header.clone();
         tokio::spawn(async move {
           service
-            .authorize_handshake(&auth_metadata(Some(&header)), &[])
+            .authorize_handshake(None, &auth_metadata(Some(&header)), &[])
             .await
         })
       })
@@ -6758,7 +6764,7 @@ mod tests {
         let header = header.clone();
         tokio::spawn(async move {
           service
-            .authorize_handshake(&auth_metadata(Some(&header)), &[])
+            .authorize_handshake(None, &auth_metadata(Some(&header)), &[])
             .await
         })
       })
@@ -6780,6 +6786,7 @@ mod tests {
       slow_handshake_service(std::time::Duration::from_millis(1), 0).await;
     let token = service
       .authorize_handshake(
+        None,
         &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
         &[],
       )
@@ -6807,6 +6814,7 @@ mod tests {
         let password = random_password();
         let err = service
           .authorize_handshake(
+            None,
             &auth_metadata(Some(&basic_header(&format!("{username}:{password}")))),
             &[],
           )
@@ -7011,7 +7019,7 @@ mod tests {
     let (service, _) = handshake_service().await;
     for value in ["Basic not-base64!!".to_string(), basic_header("no-colon")] {
       let err = service
-        .authorize_handshake(&auth_metadata(Some(&value)), &[])
+        .authorize_handshake(None, &auth_metadata(Some(&value)), &[])
         .await
         .unwrap_err();
       assert_eq!(err.code(), tonic::Code::Unauthenticated, "{value}");
@@ -7023,7 +7031,7 @@ mod tests {
   async fn test_handshake_refuses_unknown_scheme() {
     let (service, _) = handshake_service().await;
     let err = service
-      .authorize_handshake(&auth_metadata(Some("Digest abc")), &[])
+      .authorize_handshake(None, &auth_metadata(Some("Digest abc")), &[])
       .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -7035,6 +7043,7 @@ mod tests {
     let (service, password) = handshake_service().await;
     let token = service
       .authorize_handshake(
+        None,
         &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
         &[],
       )
@@ -7049,7 +7058,7 @@ mod tests {
     }
     .encode_to_vec();
     let token = service
-      .authorize_handshake(&auth_metadata(None), &payload)
+      .authorize_handshake(None, &auth_metadata(None), &payload)
       .await
       .unwrap()
       .unwrap();
@@ -7061,16 +7070,98 @@ mod tests {
     }
     .encode_to_vec();
     let err = service
-      .authorize_handshake(&auth_metadata(None), &wrong)
+      .authorize_handshake(None, &auth_metadata(None), &wrong)
       .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
 
     let err = service
-      .authorize_handshake(&auth_metadata(None), b"\xff\xff")
+      .authorize_handshake(None, &auth_metadata(None), b"\xff\xff")
       .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
+  }
+
+  /// Records the peer each `authenticate_from` call receives.
+  struct PeerRecordingStore {
+    inner: InMemoryUserStore,
+    peers: std::sync::Mutex<Vec<Option<std::net::SocketAddr>>>,
+  }
+
+  impl UserStore for PeerRecordingStore {
+    fn authenticate(&self, _: &str, _: &str) -> Option<crate::User> {
+      unreachable!("the handshake calls authenticate_from")
+    }
+
+    fn authenticate_from(
+      &self,
+      peer: Option<std::net::SocketAddr>,
+      username: &str,
+      password: &str,
+    ) -> Option<crate::User> {
+      self.peers.lock().unwrap().push(peer);
+      self.inner.authenticate(username, password)
+    }
+
+    fn user_for_token(&self, token: &crate::AuthToken) -> Option<crate::User> {
+      self.inner.user_for_token(token)
+    }
+
+    fn create_token(&self, user: &crate::User) -> crate::AuthToken {
+      self.inner.create_token(user)
+    }
+  }
+
+  /// Basic credentials in the header or the payload reach the store with the handshake's peer,
+  /// or `None` when it has none, and a wrong password still does.
+  #[tokio::test]
+  async fn test_handshake_passes_peer_to_user_store() {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let store = Arc::new(PeerRecordingStore {
+      inner: users,
+      peers: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = SagittaService::with_user_store(
+      Arc::new(crate::MemoryStore::new()),
+      Arc::clone(&store) as Arc<dyn UserStore>,
+    )
+    .await;
+    let peer: std::net::SocketAddr = "192.0.2.7:40123".parse().unwrap();
+
+    let header = auth_metadata(Some(&basic_header(&format!("admin:{password}"))));
+    assert!(
+      service
+        .authorize_handshake(Some(peer), &header, &[])
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let payload = BasicAuth {
+      username: "admin".to_string(),
+      password: random_password(),
+    }
+    .encode_to_vec();
+    assert!(
+      service
+        .authorize_handshake(None, &auth_metadata(None), &payload)
+        .await
+        .is_err()
+    );
+    assert_eq!(*store.peers.lock().unwrap(), [Some(peer), None]);
+  }
+
+  /// A store that implements only `authenticate` still signs callers in through the default
+  /// `authenticate_from`.
+  #[test]
+  fn test_authenticate_from_defaults_to_authenticate() {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let peer = Some("192.0.2.7:40123".parse().unwrap());
+    assert!(users.authenticate_from(peer, "admin", &password).is_some());
+    assert!(users.authenticate_from(None, "admin", "wrong").is_none());
   }
 
   #[tokio::test]
@@ -7080,7 +7171,7 @@ mod tests {
     let old = service.user_store.create_token(&user);
 
     let fresh = service
-      .authorize_handshake(&auth_metadata(Some(&format!("Bearer {old}"))), &[])
+      .authorize_handshake(None, &auth_metadata(Some(&format!("Bearer {old}"))), &[])
       .await
       .unwrap()
       .unwrap();
@@ -7094,7 +7185,11 @@ mod tests {
     let mut current = fresh;
     for _ in 0..200 {
       current = service
-        .authorize_handshake(&auth_metadata(Some(&format!("Bearer {current}"))), &[])
+        .authorize_handshake(
+          None,
+          &auth_metadata(Some(&format!("Bearer {current}"))),
+          &[],
+        )
         .await
         .unwrap()
         .unwrap();
@@ -7102,7 +7197,7 @@ mod tests {
     assert!(service.user_store.user_for_token(&current).is_some());
 
     let err = service
-      .authorize_handshake(&auth_metadata(Some("Bearer not-a-token")), &[])
+      .authorize_handshake(None, &auth_metadata(Some("Bearer not-a-token")), &[])
       .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -7113,7 +7208,7 @@ mod tests {
   async fn test_handshake_anonymous_only_when_enabled() {
     let (service, _) = handshake_service().await;
     let err = service
-      .authorize_handshake(&auth_metadata(None), &[])
+      .authorize_handshake(None, &auth_metadata(None), &[])
       .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -7122,7 +7217,7 @@ mod tests {
     let service = service.with_anonymous_handshake(true);
     assert!(
       service
-        .authorize_handshake(&auth_metadata(None), &[])
+        .authorize_handshake(None, &auth_metadata(None), &[])
         .await
         .unwrap()
         .is_none()
@@ -7130,7 +7225,7 @@ mod tests {
     // Opting in does not admit a malformed header.
     assert!(
       service
-        .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+        .authorize_handshake(None, &auth_metadata(Some("Basic !!")), &[])
         .await
         .is_err()
     );
@@ -7153,17 +7248,20 @@ mod tests {
       runtime.block_on(async {
         let _ = service
           .authorize_handshake(
+            None,
             &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
             &[],
           )
           .await;
         let _ = service
-          .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+          .authorize_handshake(None, &auth_metadata(Some("Basic !!")), &[])
           .await;
         let _ = service
-          .authorize_handshake(&auth_metadata(Some("Digest x")), &[])
+          .authorize_handshake(None, &auth_metadata(Some("Digest x")), &[])
           .await;
-        let _ = service.authorize_handshake(&auth_metadata(None), &[]).await;
+        let _ = service
+          .authorize_handshake(None, &auth_metadata(None), &[])
+          .await;
       });
     });
 
