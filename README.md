@@ -108,6 +108,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `max_connection_age_secs`               | `300`           | Seconds before GOAWAY makes a client reconnect (0 to disable)                      |
 | `[server]`   | `max_decompressed_message_bytes`        | `268435456`     | Most one compressed Arrow IPC message may decompress to                            |
 | `[server]`   | `max_decoded_stream_bytes`              | `0`             | Most one DoPut, DoExchange or parameter stream may decode to (0 = unlimited)       |
+| `[server]`   | `max_concurrent_authentications`        | CPU count       | Most handshakes checking passwords at once; the rest wait                          |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `max_transactions_per_principal`        | `16`            | Most transactions one principal may hold open (0 = unlimited)                      |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement or transaction may sit unused (0 = never expire) |

@@ -189,6 +189,14 @@ pub struct SagittaService {
   custom_actions: Vec<Arc<dyn CustomAction>>,
   ipc_limits: IpcLimits,
   anonymous_handshake: bool,
+  auth_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// The default most handshakes authenticated at once: one per available CPU, since each runs a
+/// blocking [`UserStore::authenticate`] (a password hash, say) on the blocking pool.
+#[must_use]
+pub fn default_max_concurrent_authentications() -> usize {
+  std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
 }
 
 /// What a Handshake's `authorization` header presents.
@@ -331,6 +339,9 @@ impl SagittaServiceBuilder {
       custom_actions: self.custom_actions,
       ipc_limits: IpcLimits::default(),
       anonymous_handshake: false,
+      auth_permits: Arc::new(tokio::sync::Semaphore::new(
+        default_max_concurrent_authentications(),
+      )),
     }
   }
 }
@@ -380,6 +391,16 @@ impl SagittaService {
   #[must_use]
   pub fn with_anonymous_handshake(mut self, enabled: bool) -> Self {
     self.anonymous_handshake = enabled;
+    self
+  }
+  /// Set the most handshakes that authenticate at once. Each runs the user store's
+  /// [`authenticate`](UserStore::authenticate) or token refresh on Tokio's blocking pool; the
+  /// rest wait for a slot, so slow password hashing never runs unbounded or stalls the async
+  /// workers serving other RPCs. Defaults to
+  /// [`default_max_concurrent_authentications`]; `0` is treated as `1`.
+  #[must_use]
+  pub fn with_max_concurrent_authentications(mut self, max: usize) -> Self {
+    self.auth_permits = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
     self
   }
 
@@ -469,13 +490,32 @@ impl SagittaService {
   /// count the outcome.
   ///
   /// Returns the token to hand the client, or `None` for an anonymous handshake.
-  #[allow(clippy::result_large_err)]
-  fn authorize_handshake(
+  async fn authorize_handshake(
     &self,
     metadata: &tonic::metadata::MetadataMap,
     payload: &[u8],
   ) -> Result<Option<AuthToken>, Status> {
-    let (outcome, result) = self.decide_handshake(metadata, payload);
+    // The user store may block (a password hash, a directory lookup), so the decision runs on the
+    // blocking pool, and the semaphore bounds how many run at once.
+    let permit = Arc::clone(&self.auth_permits)
+      .acquire_owned()
+      .await
+      .map_err(|_| Status::unavailable("authentication is unavailable"))?;
+    let user_store = Arc::clone(&self.user_store);
+    let anonymous_handshake = self.anonymous_handshake;
+    let metadata = metadata.clone();
+    let payload = payload.to_vec();
+    let (outcome, result) = tokio::task::spawn_blocking(move || {
+      let _permit = permit;
+      Self::decide_handshake(
+        user_store.as_ref(),
+        anonymous_handshake,
+        &metadata,
+        &payload,
+      )
+    })
+    .await
+    .map_err(|_| Status::internal("authentication failed to run"))?;
     crate::rpc_metrics::record_handshake(outcome.label());
     match &result {
       Ok(_) => debug!(outcome = outcome.label(), "handshake_accepted"),
@@ -486,7 +526,8 @@ impl SagittaService {
 
   #[allow(clippy::result_large_err)]
   fn decide_handshake(
-    &self,
+    user_store: &dyn UserStore,
+    anonymous_handshake: bool,
     metadata: &tonic::metadata::MetadataMap,
     payload: &[u8],
   ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
@@ -504,7 +545,7 @@ impl SagittaService {
     // Credentials in the payload, as BasicAuth, take precedence over the header.
     if !payload.is_empty() {
       return match BasicAuth::decode(payload) {
-        Ok(basic) => self.authenticate_basic(&basic.username, &basic.password),
+        Ok(basic) => Self::authenticate_basic(user_store, &basic.username, &basic.password),
         Err(e) => (
           HandshakeOutcome::MalformedCredentials,
           Err(Status::invalid_argument(format!(
@@ -515,12 +556,14 @@ impl SagittaService {
     }
 
     match header {
-      HandshakeHeader::Basic(username, password) => self.authenticate_basic(&username, &password),
-      HandshakeHeader::Bearer(token) => match self.user_store.user_for_token(&token) {
+      HandshakeHeader::Basic(username, password) => {
+        Self::authenticate_basic(user_store, &username, &password)
+      }
+      HandshakeHeader::Bearer(token) => match user_store.user_for_token(&token) {
         Some(user) => {
           // A refresh replaces the token, so repeated refreshes never fill the user's token cap.
-          let fresh = self.user_store.create_token(&user);
-          self.user_store.revoke_token(&token);
+          let fresh = user_store.create_token(&user);
+          user_store.revoke_token(&token);
           (HandshakeOutcome::Refreshed, Ok(Some(fresh)))
         }
         None => (
@@ -528,9 +571,7 @@ impl SagittaService {
           Err(Status::unauthenticated("invalid or expired token")),
         ),
       },
-      HandshakeHeader::Absent if self.anonymous_handshake => {
-        (HandshakeOutcome::Anonymous, Ok(None))
-      }
+      HandshakeHeader::Absent if anonymous_handshake => (HandshakeOutcome::Anonymous, Ok(None)),
       HandshakeHeader::Absent => (
         HandshakeOutcome::MissingCredentials,
         Err(Status::unauthenticated("missing credentials")),
@@ -541,16 +582,16 @@ impl SagittaService {
   /// Check Basic credentials against the user store and issue a token.
   #[allow(clippy::result_large_err)]
   fn authenticate_basic(
-    &self,
+    user_store: &dyn UserStore,
     username: &str,
     password: &str,
   ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
-    match self.user_store.authenticate(username, password) {
+    match user_store.authenticate(username, password) {
       Some(user) => {
         info!(username = %user.username, access = ?user.access, "user_authenticated");
         (
           HandshakeOutcome::Authenticated,
-          Ok(Some(self.user_store.create_token(&user))),
+          Ok(Some(user_store.create_token(&user))),
         )
       }
       None => {
@@ -577,7 +618,9 @@ impl SagittaService {
       .ok_or_else(|| Status::invalid_argument("empty handshake stream"))?
       .map_err(|e| Status::invalid_argument(format!("failed to read handshake: {e}")))?;
 
-    let token = self.authorize_handshake(&metadata, &handshake_request.payload)?;
+    let token = self
+      .authorize_handshake(&metadata, &handshake_request.payload)
+      .await?;
     Self::handshake_response(handshake_request.protocol_version, token)
   }
 
@@ -5815,6 +5858,161 @@ mod tests {
     (service, password)
   }
 
+  /// A user store whose `authenticate` blocks its thread for `delay`, like a password hash, and
+  /// records how many calls ran at once.
+  struct SlowUserStore {
+    inner: InMemoryUserStore,
+    delay: std::time::Duration,
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+  }
+
+  impl SlowUserStore {
+    fn new(inner: InMemoryUserStore, delay: std::time::Duration) -> Self {
+      Self {
+        inner,
+        delay,
+        active: std::sync::atomic::AtomicUsize::new(0),
+        peak: std::sync::atomic::AtomicUsize::new(0),
+      }
+    }
+  }
+
+  impl UserStore for SlowUserStore {
+    fn authenticate(&self, username: &str, password: &str) -> Option<crate::User> {
+      use std::sync::atomic::Ordering;
+      let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+      self.peak.fetch_max(now, Ordering::SeqCst);
+      std::thread::sleep(self.delay);
+      self.active.fetch_sub(1, Ordering::SeqCst);
+      self.inner.authenticate(username, password)
+    }
+
+    fn user_for_token(&self, token: &crate::AuthToken) -> Option<crate::User> {
+      self.inner.user_for_token(token)
+    }
+
+    fn create_token(&self, user: &crate::User) -> crate::AuthToken {
+      self.inner.create_token(user)
+    }
+  }
+
+  /// A service over a slow store holding `admin`, its password, and a token minted directly.
+  async fn slow_handshake_service(
+    delay: std::time::Duration,
+    max_authentications: usize,
+  ) -> (
+    Arc<SagittaService>,
+    Arc<SlowUserStore>,
+    String,
+    crate::AuthToken,
+  ) {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let user = users
+      .authenticate("admin", &password)
+      .expect("admin signs in");
+    let token = users.create_token(&user);
+    let store = Arc::new(SlowUserStore::new(users, delay));
+    let service = SagittaService::with_user_store(
+      Arc::new(crate::MemoryStore::new()),
+      Arc::clone(&store) as Arc<dyn UserStore>,
+    )
+    .await
+    .with_max_concurrent_authentications(max_authentications);
+    (Arc::new(service), store, password, token)
+  }
+
+  /// Slow password checks run off the async workers: with every worker's worth of handshakes
+  /// blocked in `authenticate`, a token-authenticated RPC still answers at once.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn test_slow_authenticate_does_not_stall_other_rpcs() {
+    let delay = std::time::Duration::from_millis(400);
+    let (service, store, password, token) = slow_handshake_service(delay, 8).await;
+
+    let header = basic_header(&format!("admin:{password}"));
+    let handshakes: Vec<_> = (0..8)
+      .map(|_| {
+        let service = Arc::clone(&service);
+        let header = header.clone();
+        tokio::spawn(async move {
+          service
+            .authorize_handshake(&auth_metadata(Some(&header)), &[])
+            .await
+        })
+      })
+      .collect();
+    // Let the handshakes reach the blocking pool.
+    while store.active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+      tokio::task::yield_now().await;
+    }
+
+    let started = std::time::Instant::now();
+    service
+      .list_flights(token_request(Criteria::default(), &token))
+      .await
+      .expect("a token-authenticated RPC is served");
+    assert!(
+      started.elapsed() < delay / 2,
+      "ListFlights waited {:?} behind the password checks",
+      started.elapsed()
+    );
+
+    for handshake in handshakes {
+      let token = handshake
+        .await
+        .expect("joined")
+        .expect("handshake succeeds");
+      assert!(token.is_some());
+    }
+  }
+
+  /// Handshakes beyond the limit wait for a slot instead of all running at once, and still
+  /// succeed.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn test_handshakes_beyond_the_limit_wait() {
+    let (service, store, password, _) =
+      slow_handshake_service(std::time::Duration::from_millis(50), 2).await;
+
+    let header = basic_header(&format!("admin:{password}"));
+    let handshakes: Vec<_> = (0..6)
+      .map(|_| {
+        let service = Arc::clone(&service);
+        let header = header.clone();
+        tokio::spawn(async move {
+          service
+            .authorize_handshake(&auth_metadata(Some(&header)), &[])
+            .await
+        })
+      })
+      .collect();
+    for handshake in handshakes {
+      let token = handshake
+        .await
+        .expect("joined")
+        .expect("handshake succeeds");
+      assert!(token.is_some());
+    }
+
+    assert_eq!(store.peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
+  async fn test_zero_max_authentications_still_serves_one_at_a_time() {
+    let (service, store, password, _) =
+      slow_handshake_service(std::time::Duration::from_millis(1), 0).await;
+    let token = service
+      .authorize_handshake(
+        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+        &[],
+      )
+      .await
+      .expect("handshake succeeds");
+    assert!(token.is_some());
+    assert_eq!(store.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+  }
+
   /// The public constructors install no users, so the insecure test users cannot sign in.
   #[tokio::test]
   async fn test_public_constructor_refuses_insecure_test_users() {
@@ -5836,6 +6034,7 @@ mod tests {
             &auth_metadata(Some(&basic_header(&format!("{username}:{password}")))),
             &[],
           )
+          .await
           .unwrap_err();
         assert_eq!(
           err.code(),
@@ -6037,6 +6236,7 @@ mod tests {
     for value in ["Basic not-base64!!".to_string(), basic_header("no-colon")] {
       let err = service
         .authorize_handshake(&auth_metadata(Some(&value)), &[])
+        .await
         .unwrap_err();
       assert_eq!(err.code(), tonic::Code::Unauthenticated, "{value}");
       assert!(err.message().contains("malformed credentials"), "{value}");
@@ -6048,6 +6248,7 @@ mod tests {
     let (service, _) = handshake_service().await;
     let err = service
       .authorize_handshake(&auth_metadata(Some("Digest abc")), &[])
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
     assert_eq!(err.message(), "unsupported authorization scheme");
@@ -6061,6 +6262,7 @@ mod tests {
         &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
         &[],
       )
+      .await
       .unwrap()
       .unwrap();
     assert!(service.user_store.user_for_token(&token).is_some());
@@ -6072,6 +6274,7 @@ mod tests {
     .encode_to_vec();
     let token = service
       .authorize_handshake(&auth_metadata(None), &payload)
+      .await
       .unwrap()
       .unwrap();
     assert!(service.user_store.user_for_token(&token).is_some());
@@ -6083,11 +6286,13 @@ mod tests {
     .encode_to_vec();
     let err = service
       .authorize_handshake(&auth_metadata(None), &wrong)
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
 
     let err = service
       .authorize_handshake(&auth_metadata(None), b"\xff\xff")
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
   }
@@ -6100,6 +6305,7 @@ mod tests {
 
     let fresh = service
       .authorize_handshake(&auth_metadata(Some(&format!("Bearer {old}"))), &[])
+      .await
       .unwrap()
       .unwrap();
     assert_ne!(fresh, old);
@@ -6113,6 +6319,7 @@ mod tests {
     for _ in 0..200 {
       current = service
         .authorize_handshake(&auth_metadata(Some(&format!("Bearer {current}"))), &[])
+        .await
         .unwrap()
         .unwrap();
     }
@@ -6120,6 +6327,7 @@ mod tests {
 
     let err = service
       .authorize_handshake(&auth_metadata(Some("Bearer not-a-token")), &[])
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
     assert_eq!(err.message(), "invalid or expired token");
@@ -6130,6 +6338,7 @@ mod tests {
     let (service, _) = handshake_service().await;
     let err = service
       .authorize_handshake(&auth_metadata(None), &[])
+      .await
       .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
     assert_eq!(err.message(), "missing credentials");
@@ -6138,6 +6347,7 @@ mod tests {
     assert!(
       service
         .authorize_handshake(&auth_metadata(None), &[])
+        .await
         .unwrap()
         .is_none()
     );
@@ -6145,25 +6355,40 @@ mod tests {
     assert!(
       service
         .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+        .await
         .is_err()
     );
   }
 
-  #[tokio::test]
-  async fn test_handshake_outcomes_are_counted() {
+  #[test]
+  fn test_handshake_outcomes_are_counted() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-    let (service, password) = handshake_service().await;
+    // The metrics are recorded on the calling task, so a current-thread runtime keeps them under
+    // this thread's local recorder.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .expect("runtime");
+    let (service, password) = runtime.block_on(handshake_service());
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     metrics::with_local_recorder(&recorder, || {
-      let _ = service.authorize_handshake(
-        &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
-        &[],
-      );
-      let _ = service.authorize_handshake(&auth_metadata(Some("Basic !!")), &[]);
-      let _ = service.authorize_handshake(&auth_metadata(Some("Digest x")), &[]);
-      let _ = service.authorize_handshake(&auth_metadata(None), &[]);
+      runtime.block_on(async {
+        let _ = service
+          .authorize_handshake(
+            &auth_metadata(Some(&basic_header(&format!("admin:{password}")))),
+            &[],
+          )
+          .await;
+        let _ = service
+          .authorize_handshake(&auth_metadata(Some("Basic !!")), &[])
+          .await;
+        let _ = service
+          .authorize_handshake(&auth_metadata(Some("Digest x")), &[])
+          .await;
+        let _ = service.authorize_handshake(&auth_metadata(None), &[]).await;
+      });
     });
 
     let mut outcomes: Vec<(String, u64)> = snapshotter

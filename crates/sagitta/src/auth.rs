@@ -151,11 +151,27 @@ impl std::fmt::Display for AuthToken {
 ///
 /// Implement this trait to integrate custom identity providers (LDAP,
 /// OAuth, database-backed, etc.).
+///
+/// # Threading
+///
+/// Handshake calls [`authenticate`](Self::authenticate), [`create_token`](Self::create_token)
+/// and [`revoke_token`](Self::revoke_token) on Tokio's blocking pool, at most
+/// [`with_max_concurrent_authentications`](crate::SagittaService::with_max_concurrent_authentications)
+/// at once, so they may be slow: a password hash or a directory lookup. Every other RPC calls
+/// [`user_for_token`](Self::user_for_token) and
+/// [`user_for_certificate`](Self::user_for_certificate) on the request path, on the async
+/// workers, so those must be cheap and must not block.
+///
+/// # Unknown users
+///
+/// Spend the same work on an unknown username as on a wrong password, for example by verifying
+/// against a fixed dummy hash, so response time does not reveal which usernames exist.
 pub trait UserStore: Send + Sync {
-  /// Validate credentials and return user if valid.
+  /// Validate credentials and return user if valid. Runs on the blocking pool; see the
+  /// threading notes above.
   fn authenticate(&self, username: &str, password: &str) -> Option<User>;
 
-  /// Look up user by token.
+  /// Look up user by token. Runs on the request path, so it must be cheap.
   fn user_for_token(&self, token: &AuthToken) -> Option<User>;
 
   /// Create and store a token for an authenticated user.

@@ -308,7 +308,8 @@ impl Sagitta {
       .build()
       .await
       .with_handle_limits(config.sessions.handle_limits())
-      .with_anonymous_handshake(self.anonymous_handshake);
+      .with_anonymous_handshake(self.anonymous_handshake)
+      .with_max_concurrent_authentications(config.server.max_concurrent_authentications);
 
     service = service.with_ipc_limits(config.server.ipc_limits());
 
