@@ -74,6 +74,15 @@ impl From<FlightError> for Error {
   }
 }
 
+/// An `INTERNAL` status for a client: a generic message naming a request id.
+/// The detail, which may quote a statement or stored values, goes only to the
+/// server log under the same id.
+pub(crate) fn internal_status(detail: impl std::fmt::Display) -> Status {
+  let request_id = format!("{:016x}", rand::random::<u64>());
+  tracing::error!(request_id = %request_id, error = %detail, "internal_error");
+  Status::internal(format!("internal error (request id {request_id})"))
+}
+
 impl From<Error> for Status {
   fn from(err: Error) -> Self {
     match err {
@@ -83,13 +92,13 @@ impl From<Error> for Status {
       Error::PermissionDenied(msg) => Status::permission_denied(msg),
       Error::Unimplemented(msg) => Status::unimplemented(msg),
       Error::Aborted(msg) => Status::aborted(msg),
-      Error::Internal(msg) => Status::internal(msg),
+      Error::Internal(msg) => internal_status(msg),
       Error::Unavailable(msg) => Status::unavailable(msg),
       Error::DeadlineExceeded(msg) => Status::deadline_exceeded(msg),
       Error::Cancelled(msg) => Status::cancelled(msg),
       Error::ResourceExhausted(msg) => Status::resource_exhausted(msg),
-      Error::Arrow(e) => Status::internal(e.to_string()),
-      Error::Flight(e) => Status::internal(e.to_string()),
+      Error::Arrow(e) => internal_status(e),
+      Error::Flight(e) => internal_status(e),
     }
   }
 }
