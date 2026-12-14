@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::Stream;
+use tonic::codegen::http;
 use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::{info, warn};
@@ -353,7 +354,7 @@ impl Sagitta {
           "sagitta starting"
       );
 
-      let router = server.add_service(FlightServiceServer::new(service));
+      let router = server.add_service(flight_service(service, &config.server));
       let listener = bind(listener, addr).await?;
       let incoming = TlsIncoming::new(
         listener,
@@ -367,7 +368,7 @@ impl Sagitta {
     }
 
     info!(address = %addr, tls = false, "sagitta starting");
-    let router = server.add_service(FlightServiceServer::new(service));
+    let router = server.add_service(flight_service(service, &config.server));
 
     if max_connections > 0 {
       info!(max_connections, "connection limit active");
@@ -398,8 +399,8 @@ async fn bind(listener: Option<TcpListener>, addr: SocketAddr) -> io::Result<Tcp
   }
 }
 
-/// The admission limits `transport` applies, with each count of 0 raised to 1 so no setting
-/// leaves a limit unset.
+/// The admission limits `transport` and [`Admitted`] apply, with each count of 0 raised to 1 so no
+/// setting leaves a limit unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Admission {
   max_concurrent_streams: u32,
@@ -423,16 +424,179 @@ impl Admission {
   }
 }
 
+/// The message a shed call fails with.
+const SHED_MESSAGE: &str = "too many active requests on this connection";
+
+/// `service` as the Flight gRPC service, under `server`'s per-connection request limit.
+fn flight_service(
+  service: SagittaService,
+  server: &ServerConfig,
+) -> Admitted<FlightServiceServer<SagittaService>> {
+  Admitted::new(FlightServiceServer::new(service), Admission::new(server))
+}
+
+/// A service that admits at most `concurrency_limit_per_connection` calls per connection whose
+/// handler has not yet returned its response; a call holds its slot until then. Past the limit a
+/// call waits for a slot, or with `load_shed` fails at once with `RESOURCE_EXHAUSTED`, counted and
+/// logged. tonic's own limit sheds out of sight of every layer, so this replaces it.
+#[derive(Clone)]
+struct Admitted<S> {
+  inner: S,
+  gate: Arc<AdmissionGate>,
+}
+
+/// The per-connection slots [`Admitted`] hands out, shared by every clone.
+struct AdmissionGate {
+  limit: usize,
+  load_shed: bool,
+  connections: std::sync::Mutex<ConnectionSlots>,
+  shed_warning: std::sync::Mutex<WarnLimiter>,
+}
+
+/// One semaphore per connection, keyed by its local and remote address. Each call in flight holds
+/// the semaphore, so an entry dies with the connection's last call; dead entries are swept as the
+/// map grows.
+struct ConnectionSlots {
+  slots: std::collections::HashMap<(SocketAddr, SocketAddr), std::sync::Weak<Semaphore>>,
+  sweep_at: usize,
+}
+
+/// The map size below which [`ConnectionSlots`] never sweeps.
+const MIN_SWEEP_AT: usize = 64;
+
+impl<S> Admitted<S> {
+  fn new(inner: S, admission: Admission) -> Self {
+    Self {
+      inner,
+      gate: Arc::new(AdmissionGate {
+        limit: admission.concurrency_limit_per_connection,
+        load_shed: admission.load_shed,
+        connections: std::sync::Mutex::new(ConnectionSlots {
+          slots: std::collections::HashMap::new(),
+          sweep_at: MIN_SWEEP_AT,
+        }),
+        shed_warning: std::sync::Mutex::new(WarnLimiter::new(WARN_INTERVAL)),
+      }),
+    }
+  }
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for Admitted<S> {
+  const NAME: &'static str = S::NAME;
+}
+
+/// The local and remote address of the connection `request` arrived on, from the connect info
+/// every listener here attaches.
+fn connection_key<B>(request: &http::Request<B>) -> Option<(SocketAddr, SocketAddr)> {
+  let extensions = request.extensions();
+  let tcp = extensions.get::<TcpConnectInfo>().or_else(|| {
+    extensions
+      .get::<tonic::transport::server::TlsConnectInfo<TcpConnectInfo>>()
+      .map(tonic::transport::server::TlsConnectInfo::get_ref)
+  })?;
+  Some((tcp.local_addr()?, tcp.remote_addr()?))
+}
+
+impl AdmissionGate {
+  /// The semaphore for the connection `key` names, made on its first call.
+  fn semaphore(&self, key: (SocketAddr, SocketAddr)) -> Arc<Semaphore> {
+    let mut connections = self
+      .connections
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(semaphore) = connections
+      .slots
+      .get(&key)
+      .and_then(std::sync::Weak::upgrade)
+    {
+      return semaphore;
+    }
+    if connections.slots.len() >= connections.sweep_at {
+      connections
+        .slots
+        .retain(|_, semaphore| semaphore.strong_count() > 0);
+      connections.sweep_at = (connections.slots.len() * 2).max(MIN_SWEEP_AT);
+    }
+    let semaphore = Arc::new(Semaphore::new(self.limit));
+    connections.slots.insert(key, Arc::downgrade(&semaphore));
+    semaphore
+  }
+
+  /// Count a shed call and warn, at most once per [`WARN_INTERVAL`].
+  fn shed(&self, remote_addr: SocketAddr) {
+    crate::rpc_metrics::record_shed();
+    let admitted = self
+      .shed_warning
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .admit(Instant::now());
+    if let Some(suppressed) = admitted {
+      warn!(
+        remote_addr = %remote_addr,
+        limit = self.limit,
+        suppressed,
+        "request_shed"
+      );
+    }
+  }
+}
+
+impl<S> tonic::codegen::Service<http::Request<tonic::body::Body>> for Admitted<S>
+where
+  S: tonic::codegen::Service<
+      http::Request<tonic::body::Body>,
+      Response = http::Response<tonic::body::Body>,
+      Error = std::convert::Infallible,
+    > + Clone
+    + Send
+    + 'static,
+  S::Future: Send + 'static,
+{
+  type Response = http::Response<tonic::body::Body>;
+  type Error = std::convert::Infallible;
+  type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+  fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    self.inner.poll_ready(cx)
+  }
+
+  fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+    // The ready service is the one to call; leave a fresh clone in its place.
+    let clone = self.inner.clone();
+    let mut inner = std::mem::replace(&mut self.inner, clone);
+    let Some(key) = connection_key(&request) else {
+      return Box::pin(inner.call(request));
+    };
+    let semaphore = self.gate.semaphore(key);
+    if self.gate.load_shed {
+      let Ok(permit) = semaphore.try_acquire_owned() else {
+        self.gate.shed(key.1);
+        let response = tonic::Status::resource_exhausted(SHED_MESSAGE).into_http();
+        return Box::pin(std::future::ready(Ok(response)));
+      };
+      return Box::pin(async move {
+        let response = inner.call(request).await;
+        drop(permit);
+        response
+      });
+    }
+    Box::pin(async move {
+      let permit = semaphore.acquire_owned().await;
+      let response = inner.call(request).await;
+      drop(permit);
+      response
+    })
+  }
+}
+
 /// The tonic transport for `server`: TCP keepalive, a connection age after which the server
 /// sends GOAWAY so clients reconnect and spread over replicas behind a per-connection balancer,
-/// and the per-connection admission limits. tonic's own defaults leave streams per connection
-/// uncapped and h2's reset-flood guards off, so every limit is set explicitly.
+/// and the HTTP/2 stream limits. tonic's own defaults leave streams per connection uncapped and
+/// h2's reset-flood guards off, so every limit is set explicitly; [`Admitted`] limits the calls.
 fn transport(server: &ServerConfig) -> Server {
   let admission = Admission::new(server);
   let mut builder = Server::builder()
     .max_concurrent_streams(admission.max_concurrent_streams)
-    .concurrency_limit_per_connection(admission.concurrency_limit_per_connection)
-    .load_shed(admission.load_shed)
     .http2_max_pending_accept_reset_streams(admission.http2_max_pending_accept_reset_streams)
     .http2_max_local_error_reset_streams(admission.http2_max_local_error_reset_streams);
   if server.tcp_keepalive_secs > 0 {
@@ -870,7 +1034,7 @@ mod tests {
       counter.fetch_add(1, Ordering::SeqCst);
       conn
     });
-    let router = transport(server).add_service(FlightServiceServer::new(service));
+    let router = transport(server).add_service(flight_service(service, server));
     tokio::spawn(router.serve_with_incoming(incoming));
     (addr, accepted)
   }
@@ -950,7 +1114,7 @@ mod tests {
       defaults,
       Admission {
         max_concurrent_streams: 200,
-        concurrency_limit_per_connection: 128,
+        concurrency_limit_per_connection: 200,
         load_shed: true,
         http2_max_pending_accept_reset_streams: Some(20),
         http2_max_local_error_reset_streams: Some(1024),
@@ -1044,7 +1208,7 @@ mod tests {
       .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = transport(server).add_service(FlightServiceServer::new(service));
+    let router = transport(server).add_service(flight_service(service, server));
     tokio::spawn(
       router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
@@ -1078,13 +1242,72 @@ mod tests {
   }
 
   /// Over one connection, a call past the per-connection request limit fails at once with
-  /// RESOURCE_EXHAUSTED, tonic's code for a shed call, while the running call holds its slot, and the connection serves again after.
-  #[tokio::test]
-  async fn test_calls_over_the_request_limit_are_shed() {
+  /// RESOURCE_EXHAUSTED and is counted while the running call holds its slot, and the connection
+  /// serves again after.
+  #[test]
+  fn test_calls_over_the_request_limit_are_shed() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
     let server = ServerConfig {
       max_concurrent_streams: 2,
       max_concurrent_requests_per_connection: 1,
       load_shed: true,
+      ..ServerConfig::default()
+    };
+    // The server's tasks run on this thread, so the shed counter lands in its local recorder.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let action = HeldAction::new();
+    metrics::with_local_recorder(&recorder, || {
+      runtime.block_on(async {
+        let (client, token) = serve_held(&server, action.clone()).await;
+
+        let first = tokio::spawn(call_held(client.clone(), token.clone()));
+        action.wait_entered(1).await;
+
+        for _ in 0..3 {
+          assert_eq!(
+            call_held(client.clone(), token.clone()).await,
+            tonic::Code::ResourceExhausted
+          );
+        }
+
+        action.release.add_permits(2);
+        assert_eq!(first.await.unwrap(), tonic::Code::Ok);
+        assert_eq!(call_held(client, token).await, tonic::Code::Ok);
+      });
+    });
+    assert_eq!(
+      action
+        .max_in_flight
+        .load(std::sync::atomic::Ordering::SeqCst),
+      1
+    );
+
+    let shed: Vec<DebugValue> = snapshotter
+      .snapshot()
+      .into_vec()
+      .into_iter()
+      .filter(|(key, ..)| key.key().name() == "sagitta_rpc_shed_total")
+      .map(|(.., value)| value)
+      .collect();
+    assert_eq!(shed, vec![DebugValue::Counter(3)]);
+  }
+
+  /// Over one connection with load shedding off, a call past the request limit waits for the
+  /// running call's slot rather than fail.
+  #[tokio::test]
+  async fn test_calls_over_the_request_limit_wait_without_load_shed() {
+    use std::sync::atomic::Ordering;
+
+    let server = ServerConfig {
+      max_concurrent_streams: 2,
+      max_concurrent_requests_per_connection: 1,
+      load_shed: false,
       ..ServerConfig::default()
     };
     let action = HeldAction::new();
@@ -1092,23 +1315,15 @@ mod tests {
 
     let first = tokio::spawn(call_held(client.clone(), token.clone()));
     action.wait_entered(1).await;
-
-    for _ in 0..3 {
-      assert_eq!(
-        call_held(client.clone(), token.clone()).await,
-        tonic::Code::ResourceExhausted
-      );
-    }
+    let second = tokio::spawn(call_held(client, token));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*action.entered.borrow(), 1);
+    assert!(!second.is_finished());
 
     action.release.add_permits(2);
     assert_eq!(first.await.unwrap(), tonic::Code::Ok);
-    assert_eq!(call_held(client, token).await, tonic::Code::Ok);
-    assert_eq!(
-      action
-        .max_in_flight
-        .load(std::sync::atomic::Ordering::SeqCst),
-      1
-    );
+    assert_eq!(second.await.unwrap(), tonic::Code::Ok);
+    assert_eq!(action.max_in_flight.load(Ordering::SeqCst), 1);
   }
 
   /// Over one connection, calls past the stream limit wait for a stream rather than fail: every

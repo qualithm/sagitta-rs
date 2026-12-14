@@ -44,18 +44,23 @@ max_decoded_stream_bytes = 0
 # max_concurrent_authentications = 8
 # Most HTTP/2 streams one connection may have open; the client holds further calls until one
 # closes (0 is treated as 1)
-max_concurrent_streams = 200
-# Most calls one connection may have running at once (0 is treated as 1)
-max_concurrent_requests_per_connection = 128
-# Fail a call over max_concurrent_requests_per_connection at once with RESOURCE_EXHAUSTED; false
-# makes it wait for a running call to finish
-load_shed = true
+# max_concurrent_streams = 200
+# Most calls on one connection whose handler has not yet returned its response (0 is treated as
+# 1). A call holds its slot only until then: DoGet, ListFlights and DoAction results stream without
+# one; DoPut holds one for its whole upload, DoExchange while its handler runs, and Handshake for
+# the whole handshake. At or above max_concurrent_streams, calls past the limit wait for a stream
+# instead of being refused
+# max_concurrent_requests_per_connection = 200
+# Fail a call over max_concurrent_requests_per_connection at once with RESOURCE_EXHAUSTED, which
+# default gRPC and Flight clients do not retry, counted in sagitta_rpc_shed_total and logged; false
+# makes it wait for a slot
+# load_shed = true
 # Most streams a client may open and reset before the server accepts them, held at once, before
 # the server closes the connection (0 is treated as 1)
-http2_max_pending_accept_reset_streams = 20
+# http2_max_pending_accept_reset_streams = 20
 # Most streams the server may reset for a protocol error on one connection before closing it (0 is
 # treated as 1)
-http2_max_local_error_reset_streams = 1024
+# http2_max_local_error_reset_streams = 1024
 
 # Per-principal limits on open prepared statements and transactions
 [sessions]

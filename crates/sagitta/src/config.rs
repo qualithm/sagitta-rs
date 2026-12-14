@@ -195,13 +195,19 @@ pub struct ServerConfig {
   #[serde(default = "default_max_concurrent_streams")]
   pub max_concurrent_streams: u32,
 
-  /// The most calls one connection may have running at once; see [`ServerConfig::load_shed`] for
-  /// what happens to the rest. Defaults to 128; `0` is treated as `1`.
+  /// The most calls on one connection whose handler has not yet returned its response. A call
+  /// holds its slot until then, not until its stream ends: a DoGet, ListFlights or DoAction
+  /// result streams without one, while DoPut holds one for its whole upload, DoExchange while its
+  /// handler runs, and Handshake for the whole handshake. Keep it at or above
+  /// [`ServerConfig::max_concurrent_streams`] so calls past the limit wait for a stream rather
+  /// than meet [`ServerConfig::load_shed`]. Defaults to 200; `0` is treated as `1`.
   #[serde(default = "default_max_concurrent_requests_per_connection")]
   pub max_concurrent_requests_per_connection: usize,
 
   /// Whether a call over [`ServerConfig::max_concurrent_requests_per_connection`] fails at once
-  /// with `RESOURCE_EXHAUSTED`, rather than waiting for a running call to finish. Defaults to `true`.
+  /// with `RESOURCE_EXHAUSTED`, which default gRPC and Flight clients do not retry, rather than
+  /// waiting for a slot. Each shed call is counted in `sagitta_rpc_shed_total` and logged.
+  /// Defaults to `true`.
   #[serde(default = "default_load_shed")]
   pub load_shed: bool,
 
@@ -252,7 +258,7 @@ fn default_max_concurrent_streams() -> u32 {
 }
 
 fn default_max_concurrent_requests_per_connection() -> usize {
-  128
+  200
 }
 
 fn default_load_shed() -> bool {
@@ -606,7 +612,7 @@ handle_idle_timeout_ms = 1500
     );
     assert_eq!(config.server.max_decoded_stream_bytes, 0);
     assert_eq!(config.server.max_concurrent_streams, 200);
-    assert_eq!(config.server.max_concurrent_requests_per_connection, 128);
+    assert_eq!(config.server.max_concurrent_requests_per_connection, 200);
     assert!(config.server.load_shed);
     assert_eq!(config.server.http2_max_pending_accept_reset_streams, 20);
     assert_eq!(config.server.http2_max_local_error_reset_streams, 1024);

@@ -26,6 +26,11 @@ pub(crate) fn record_handshake(outcome: &'static str) {
   counter!("sagitta_flight_rpc_handshakes_total", "outcome" => outcome).increment(1);
 }
 
+/// Count a call refused at once because its connection was at its request limit.
+pub(crate) fn record_shed() {
+  counter!("sagitta_rpc_shed_total").increment(1);
+}
+
 /// Time `fut` and record its outcome as a Flight RPC under `method`.
 ///
 /// Lets a handler be instrumented where it is testable, rather than at the
