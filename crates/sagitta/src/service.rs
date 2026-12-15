@@ -6193,10 +6193,20 @@ mod tests {
   /// log SQL text.
   #[test]
   fn test_no_log_field_records_sql_text() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+      for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+          dirs.push(path);
+        } else {
+          files.push(path);
+        }
+      }
+    }
     let mut offenders = Vec::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-      let path = entry.unwrap().path();
+    for path in files {
       let source = std::fs::read_to_string(&path).unwrap();
       let mut in_macro = false;
       for (number, line) in source.lines().enumerate() {
