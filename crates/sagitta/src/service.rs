@@ -7161,7 +7161,11 @@ mod tests {
     users.add_user("admin", &password, AccessLevel::FullAccess);
     let peer = Some("192.0.2.7:40123".parse().unwrap());
     assert!(users.authenticate_from(peer, "admin", &password).is_some());
-    assert!(users.authenticate_from(None, "admin", "wrong").is_none());
+    assert!(
+      users
+        .authenticate_from(None, "admin", &random_password())
+        .is_none()
+    );
   }
 
   #[tokio::test]
