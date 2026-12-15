@@ -26,7 +26,8 @@ format = "pretty"
 
 # Server configuration
 [server]
-# Graceful shutdown timeout in seconds
+# Longest wait, in seconds, for in-flight calls to finish after SIGTERM or SIGINT (0 = no
+# wait); calls still running then end when the process exits
 shutdown_timeout_secs = 30
 # Idle seconds before TCP keepalive probes start (0 to disable)
 tcp_keepalive_secs = 60

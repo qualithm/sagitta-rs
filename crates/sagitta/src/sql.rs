@@ -1,14 +1,13 @@
 //! Flight SQL command handling.
 
 use std::collections::HashMap;
-use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::DataPath;
 use crate::Store;
-use crate::store::store_for_caller;
+use crate::store::{lock_table, store_for_caller};
 use arrow_array::RecordBatch;
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
@@ -36,12 +35,10 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
-  AssignmentTarget, ConflictTarget, Expr as SqlExpr, Ident, Insert as UpsertInsert,
-  Merge as SqlMerge, MergeAction, MergeClauseKind, MergeInsertKind, MergeUpdateKind, ObjectName,
-  OnConflictAction, OnInsert, Statement as SqlStatement, TableFactor as SqlTableFactor,
-  TableObject, visit_expressions_mut,
+  FromTable, Ident, ObjectName, OnInsert, Statement as SqlStatement, TableFactor as SqlTableFactor,
+  TableObject,
 };
-use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::parser::Parser as SqlParser;
 use futures::Stream;
 use prost::Message;
@@ -53,6 +50,8 @@ use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor}
 use crate::provider::StoreTableProvider;
 use crate::statement_cache::StatementCache;
 use crate::statement_log::{statement_fingerprint, statement_kind};
+
+mod rewrite;
 
 /// Column an UPDATE projects to record whether a row matched its predicate.
 const UPDATE_MATCH_COLUMN: &str = "__sagitta_update_match";
@@ -252,6 +251,29 @@ fn object_name_column(name: &ObjectName) -> SqlResult<String> {
     .ok_or_else(|| SqlError::SyntaxError("invalid column name".to_string()))
 }
 
+/// The store path an object name names, each part normalized.
+fn object_name_path(name: &ObjectName) -> SqlResult<DataPath> {
+  let segments = name
+    .0
+    .iter()
+    .map(|part| {
+      part
+        .as_ident()
+        .map(normalize_ident)
+        .ok_or_else(|| SqlError::SyntaxError("invalid table name".to_string()))
+    })
+    .collect::<SqlResult<Vec<_>>>()?;
+  checked_path(segments)
+}
+
+/// The name of a plain table reference, or `None` for any other relation.
+fn factor_table_name(factor: SqlTableFactor) -> Option<ObjectName> {
+  match factor {
+    SqlTableFactor::Table { name, .. } => Some(name),
+    _ => None,
+  }
+}
+
 /// A double-quoted SQL identifier.
 fn quote_sql_ident(name: &str) -> String {
   format!("\"{}\"", name.replace('"', "\"\""))
@@ -267,151 +289,6 @@ fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> SqlResult<RecordBat
     .map(|(field, column)| datafusion::arrow::compute::cast(column, field.data_type()))
     .collect::<Result<Vec<_>, _>>()?;
   Ok(RecordBatch::try_new(schema.clone(), columns)?)
-}
-
-/// What a MERGE WHEN clause does to the row it picks.
-enum MergeEffect {
-  /// Set these columns to these SQL expressions (UPDATE or INSERT).
-  Write(HashMap<String, String>),
-  /// Remove the target row.
-  Delete,
-  /// Leave the row as it is (DO NOTHING).
-  Skip,
-}
-
-/// One MERGE WHEN clause: its optional AND condition and its effect.
-struct MergeStep {
-  condition: Option<String>,
-  effect: MergeEffect,
-}
-
-/// The store path a MERGE table names, and the name its columns are
-/// qualified with: the alias, or else the table's own name.
-fn merge_table(factor: &SqlTableFactor, role: &str) -> SqlResult<(DataPath, String)> {
-  let SqlTableFactor::Table {
-    name,
-    alias,
-    args: None,
-    with_hints,
-    version: None,
-    with_ordinality: false,
-    partitions,
-    json_path: None,
-    sample: None,
-    index_hints,
-  } = factor
-  else {
-    return Err(SqlError::UnsupportedCommand(format!(
-      "MERGE {role} must be a plain table"
-    )));
-  };
-  if !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty() {
-    return Err(SqlError::UnsupportedCommand(format!(
-      "MERGE {role} must be a plain table"
-    )));
-  }
-  if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
-    return Err(SqlError::UnsupportedCommand(format!(
-      "column aliases on the MERGE {role}"
-    )));
-  }
-  let segments = name
-    .0
-    .iter()
-    .map(|part| {
-      part
-        .as_ident()
-        .map(normalize_ident)
-        .ok_or_else(|| SqlError::SyntaxError("invalid table name".to_string()))
-    })
-    .collect::<SqlResult<Vec<_>>>()?;
-  let reference = match alias {
-    Some(alias) => normalize_ident(&alias.name),
-    None => segments.last().cloned().unwrap_or_default(),
-  };
-  Ok((checked_path(segments)?, reference))
-}
-
-/// A SQL expression giving the 1-based index of the first step whose
-/// condition holds, or 0 when none does.
-fn merge_pick(steps: &[MergeStep]) -> String {
-  if steps.is_empty() {
-    return "0".to_string();
-  }
-  let arms = steps
-    .iter()
-    .enumerate()
-    .map(|(i, step)| {
-      let condition = step.condition.as_deref().unwrap_or("TRUE");
-      format!("WHEN ({condition}) THEN {}", i + 1)
-    })
-    .collect::<Vec<_>>()
-    .join(" ");
-  format!("CASE {arms} ELSE 0 END")
-}
-
-/// A SQL expression for `column`: the value the picked step writes, or
-/// `fallback` when the picked step writes none.
-fn merge_column(steps: &[MergeStep], pick: &str, column: &str, fallback: &str) -> String {
-  let arms = steps
-    .iter()
-    .enumerate()
-    .filter_map(|(i, step)| match &step.effect {
-      MergeEffect::Write(values) => values
-        .get(column)
-        .map(|value| format!("WHEN {} THEN ({value})", i + 1)),
-      _ => None,
-    })
-    .collect::<Vec<_>>();
-  if arms.is_empty() {
-    fallback.to_string()
-  } else {
-    format!("CASE ({pick}) {} ELSE {fallback} END", arms.join(" "))
-  }
-}
-
-/// The comma-separated 1-based indexes of the steps whose effect matches.
-fn merge_effect_ids(steps: &[MergeStep], wanted: impl Fn(&MergeEffect) -> bool) -> String {
-  steps
-    .iter()
-    .enumerate()
-    .filter(|(_, step)| wanted(&step.effect))
-    .map(|(i, _)| (i + 1).to_string())
-    .collect::<Vec<_>>()
-    .join(", ")
-}
-
-/// Point an ON CONFLICT DO UPDATE expression at the upsert's relations:
-/// `EXCLUDED.c` reads the statement row (`_nv`), and a bare or
-/// table-qualified column reads the existing row (`_existing`).
-fn rewrite_upsert_expr(expr: &mut SqlExpr, qualifiers: &[String]) {
-  let _ = visit_expressions_mut(expr, |e| {
-    match e {
-      SqlExpr::Identifier(ident) => {
-        let column = normalize_ident(ident);
-        *e = SqlExpr::CompoundIdentifier(vec![
-          Ident::new("_existing"),
-          Ident::with_quote('"', column),
-        ]);
-      }
-      SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
-        let qualifier = normalize_ident(&parts[0]);
-        let column = normalize_ident(&parts[1]);
-        let relation = if qualifier == "excluded" {
-          Some("_nv")
-        } else if qualifiers.contains(&qualifier) {
-          Some("_existing")
-        } else {
-          None
-        };
-        if let Some(relation) = relation {
-          *parts = vec![Ident::new(relation), Ident::with_quote('"', column)];
-        }
-      }
-      _ => {}
-    }
-    ControlFlow::<()>::Continue(())
-  });
 }
 
 /// Result of executing a SQL query via `CommandStatementQuery`.
@@ -1046,31 +923,24 @@ impl SqlEngine {
     store: &Arc<dyn Store>,
     query: &str,
   ) -> SqlResult<(DataPath, i64)> {
-    let query_upper = query.trim().to_uppercase();
-
-    // Handle ALTER TABLE (not supported by DataFusion)
-    if query_upper.starts_with("ALTER") {
-      return self.execute_alter_table(store, query).await;
-    }
-
-    // Handle MERGE / UPSERT (not supported by DataFusion)
-    if query_upper.starts_with("MERGE") {
-      let mut statements = SqlParser::parse_sql(&PostgreSqlDialect {}, query)
-        .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
-      return match (statements.pop(), statements.is_empty()) {
-        (Some(SqlStatement::Merge(merge)), true) => self.execute_merge(store, merge).await,
-        _ => Err(SqlError::SyntaxError(
-          "expected a single MERGE statement".to_string(),
-        )),
-      };
-    }
-
-    // Handle INSERT...ON CONFLICT (not supported by DataFusion)
-    if query_upper.starts_with("INSERT")
-      && query_upper.contains("ON CONFLICT")
-      && let Some(insert) = Self::parse_upsert(query)?
+    // DataFusion plans none of ALTER TABLE, MERGE and INSERT ... ON CONFLICT,
+    // so they are picked out of the parsed statement and rewritten. Anything
+    // else, a statement that does not parse included, goes to DataFusion.
+    if let Ok(mut statements) = SqlParser::parse_sql(&PostgreSqlDialect {}, query)
+      && statements.len() == 1
     {
-      return self.execute_upsert(store, insert).await;
+      match statements.pop() {
+        Some(SqlStatement::AlterTable(alter)) => {
+          return self.execute_alter_table(store, alter).await;
+        }
+        Some(SqlStatement::Merge(merge)) => return self.execute_merge(store, merge).await,
+        Some(SqlStatement::Insert(insert))
+          if matches!(insert.on, Some(OnInsert::OnConflict(_))) =>
+        {
+          return self.execute_upsert(store, insert).await;
+        }
+        _ => {}
+      }
     }
 
     let ctx = self.statement_context(store).await?;
@@ -1091,6 +961,9 @@ impl SqlEngine {
         ..
       }) => {
         let path = self.table_reference_to_path(table_name)?;
+        // Held from the statement's read to its write, so no other write to
+        // the table lands in between.
+        let _write = lock_table(&path).await;
 
         match op {
           WriteOp::Insert(_insert_op) => {
@@ -1313,6 +1186,7 @@ impl SqlEngine {
     match ddl {
       DdlStatement::CreateMemoryTable(create) => {
         let path = self.table_reference_to_path(&create.name)?;
+        let _write = lock_table(&path).await;
 
         // Check if table already exists
         if store.contains(&path).await.map_err(store_error)? {
@@ -1368,6 +1242,7 @@ impl SqlEngine {
         name, if_exists, ..
       }) => {
         let path = self.table_reference_to_path(name)?;
+        let _write = lock_table(&path).await;
 
         if !store.contains(&path).await.map_err(store_error)? {
           if *if_exists {
@@ -1699,984 +1574,6 @@ impl SqlEngine {
       .and_then(|b| b.project(outer))
       .and_then(|b| b.build())
       .map_err(|e| SqlError::QueryExecution(e.to_string()))
-  }
-
-  /// Execute an ALTER TABLE statement.
-  ///
-  /// Supported operations:
-  /// - ALTER TABLE table_name ADD [COLUMN] column_name data_type
-  /// - ALTER TABLE table_name DROP [COLUMN] column_name
-  /// - ALTER TABLE table_name RENAME [COLUMN] old_name TO new_name
-  async fn execute_alter_table(
-    &self,
-    store: &Arc<dyn Store>,
-    query: &str,
-  ) -> SqlResult<(DataPath, i64)> {
-    let query_lower = query.trim().to_lowercase();
-
-    // Parse: ALTER TABLE table_name ...
-    let after_alter = query_lower
-      .strip_prefix("alter")
-      .ok_or_else(|| SqlError::SyntaxError("invalid ALTER syntax".to_string()))?
-      .trim_start();
-
-    let after_table = after_alter
-      .strip_prefix("table")
-      .ok_or_else(|| SqlError::SyntaxError("expected TABLE after ALTER".to_string()))?
-      .trim_start();
-
-    // Extract table name (until ADD, DROP, or RENAME)
-    let table_end = after_table
-      .find(" add ")
-      .or_else(|| after_table.find(" drop "))
-      .or_else(|| after_table.find(" rename "))
-      .ok_or_else(|| {
-        SqlError::SyntaxError("expected ADD, DROP, or RENAME in ALTER TABLE".to_string())
-      })?;
-
-    let table_name = after_table[..table_end].trim();
-    let operation = &after_table[table_end + 1..].trim();
-    let path = self.parse_table_name(table_name)?;
-
-    // Get current schema
-    let current_schema = store
-      .get_schema(&path)
-      .await
-      .map_err(|e| table_error(e, path.to_string()))?;
-
-    // Get current batches
-    let current_batches: Vec<Arc<RecordBatch>> = {
-      use futures::TryStreamExt;
-      let stream = store.get_batches(&path).await.map_err(store_error)?;
-      let owned: Vec<RecordBatch> = stream
-        .try_collect()
-        .await
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
-      owned.into_iter().map(Arc::new).collect()
-    };
-    let (new_schema, new_batches) = if operation.starts_with("add ") {
-      self.alter_add_column(operation, &current_schema, &current_batches)?
-    } else if operation.starts_with("drop ") {
-      self.alter_drop_column(operation, &current_schema, &current_batches)?
-    } else if operation.starts_with("rename ") {
-      self.alter_rename_column(operation, &current_schema, &current_batches)?
-    } else {
-      return Err(SqlError::UnsupportedCommand(
-        "only ADD, DROP, RENAME operations are supported".to_string(),
-      ));
-    };
-
-    // `put` overwrites, so a failed write leaves the original table in place.
-    let batches: Vec<RecordBatch> = new_batches.into_iter().map(|b| (*b).clone()).collect();
-    store
-      .put(path.clone(), new_schema, batches)
-      .await
-      .map_err(store_error)?;
-
-    self.register_table_in_catalog(&path).await;
-
-    info!(path = %path, "ALTER TABLE executed");
-
-    Ok((path, 0))
-  }
-
-  /// Execute ADD COLUMN operation.
-  fn alter_add_column(
-    &self,
-    operation: &str,
-    current_schema: &SchemaRef,
-    current_batches: &[Arc<RecordBatch>],
-  ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
-    let after_add = operation.strip_prefix("add ").unwrap().trim_start();
-
-    // Skip optional COLUMN keyword
-    let column_part = if after_add.starts_with("column ") {
-      after_add.strip_prefix("column ").unwrap().trim_start()
-    } else {
-      after_add
-    };
-
-    // Parse: column_name data_type [NOT NULL] [DEFAULT ...]
-    let parts: Vec<&str> = column_part.split_whitespace().collect();
-    if parts.len() < 2 {
-      return Err(SqlError::SyntaxError(
-        "expected column_name data_type".to_string(),
-      ));
-    }
-
-    let column_name = parts[0];
-    let data_type_str = parts[1].to_uppercase();
-    let nullable = !column_part.to_uppercase().contains("NOT NULL");
-
-    let data_type = self.parse_data_type(&data_type_str)?;
-
-    // Check if column already exists
-    if current_schema.field_with_name(column_name).is_ok() {
-      return Err(SqlError::InvalidCommand(format!(
-        "column '{column_name}' already exists"
-      )));
-    }
-
-    // Create new schema with added column
-    let mut fields: Vec<Field> = current_schema
-      .fields()
-      .iter()
-      .map(|f| f.as_ref().clone())
-      .collect();
-    fields.push(Field::new(column_name, data_type.clone(), nullable));
-    let new_schema = Arc::new(Schema::new(fields));
-
-    // Create new batches with null values for the new column
-    let new_batches = self.add_null_column_to_batches(
-      current_batches,
-      column_name,
-      &data_type,
-      nullable,
-      &new_schema,
-    )?;
-
-    Ok((new_schema, new_batches))
-  }
-
-  /// Execute DROP COLUMN operation.
-  fn alter_drop_column(
-    &self,
-    operation: &str,
-    current_schema: &SchemaRef,
-    current_batches: &[Arc<RecordBatch>],
-  ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
-    let after_drop = operation.strip_prefix("drop ").unwrap().trim_start();
-
-    // Skip optional COLUMN keyword
-    let column_name = if after_drop.starts_with("column ") {
-      after_drop.strip_prefix("column ").unwrap().trim_start()
-    } else {
-      after_drop
-    };
-
-    let column_name = column_name.split_whitespace().next().unwrap_or(column_name);
-
-    // Check if column exists
-    let column_idx = current_schema
-      .index_of(column_name)
-      .map_err(|_| SqlError::InvalidCommand(format!("column '{column_name}' not found")))?;
-
-    // Can't drop the last column
-    if current_schema.fields().len() == 1 {
-      return Err(SqlError::InvalidCommand(
-        "cannot drop the last column".to_string(),
-      ));
-    }
-
-    // Create new schema without the column
-    let fields: Vec<Field> = current_schema
-      .fields()
-      .iter()
-      .enumerate()
-      .filter(|(i, _)| *i != column_idx)
-      .map(|(_, f)| f.as_ref().clone())
-      .collect();
-    let new_schema = Arc::new(Schema::new(fields));
-
-    // Create new batches without the column
-    let new_batches = self.drop_column_from_batches(current_batches, column_idx, &new_schema)?;
-
-    Ok((new_schema, new_batches))
-  }
-
-  /// Execute RENAME COLUMN operation.
-  fn alter_rename_column(
-    &self,
-    operation: &str,
-    current_schema: &SchemaRef,
-    current_batches: &[Arc<RecordBatch>],
-  ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
-    let after_rename = operation.strip_prefix("rename ").unwrap().trim_start();
-
-    // Skip optional COLUMN keyword
-    let column_part = if after_rename.starts_with("column ") {
-      after_rename.strip_prefix("column ").unwrap().trim_start()
-    } else {
-      after_rename
-    };
-
-    // Parse: old_name TO new_name
-    let parts: Vec<&str> = column_part.split_whitespace().collect();
-    let to_idx = parts
-      .iter()
-      .position(|&p| p == "to")
-      .ok_or_else(|| SqlError::SyntaxError("expected old_name TO new_name".to_string()))?;
-
-    if to_idx == 0 || to_idx + 1 >= parts.len() {
-      return Err(SqlError::SyntaxError(
-        "expected old_name TO new_name".to_string(),
-      ));
-    }
-
-    let old_name = parts[to_idx - 1];
-    let new_name = parts[to_idx + 1];
-
-    // Check if old column exists
-    let column_idx = current_schema
-      .index_of(old_name)
-      .map_err(|_| SqlError::InvalidCommand(format!("column '{old_name}' not found")))?;
-
-    // Check if new name already exists
-    if current_schema.field_with_name(new_name).is_ok() {
-      return Err(SqlError::InvalidCommand(format!(
-        "column '{new_name}' already exists"
-      )));
-    }
-
-    // Create new schema with renamed column
-    let fields: Vec<Field> = current_schema
-      .fields()
-      .iter()
-      .enumerate()
-      .map(|(i, f)| {
-        if i == column_idx {
-          Field::new(new_name, f.data_type().clone(), f.is_nullable())
-        } else {
-          f.as_ref().clone()
-        }
-      })
-      .collect();
-    let new_schema = Arc::new(Schema::new(fields));
-
-    // Recreate batches with new schema (data is the same, just schema changes)
-    let new_batches = self.rename_column_in_batches(current_batches, &new_schema)?;
-
-    Ok((new_schema, new_batches))
-  }
-
-  /// Parse a SQL data type string into an Arrow DataType.
-  fn parse_data_type(&self, type_str: &str) -> SqlResult<arrow_schema::DataType> {
-    use arrow_schema::DataType;
-
-    let type_upper = type_str.to_uppercase();
-    let dt = match type_upper.as_str() {
-      "INT" | "INTEGER" | "INT32" => DataType::Int32,
-      "BIGINT" | "INT64" => DataType::Int64,
-      "SMALLINT" | "INT16" => DataType::Int16,
-      "TINYINT" | "INT8" => DataType::Int8,
-      "FLOAT" | "FLOAT32" | "REAL" => DataType::Float32,
-      "DOUBLE" | "FLOAT64" => DataType::Float64,
-      "BOOLEAN" | "BOOL" => DataType::Boolean,
-      "VARCHAR" | "TEXT" | "STRING" | "UTF8" => DataType::Utf8,
-      "BINARY" | "BYTEA" | "BLOB" => DataType::Binary,
-      "DATE" | "DATE32" => DataType::Date32,
-      "TIMESTAMP" => DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
-      _ => {
-        // Check for VARCHAR(n) or similar
-        if type_upper.starts_with("VARCHAR") || type_upper.starts_with("CHAR") {
-          DataType::Utf8
-        } else {
-          return Err(SqlError::SyntaxError(format!(
-            "unknown data type: {type_str}"
-          )));
-        }
-      }
-    };
-
-    Ok(dt)
-  }
-
-  /// Add a null column to all batches.
-  fn add_null_column_to_batches(
-    &self,
-    batches: &[Arc<RecordBatch>],
-    _column_name: &str,
-    data_type: &arrow_schema::DataType,
-    _nullable: bool,
-    new_schema: &SchemaRef,
-  ) -> SqlResult<Vec<Arc<RecordBatch>>> {
-    use arrow_array::{ArrayRef, new_null_array};
-
-    let mut new_batches = Vec::with_capacity(batches.len());
-
-    for batch in batches {
-      let num_rows = batch.num_rows();
-      let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-
-      // Create null array for the new column
-      let null_array = new_null_array(data_type, num_rows);
-      columns.push(null_array);
-
-      let new_batch = RecordBatch::try_new(new_schema.clone(), columns)
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
-      new_batches.push(Arc::new(new_batch));
-    }
-
-    Ok(new_batches)
-  }
-
-  /// Drop a column from all batches.
-  fn drop_column_from_batches(
-    &self,
-    batches: &[Arc<RecordBatch>],
-    column_idx: usize,
-    new_schema: &SchemaRef,
-  ) -> SqlResult<Vec<Arc<RecordBatch>>> {
-    use arrow_array::ArrayRef;
-
-    let mut new_batches = Vec::with_capacity(batches.len());
-
-    for batch in batches {
-      let columns: Vec<ArrayRef> = batch
-        .columns()
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != column_idx)
-        .map(|(_, col)| col.clone())
-        .collect();
-
-      let new_batch = RecordBatch::try_new(new_schema.clone(), columns)
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
-      new_batches.push(Arc::new(new_batch));
-    }
-
-    Ok(new_batches)
-  }
-
-  /// Rename a column in all batches (just recreate with new schema).
-  fn rename_column_in_batches(
-    &self,
-    batches: &[Arc<RecordBatch>],
-    new_schema: &SchemaRef,
-  ) -> SqlResult<Vec<Arc<RecordBatch>>> {
-    let mut new_batches = Vec::with_capacity(batches.len());
-
-    for batch in batches {
-      let new_batch = RecordBatch::try_new(new_schema.clone(), batch.columns().to_vec())
-        .map_err(|e| SqlError::Internal(e.to_string()))?;
-      new_batches.push(Arc::new(new_batch));
-    }
-
-    Ok(new_batches)
-  }
-
-  /// Execute a MERGE statement (SQL:2003 MERGE syntax).
-  ///
-  /// Each target row with a source match takes the first `WHEN MATCHED`
-  /// clause whose condition holds, and each unmatched source row the first
-  /// `WHEN NOT MATCHED` clause. Rows no clause picks stay as they were. A
-  /// target row with more than one source match fails the statement.
-  async fn execute_merge(
-    &self,
-    store: &Arc<dyn Store>,
-    merge: SqlMerge,
-  ) -> SqlResult<(DataPath, i64)> {
-    if merge.output.is_some() {
-      return Err(SqlError::UnsupportedCommand(
-        "MERGE with an OUTPUT clause".to_string(),
-      ));
-    }
-
-    let (target_path, target_ref) = merge_table(&merge.table, "target")?;
-    let target_schema = store
-      .get_schema(&target_path)
-      .await
-      .map_err(|e| table_error(e, target_path.to_string()))?;
-    let target_sql = self.qualified_table_sql(&target_path)?;
-
-    let (source_sql, source_ref) = match &merge.source {
-      SqlTableFactor::Derived {
-        lateral: false,
-        subquery,
-        alias: Some(alias),
-        sample: None,
-      } if alias.columns.is_empty() => (format!("({subquery})"), normalize_ident(&alias.name)),
-      factor @ SqlTableFactor::Table { .. } => {
-        let (source_path, source_ref) = merge_table(factor, "source")?;
-        store
-          .get_schema(&source_path)
-          .await
-          .map_err(|e| table_error(e, source_path.to_string()))?;
-        (self.qualified_table_sql(&source_path)?, source_ref)
-      }
-      _ => {
-        return Err(SqlError::UnsupportedCommand(
-          "MERGE source must be a table or an aliased subquery".to_string(),
-        ));
-      }
-    };
-    if source_ref == target_ref {
-      return Err(SqlError::SyntaxError(
-        "MERGE target and source need distinct names; add an alias".to_string(),
-      ));
-    }
-
-    let target_columns: Vec<String> = target_schema
-      .fields()
-      .iter()
-      .map(|f| f.name().clone())
-      .collect();
-    let require_column = |name: &str| -> SqlResult<()> {
-      if target_columns.iter().any(|c| c == name) {
-        Ok(())
-      } else {
-        Err(SqlError::SyntaxError(format!(
-          "column {name} does not exist in {target_path}"
-        )))
-      }
-    };
-
-    // Sort the WHEN clauses into matched and not-matched lists, in order.
-    let mut matched: Vec<MergeStep> = Vec::new();
-    let mut not_matched: Vec<MergeStep> = Vec::new();
-    for clause in merge.clauses {
-      let condition = clause.predicate.as_ref().map(ToString::to_string);
-      match (clause.clause_kind, clause.action) {
-        (MergeClauseKind::Matched, MergeAction::Update(update)) => {
-          if update.update_predicate.is_some() || update.delete_predicate.is_some() {
-            return Err(SqlError::UnsupportedCommand(
-              "WHERE on a MERGE UPDATE action".to_string(),
-            ));
-          }
-          let MergeUpdateKind::Set(assignments) = update.kind else {
-            return Err(SqlError::UnsupportedCommand(
-              "MERGE UPDATE SET *".to_string(),
-            ));
-          };
-          let mut values = HashMap::new();
-          for assignment in assignments {
-            let column = match &assignment.target {
-              AssignmentTarget::ColumnName(name) => object_name_column(name)?,
-              AssignmentTarget::Tuple(_) => {
-                return Err(SqlError::UnsupportedCommand(
-                  "tuple assignment in MERGE UPDATE".to_string(),
-                ));
-              }
-            };
-            require_column(&column)?;
-            if values
-              .insert(column, assignment.value.to_string())
-              .is_some()
-            {
-              return Err(SqlError::SyntaxError(
-                "a column is assigned more than once in MERGE UPDATE".to_string(),
-              ));
-            }
-          }
-          matched.push(MergeStep {
-            condition,
-            effect: MergeEffect::Write(values),
-          });
-        }
-        (MergeClauseKind::Matched, MergeAction::Delete { .. }) => matched.push(MergeStep {
-          condition,
-          effect: MergeEffect::Delete,
-        }),
-        (
-          kind @ (MergeClauseKind::Matched
-          | MergeClauseKind::NotMatched
-          | MergeClauseKind::NotMatchedByTarget),
-          MergeAction::DoNothing { .. },
-        ) => {
-          let step = MergeStep {
-            condition,
-            effect: MergeEffect::Skip,
-          };
-          if matches!(kind, MergeClauseKind::Matched) {
-            matched.push(step);
-          } else {
-            not_matched.push(step);
-          }
-        }
-        (
-          MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
-          MergeAction::Insert(insert),
-        ) => {
-          if insert.insert_predicate.is_some() {
-            return Err(SqlError::UnsupportedCommand(
-              "WHERE on a MERGE INSERT action".to_string(),
-            ));
-          }
-          let MergeInsertKind::Values(values) = insert.kind else {
-            return Err(SqlError::UnsupportedCommand(
-              "MERGE INSERT without a VALUES list".to_string(),
-            ));
-          };
-          let [row] = values.rows.as_slice() else {
-            return Err(SqlError::SyntaxError(
-              "MERGE INSERT takes exactly one VALUES row".to_string(),
-            ));
-          };
-          let columns: Vec<String> = if insert.columns.is_empty() {
-            target_columns.clone()
-          } else {
-            insert
-              .columns
-              .iter()
-              .map(object_name_column)
-              .collect::<SqlResult<Vec<_>>>()?
-          };
-          if columns.len() != row.content.len() {
-            return Err(SqlError::SyntaxError(
-              "MERGE INSERT column count does not match value count".to_string(),
-            ));
-          }
-          let mut row_values = HashMap::new();
-          for (column, value) in columns.into_iter().zip(&row.content) {
-            require_column(&column)?;
-            if row_values.insert(column, value.to_string()).is_some() {
-              return Err(SqlError::SyntaxError(
-                "a column is listed more than once in MERGE INSERT".to_string(),
-              ));
-            }
-          }
-          not_matched.push(MergeStep {
-            condition,
-            effect: MergeEffect::Write(row_values),
-          });
-        }
-        (MergeClauseKind::NotMatchedBySource, _) => {
-          return Err(SqlError::UnsupportedCommand(
-            "WHEN NOT MATCHED BY SOURCE".to_string(),
-          ));
-        }
-        (kind, action) => {
-          return Err(SqlError::SyntaxError(format!(
-            "WHEN {kind} cannot take the action {action}"
-          )));
-        }
-      }
-    }
-
-    let t = quote_sql_ident(&target_ref);
-    let s = quote_sql_ident(&source_ref);
-    let on = merge.on.to_string();
-    let ctx = self.statement_context(store).await?;
-    let run = |sql: String| {
-      let ctx = ctx.clone();
-      async move {
-        let df = ctx
-          .sql_with_options(&sql, read_only_sql_options())
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-        df.collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))
-      }
-    };
-    let row_count =
-      |batches: &[RecordBatch]| -> i64 { batches.iter().map(|b| b.num_rows() as i64).sum() };
-
-    // A target row may match at most one source row.
-    let cardinality_query = format!(
-      "SELECT 1 FROM (SELECT *, row_number() OVER () AS \"__sagitta_rid\" FROM {target_sql}) {t} \
-       INNER JOIN {source_sql} {s} ON {on} \
-       GROUP BY {t}.\"__sagitta_rid\" HAVING COUNT(*) > 1 LIMIT 1"
-    );
-    if row_count(&run(cardinality_query).await?) > 0 {
-      return Err(SqlError::InvalidCommand(
-        "MERGE matched a target row to more than one source row".to_string(),
-      ));
-    }
-
-    let mut all_batches: Vec<RecordBatch> = Vec::new();
-    let mut affected_count: i64 = 0;
-
-    // Target rows with no source match stay as they are.
-    let unmatched_query = format!(
-      "SELECT {} FROM {target_sql} {t} \
-       WHERE NOT EXISTS (SELECT 1 FROM {source_sql} {s} WHERE {on})",
-      target_columns
-        .iter()
-        .map(|c| format!("{t}.{}", quote_sql_ident(c)))
-        .collect::<Vec<_>>()
-        .join(", ")
-    );
-    all_batches.extend(run(unmatched_query).await?);
-
-    // Matched target rows: the first clause whose condition holds decides.
-    let matched_join = format!("FROM {target_sql} {t} INNER JOIN {source_sql} {s} ON {on}");
-    let pick = merge_pick(&matched);
-    let columns = target_columns
-      .iter()
-      .map(|c| {
-        let keep = format!("{t}.{}", quote_sql_ident(c));
-        format!(
-          "{} AS {}",
-          merge_column(&matched, &pick, c, &keep),
-          quote_sql_ident(c)
-        )
-      })
-      .collect::<Vec<_>>()
-      .join(", ");
-    let deleted = merge_effect_ids(&matched, |e| matches!(e, MergeEffect::Delete));
-    let kept_filter = if deleted.is_empty() {
-      String::new()
-    } else {
-      format!("WHERE ({pick}) NOT IN ({deleted})")
-    };
-    all_batches.extend(run(format!("SELECT {columns} {matched_join} {kept_filter}")).await?);
-    let changed = merge_effect_ids(&matched, |e| !matches!(e, MergeEffect::Skip));
-    if !changed.is_empty() {
-      affected_count += row_count(
-        &run(format!(
-          "SELECT 1 {matched_join} WHERE ({pick}) IN ({changed})"
-        ))
-        .await?,
-      );
-    }
-
-    // Source rows with no target match: the first clause decides the insert.
-    let inserted = merge_effect_ids(&not_matched, |e| matches!(e, MergeEffect::Write(_)));
-    if !inserted.is_empty() {
-      let pick = merge_pick(&not_matched);
-      let columns = target_columns
-        .iter()
-        .map(|c| {
-          format!(
-            "{} AS {}",
-            merge_column(&not_matched, &pick, c, "NULL"),
-            quote_sql_ident(c)
-          )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-      let inserted_batches = run(format!(
-        "SELECT {columns} FROM {source_sql} {s} \
-         WHERE NOT EXISTS (SELECT 1 FROM {target_sql} {t} WHERE {on}) \
-         AND ({pick}) IN ({inserted})"
-      ))
-      .await?;
-      affected_count += row_count(&inserted_batches);
-      all_batches.extend(inserted_batches);
-    }
-
-    // Write back to target, in the target's column types.
-    let all_batches = all_batches
-      .iter()
-      .map(|batch| conform_batch(batch, &target_schema))
-      .collect::<SqlResult<Vec<_>>>()?;
-    store
-      .put(target_path.clone(), target_schema, all_batches)
-      .await
-      .map_err(store_error)?;
-
-    info!(
-        target = %target_path,
-        record_count = affected_count,
-        "MERGE executed"
-    );
-
-    Ok((target_path, affected_count))
-  }
-
-  /// Parse `query` as a PostgreSQL `INSERT ... ON CONFLICT`.
-  ///
-  /// Returns `Ok(None)` for any other statement, including an `INSERT` whose
-  /// text merely contains `ON CONFLICT` inside a literal.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::SyntaxError`] when the statement does not parse.
-  fn parse_upsert(query: &str) -> SqlResult<Option<UpsertInsert>> {
-    let mut statements = SqlParser::parse_sql(&PostgreSqlDialect {}, query)
-      .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
-    if statements.len() != 1 {
-      return Ok(None);
-    }
-    match statements.pop() {
-      Some(SqlStatement::Insert(insert)) if matches!(insert.on, Some(OnInsert::OnConflict(_))) => {
-        Ok(Some(insert))
-      }
-      _ => Ok(None),
-    }
-  }
-
-  /// Execute an INSERT...ON CONFLICT statement (PostgreSQL-style UPSERT).
-  ///
-  /// For DO NOTHING: inserts only non-conflicting rows.
-  /// For DO UPDATE: updates conflicting rows that pass the optional WHERE and
-  /// inserts non-conflicting ones. Every other existing row is kept.
-  /// A NULL in any conflict column never conflicts, on either side, and
-  /// conflict keys repeated within the statement are rejected.
-  async fn execute_upsert(
-    &self,
-    store: &Arc<dyn Store>,
-    insert: UpsertInsert,
-  ) -> SqlResult<(DataPath, i64)> {
-    let Some(OnInsert::OnConflict(on_conflict)) = insert.on else {
-      return Err(SqlError::SyntaxError(
-        "missing ON CONFLICT clause".to_string(),
-      ));
-    };
-
-    if insert.returning.is_some() {
-      return Err(SqlError::UnsupportedCommand(
-        "RETURNING on INSERT ... ON CONFLICT".to_string(),
-      ));
-    }
-    let TableObject::TableName(table_name) = &insert.table else {
-      return Err(SqlError::UnsupportedCommand(
-        "ON CONFLICT into a table function or query".to_string(),
-      ));
-    };
-    let segments = table_name
-      .0
-      .iter()
-      .map(|part| {
-        part
-          .as_ident()
-          .map(normalize_ident)
-          .ok_or_else(|| SqlError::SyntaxError("invalid table name".to_string()))
-      })
-      .collect::<SqlResult<Vec<_>>>()?;
-    let table_qualifier = segments.last().cloned().unwrap_or_default();
-    let path = checked_path(segments)?;
-
-    let target_schema = store
-      .get_schema(&path)
-      .await
-      .map_err(|e| table_error(e, path.to_string()))?;
-    let target_qualified = self.qualified_table_sql(&path)?;
-    let target_columns: Vec<String> = target_schema
-      .fields()
-      .iter()
-      .map(|f| f.name().clone())
-      .collect();
-    let require_column = |name: &str| -> SqlResult<()> {
-      if target_columns.iter().any(|c| c == name) {
-        Ok(())
-      } else {
-        Err(SqlError::SyntaxError(format!(
-          "column {name} does not exist in {path}"
-        )))
-      }
-    };
-
-    // Insert column list; an empty list means every target column in order.
-    let columns: Vec<String> = if insert.columns.is_empty() {
-      target_columns.clone()
-    } else {
-      insert
-        .columns
-        .iter()
-        .map(object_name_column)
-        .collect::<SqlResult<Vec<_>>>()?
-    };
-    for column in &columns {
-      require_column(column)?;
-    }
-
-    let conflict_columns: Vec<String> = match &on_conflict.conflict_target {
-      Some(ConflictTarget::Columns(idents)) if !idents.is_empty() => {
-        idents.iter().map(normalize_ident).collect()
-      }
-      _ => {
-        return Err(SqlError::UnsupportedCommand(
-          "ON CONFLICT requires a conflict column list".to_string(),
-        ));
-      }
-    };
-    for column in &conflict_columns {
-      require_column(column)?;
-      if !columns.contains(column) {
-        return Err(SqlError::SyntaxError(format!(
-          "conflict column {column} is not in the insert column list"
-        )));
-      }
-    }
-
-    let source = insert
-      .source
-      .as_ref()
-      .ok_or_else(|| SqlError::SyntaxError("missing VALUES clause".to_string()))?;
-    let col_list = columns
-      .iter()
-      .map(|c| quote_sql_ident(c))
-      .collect::<Vec<_>>()
-      .join(", ");
-    let values_subquery = format!("(SELECT * FROM ({source}) AS _src({col_list}))");
-
-    // Plain equality on every key column, so a NULL never matches.
-    let key_match = |left: &str, right: &str| -> String {
-      conflict_columns
-        .iter()
-        .map(|c| {
-          let c = quote_sql_ident(c);
-          format!("{left}.{c} = {right}.{c}")
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ")
-    };
-
-    let ctx = self.statement_context(store).await?;
-    let run = |sql: String| {
-      let ctx = ctx.clone();
-      async move {
-        let df = ctx
-          .sql_with_options(&sql, read_only_sql_options())
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-        df.collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))
-      }
-    };
-    let row_count =
-      |batches: &[RecordBatch]| -> i64 { batches.iter().map(|b| b.num_rows() as i64).sum() };
-
-    // A key repeated within the statement would conflict with itself.
-    let keys = conflict_columns
-      .iter()
-      .map(|c| format!("_nv.{}", quote_sql_ident(c)))
-      .collect::<Vec<_>>();
-    let keys_not_null = keys
-      .iter()
-      .map(|k| format!("{k} IS NOT NULL"))
-      .collect::<Vec<_>>()
-      .join(" AND ");
-    let duplicate_query = format!(
-      "SELECT 1 FROM {values_subquery} _nv WHERE {keys_not_null} \
-       GROUP BY {} HAVING COUNT(*) > 1 LIMIT 1",
-      keys.join(", ")
-    );
-    if row_count(&run(duplicate_query).await?) > 0 {
-      return Err(SqlError::InvalidCommand(
-        "on conflict cannot affect a row twice: a conflict key repeats in the statement"
-          .to_string(),
-      ));
-    }
-
-    let quoted_target: Vec<String> = target_columns.iter().map(|c| quote_sql_ident(c)).collect();
-    let insert_cols: Vec<String> = target_columns
-      .iter()
-      .map(|tc| {
-        let quoted = quote_sql_ident(tc);
-        if columns.contains(tc) {
-          format!("_nv.{quoted}")
-        } else {
-          format!("NULL AS {quoted}")
-        }
-      })
-      .collect();
-    let new_rows_query = format!(
-      "SELECT {} FROM {values_subquery} _nv \
-       WHERE NOT EXISTS (SELECT 1 FROM {target_qualified} _t WHERE {})",
-      insert_cols.join(", "),
-      key_match("_t", "_nv")
-    );
-
-    let mut all_batches: Vec<RecordBatch> = Vec::new();
-    let mut affected_count: i64 = 0;
-
-    match on_conflict.action {
-      OnConflictAction::DoNothing => {
-        let existing_query = format!(
-          "SELECT {} FROM {target_qualified}",
-          quoted_target.join(", ")
-        );
-        all_batches.extend(run(existing_query).await?);
-      }
-      OnConflictAction::DoUpdate(do_update) => {
-        let qualifiers: Vec<String> = std::iter::once(table_qualifier)
-          .chain(
-            insert
-              .table_alias
-              .as_ref()
-              .map(|a| normalize_ident(&a.alias)),
-          )
-          .collect();
-
-        let mut assignments: HashMap<String, String> = HashMap::new();
-        for assignment in do_update.assignments {
-          let column = match &assignment.target {
-            AssignmentTarget::ColumnName(name) => object_name_column(name)?,
-            AssignmentTarget::Tuple(_) => {
-              return Err(SqlError::UnsupportedCommand(
-                "tuple assignment in DO UPDATE".to_string(),
-              ));
-            }
-          };
-          require_column(&column)?;
-          let mut value = assignment.value;
-          rewrite_upsert_expr(&mut value, &qualifiers);
-          if assignments.insert(column, value.to_string()).is_some() {
-            return Err(SqlError::SyntaxError(
-              "a column is assigned more than once in DO UPDATE".to_string(),
-            ));
-          }
-        }
-        let condition = do_update.selection.map(|mut selection| {
-          rewrite_upsert_expr(&mut selection, &qualifiers);
-          selection.to_string()
-        });
-
-        // Existing rows no statement row conflicts with stay as they are.
-        let existing_query = format!(
-          "SELECT {} FROM {target_qualified} _t \
-           WHERE NOT EXISTS (SELECT 1 FROM {values_subquery} _nv WHERE {})",
-          quoted_target.join(", "),
-          key_match("_t", "_nv")
-        );
-        all_batches.extend(run(existing_query).await?);
-
-        // Conflicting rows take the SET values when the WHERE holds.
-        let update_cols: Vec<String> = target_columns
-          .iter()
-          .map(|c| {
-            let quoted = quote_sql_ident(c);
-            match (assignments.get(c), &condition) {
-              (Some(expr), Some(cond)) => {
-                format!("CASE WHEN ({cond}) THEN ({expr}) ELSE _existing.{quoted} END AS {quoted}")
-              }
-              (Some(expr), None) => format!("({expr}) AS {quoted}"),
-              (None, _) => format!("_existing.{quoted} AS {quoted}"),
-            }
-          })
-          .collect();
-        let join = format!(
-          "FROM {target_qualified} _existing INNER JOIN {values_subquery} _nv ON {}",
-          key_match("_existing", "_nv")
-        );
-        let updated_batches = run(format!("SELECT {} {join}", update_cols.join(", "))).await?;
-        affected_count += match &condition {
-          Some(cond) => row_count(&run(format!("SELECT 1 {join} WHERE ({cond})")).await?),
-          None => row_count(&updated_batches),
-        };
-        all_batches.extend(updated_batches);
-      }
-    }
-
-    let new_batches = run(new_rows_query).await?;
-    affected_count += row_count(&new_batches);
-    all_batches.extend(new_batches);
-
-    // Write back to target, in the target's column types.
-    let all_batches = all_batches
-      .iter()
-      .map(|batch| conform_batch(batch, &target_schema))
-      .collect::<SqlResult<Vec<_>>>()?;
-    store
-      .put(path.clone(), target_schema, all_batches)
-      .await
-      .map_err(store_error)?;
-
-    info!(
-        path = %path,
-        record_count = affected_count,
-        "UPSERT executed"
-    );
-
-    Ok((path, affected_count))
-  }
-
-  /// Parse a table name into a DataPath.
-  fn parse_table_name(&self, table_name: &str) -> SqlResult<DataPath> {
-    let segments: Vec<String> = table_name
-      .split('.')
-      .map(|s| s.trim_matches('"').to_string())
-      .collect();
-
-    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
-      return Err(SqlError::SyntaxError("invalid table name".to_string()));
-    }
-
-    checked_path(segments)
   }
 
   /// Parse a simple SELECT query to extract table path.
@@ -3354,45 +2251,34 @@ impl SqlEngine {
     Ok(result)
   }
 
-  /// Parse DML statement to extract table name.
+  /// The table a single INSERT, UPDATE or DELETE writes to, taken from the
+  /// parsed statement.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::SyntaxError`] when `query` does not parse, is not one
+  /// such statement, or writes to something other than a named table.
   fn parse_dml_table_name(&self, query: &str) -> SqlResult<DataPath> {
-    let query_lower = query.trim().to_lowercase();
-
-    if query_lower.starts_with("insert") {
-      let into_pos = query_lower
-        .find(" into ")
-        .ok_or_else(|| SqlError::SyntaxError("missing INTO clause".to_string()))?;
-      let after_into = &query_lower[into_pos + 6..];
-      let table_name = after_into
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .ok_or_else(|| SqlError::SyntaxError("missing table name".to_string()))?;
-      self.parse_table_name(table_name)
-    } else if query_lower.starts_with("update") {
-      let after_update = query_lower
-        .strip_prefix("update")
-        .ok_or_else(|| SqlError::SyntaxError("invalid UPDATE syntax".to_string()))?
-        .trim_start();
-      let table_name = after_update
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| SqlError::SyntaxError("missing table name".to_string()))?;
-      self.parse_table_name(table_name)
-    } else if query_lower.starts_with("delete") {
-      let from_pos = query_lower
-        .find(" from ")
-        .ok_or_else(|| SqlError::SyntaxError("missing FROM clause".to_string()))?;
-      let after_from = &query_lower[from_pos + 6..];
-      let table_name = after_from
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| SqlError::SyntaxError("missing table name".to_string()))?;
-      self.parse_table_name(table_name)
-    } else {
-      Err(SqlError::SyntaxError(
-        "unknown DML statement type".to_string(),
-      ))
-    }
+    let mut statements = SqlParser::parse_sql(&GenericDialect {}, query)
+      .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
+    let relation = match (statements.pop(), statements.is_empty()) {
+      (Some(SqlStatement::Insert(insert)), true) => match insert.table {
+        TableObject::TableName(name) => Some(name),
+        _ => None,
+      },
+      (Some(SqlStatement::Update(update)), true) => factor_table_name(update.table.relation),
+      (Some(SqlStatement::Delete(delete)), true) => match delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables
+          .into_iter()
+          .next()
+          .and_then(|table| factor_table_name(table.relation)),
+      },
+      _ => None,
+    };
+    let name = relation.ok_or_else(|| {
+      SqlError::SyntaxError("expected one INSERT, UPDATE or DELETE on a table".to_string())
+    })?;
+    object_name_path(&name)
   }
 }
 
@@ -6094,6 +4980,341 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_upsert_do_nothing_literal_still_updates() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (1, length('do nothing at all')) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    assert!(
+      read_nullable_rows(&store)
+        .await
+        .contains(&(Some(1), Some(17)))
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_and_merge_with_non_ascii_literals_and_columns() {
+    let (store, engine) = create_upsert_engine(
+      &["şehir", "n"],
+      vec![vec![Some(1), Some(0)], vec![Some(2), Some(20)]],
+    )
+    .await;
+
+    // `İ` grows and the Kelvin sign shrinks when lowercased.
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.m (şehir, n) VALUES (1, length('İstanbul \u{212A}')), (3, length('İİ')) \
+       ON CONFLICT (şehir) DO UPDATE SET n = EXCLUDED.n",
+    )
+    .await;
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_upsert_rows(&store).await,
+      vec![
+        vec![Some(1), Some(10)],
+        vec![Some(2), Some(20)],
+        vec![Some(3), Some(2)],
+      ]
+    );
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.m AS t \
+       USING (SELECT 2 AS şehir, length('İİ\u{212A}') AS n UNION ALL SELECT 4, length('İ')) AS s \
+       ON t.şehir = s.şehir \
+       WHEN MATCHED THEN UPDATE SET n = s.n \
+       WHEN NOT MATCHED THEN INSERT (şehir, n) VALUES (s.şehir, s.n)",
+    )
+    .await;
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_upsert_rows(&store).await,
+      vec![
+        vec![Some(1), Some(10)],
+        vec![Some(2), Some(3)],
+        vec![Some(3), Some(2)],
+        vec![Some(4), Some(1)],
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_rewritten_statements_route_past_leading_comments() {
+    let (store, engine) = create_upsert_engine(&["id", "v"], vec![vec![Some(1), Some(10)]]).await;
+
+    run_update(
+      &engine,
+      "/* note */ INSERT INTO test.m (id, v) VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+    )
+    .await;
+    run_update(
+      &engine,
+      "-- note\n  MERGE INTO test.m AS t USING (SELECT 2 AS id, 20 AS v) AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
+    )
+    .await;
+    assert_eq!(
+      read_upsert_rows(&store).await,
+      vec![vec![Some(1), Some(11)], vec![Some(2), Some(20)]]
+    );
+
+    run_update(
+      &engine,
+      "\n -- note\n ALTER TABLE test.m RENAME COLUMN v TO w",
+    )
+    .await;
+    assert_eq!(alter_columns(&store, "m").await, vec!["id", "w"]);
+  }
+
+  /// The column names of `test.<name>`.
+  async fn alter_columns(store: &Arc<dyn Store>, name: &str) -> Vec<String> {
+    let path = DataPath::new(vec!["test".to_string(), name.to_string()]);
+    let schema = store.get_schema(&path).await.unwrap();
+    schema.fields().iter().map(|f| f.name().clone()).collect()
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_quoted_identifiers_keep_their_case() {
+    let (store, engine) = create_upsert_engine(&["id"], vec![vec![Some(1)]]).await;
+
+    run_update(&engine, "ALTER TABLE test.m ADD COLUMN \"Name\" VARCHAR").await;
+    assert_eq!(alter_columns(&store, "m").await, vec!["id", "Name"]);
+
+    run_update(
+      &engine,
+      "ALTER TABLE test.m RENAME COLUMN \"Name\" TO \"Full Name\"",
+    )
+    .await;
+    assert_eq!(alter_columns(&store, "m").await, vec!["id", "Full Name"]);
+
+    run_update(&engine, "ALTER TABLE test.m DROP COLUMN \"Full Name\"").await;
+    assert_eq!(alter_columns(&store, "m").await, vec!["id"]);
+    assert_eq!(read_upsert_rows(&store).await, vec![vec![Some(1)]]);
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_applies_every_operation_in_order() {
+    let (store, engine) = create_upsert_engine(&["id", "v"], vec![vec![Some(1), Some(10)]]).await;
+
+    run_update(
+      &engine,
+      "ALTER TABLE test.m ADD COLUMN x BIGINT NULL, DROP COLUMN v, RENAME COLUMN x TO y",
+    )
+    .await;
+    assert_eq!(alter_columns(&store, "m").await, vec!["id", "y"]);
+    assert_eq!(read_upsert_rows(&store).await, vec![vec![Some(1), None]]);
+
+    // IF NOT EXISTS and IF EXISTS skip what is already so.
+    run_update(
+      &engine,
+      "ALTER TABLE test.m ADD COLUMN IF NOT EXISTS y BIGINT, DROP COLUMN IF EXISTS gone",
+    )
+    .await;
+    assert_eq!(alter_columns(&store, "m").await, vec!["id", "y"]);
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_refusals_leave_the_table_unchanged() {
+    let (store, engine) = create_upsert_engine(&["id", "v"], vec![vec![Some(1), Some(10)]]).await;
+
+    for (query, unsupported) in [
+      ("ALTER TABLE test.m ADD COLUMN z BIGINT DEFAULT 1", true),
+      ("ALTER TABLE test.m RENAME TO other", true),
+      ("ALTER TABLE IF EXISTS test.m ADD COLUMN z BIGINT", true),
+      ("ALTER TABLE test.m ADD COLUMN z BIGINT NOT NULL", false),
+      ("ALTER TABLE test.m ADD COLUMN v BIGINT", false),
+      ("ALTER TABLE test.m RENAME COLUMN id TO v", false),
+      ("ALTER TABLE test.m DROP COLUMN gone", false),
+      ("ALTER TABLE test.m DROP COLUMN id, DROP COLUMN v", false),
+      ("ALTER TABLE test.m ADD COLUMN z WHATEVER", false),
+      (
+        "ALTER TABLE test.m ADD COLUMN z TIMESTAMP WITH TIME ZONE",
+        false,
+      ),
+    ] {
+      let result = try_update(&engine, query).await;
+      if unsupported {
+        assert!(
+          matches!(result, Err(SqlError::UnsupportedCommand(_))),
+          "{query}: {result:?}"
+        );
+      } else {
+        assert!(
+          matches!(
+            result,
+            Err(SqlError::InvalidCommand(_) | SqlError::SyntaxError(_))
+          ),
+          "{query}: {result:?}"
+        );
+      }
+      assert_eq!(alter_columns(&store, "m").await, vec!["id", "v"], "{query}");
+      assert_eq!(
+        read_upsert_rows(&store).await,
+        vec![vec![Some(1), Some(10)]],
+        "{query}"
+      );
+    }
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn test_concurrent_inserts_and_updates_lose_no_write() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(&store, "cc", &["id", "y"], vec![vec![Some(1), Some(0)]]).await;
+    let engine = Arc::new(SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await);
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 2..=26 {
+      let inserter = engine.clone();
+      tasks.spawn(async move {
+        run_update(&inserter, &format!("INSERT INTO test.cc VALUES ({n}, 0)")).await;
+      });
+      let updater = engine.clone();
+      tasks.spawn(async move {
+        run_update(&updater, "UPDATE test.cc SET y = y + 1 WHERE id = 1").await;
+      });
+    }
+    while let Some(joined) = tasks.join_next().await {
+      joined.unwrap();
+    }
+
+    let rows = read_int_table(&store, "cc").await;
+    assert_eq!(rows.len(), 26);
+    assert_eq!(rows[0], vec![Some(1), Some(25)]);
+  }
+
+  /// Rows appended to `test.c` while a statement runs.
+  const CONCURRENT_APPENDS: i64 = 20;
+
+  /// Run `statement` on `test.c` (ids 1 and 2) while [`CONCURRENT_APPENDS`]
+  /// rows are ingested into it, as Flight `DoPut` does, and return the ids
+  /// left in the table.
+  async fn ids_after_concurrent_appends(statement: &str) -> Vec<Option<i64>> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(
+      &store,
+      "c",
+      &["id", "y"],
+      vec![vec![Some(1), Some(0)], vec![Some(2), Some(0)]],
+    )
+    .await;
+    let engine = Arc::new(SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await);
+    let path = DataPath::new(vec!["test".to_string(), "c".to_string()]);
+    let schema = store.get_schema(&path).await.unwrap();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for id in 100..100 + CONCURRENT_APPENDS {
+      if id == 100 + CONCURRENT_APPENDS / 2 {
+        let (engine, statement) = (engine.clone(), statement.to_string());
+        tasks.spawn(async move {
+          run_update(&engine, &statement).await;
+        });
+      }
+      let (store, path, schema) = (store.clone(), path.clone(), schema.clone());
+      tasks.spawn(async move {
+        let batch = RecordBatch::try_new(
+          schema.clone(),
+          vec![
+            Arc::new(Int64Array::from(vec![id])),
+            Arc::new(Int64Array::from(vec![0])),
+          ],
+        )
+        .unwrap();
+        store
+          .ingest(&path, schema, vec![batch], Bytes::new())
+          .await
+          .unwrap();
+      });
+    }
+    while let Some(joined) = tasks.join_next().await {
+      joined.unwrap();
+    }
+
+    read_int_table(&store, "c")
+      .await
+      .into_iter()
+      .map(|row| row[0])
+      .collect()
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn test_rewriting_statements_keep_concurrent_appends() {
+    let appended = (100..100 + CONCURRENT_APPENDS).map(Some);
+    let all: Vec<Option<i64>> = [Some(1), Some(2)]
+      .into_iter()
+      .chain(appended.clone())
+      .collect();
+    let without_one: Vec<Option<i64>> = std::iter::once(Some(2)).chain(appended).collect();
+
+    assert_eq!(
+      ids_after_concurrent_appends("DELETE FROM test.c WHERE id = 1").await,
+      without_one
+    );
+    for statement in [
+      "MERGE INTO test.c AS t USING (SELECT 1 AS id, 5 AS y) AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET y = s.y",
+      "INSERT INTO test.c (id, y) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
+      "ALTER TABLE test.c RENAME COLUMN y TO w",
+    ] {
+      assert_eq!(
+        ids_after_concurrent_appends(statement).await,
+        all,
+        "{statement}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_maps_column_types() {
+    let (store, engine) = create_upsert_engine(&["id"], vec![]).await;
+
+    run_update(
+      &engine,
+      "ALTER TABLE test.m ADD COLUMN a INT, ADD COLUMN b BIGINT, ADD COLUMN c SMALLINT, \
+       ADD COLUMN d TINYINT, ADD COLUMN e FLOAT, ADD COLUMN f DOUBLE, ADD COLUMN g BOOLEAN, \
+       ADD COLUMN h TEXT, ADD COLUMN i BYTEA, ADD COLUMN j DATE, ADD COLUMN k TIMESTAMP, \
+       ADD COLUMN l VARCHAR(20), ADD COLUMN n INTEGER NOT NULL, \
+       ADD COLUMN o UTF8, ADD COLUMN p DOUBLE PRECISION, ADD COLUMN q INT8",
+    )
+    .await;
+
+    let path = DataPath::new(vec!["test".to_string(), "m".to_string()]);
+    let schema = store.get_schema(&path).await.unwrap();
+    let types: Vec<DataType> = schema
+      .fields()
+      .iter()
+      .skip(1)
+      .map(|f| f.data_type().clone())
+      .collect();
+    assert_eq!(
+      types,
+      vec![
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Int16,
+        DataType::Int8,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Boolean,
+        DataType::Utf8,
+        DataType::Binary,
+        DataType::Date32,
+        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+        DataType::Utf8,
+        DataType::Int32,
+        DataType::Utf8,
+        DataType::Float64,
+        DataType::Int64,
+      ]
+    );
+    assert!(!schema.field_with_name("n").unwrap().is_nullable());
+  }
+
+  #[tokio::test]
   async fn test_upsert_without_column_list_and_with_omitted_columns() {
     let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
 
@@ -6731,23 +5952,52 @@ mod tests {
     assert_eq!(store.list(None).await.unwrap().len(), before);
   }
 
-  #[tokio::test]
-  async fn test_parse_table_name_refuses_invalid_segments() {
-    let store = create_test_store().await;
-    let engine = SqlEngine::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
-    for name in ["s.a/b", "s.a\\b", "s.a\u{200b}b", "s.a\u{7}b"] {
+  #[test]
+  fn test_object_name_path_refuses_invalid_segments() {
+    for name in ["a/b", "a\\b", "a\u{200b}b", "a\u{7}b"] {
+      let object = ObjectName::from(vec![Ident::new("s"), Ident::with_quote('"', name)]);
       assert!(
-        matches!(
-          engine.parse_table_name(name),
-          Err(SqlError::InvalidCommand(_))
-        ),
+        matches!(object_name_path(&object), Err(SqlError::InvalidCommand(_))),
         "{name:?}"
       );
     }
+    let object = ObjectName::from(vec![Ident::new("S"), Ident::with_quote('"', "T")]);
     assert_eq!(
-      engine.parse_table_name("s.t").unwrap().segments(),
-      &["s".to_string(), "t".to_string()]
+      object_name_path(&object).unwrap().segments(),
+      &["s".to_string(), "T".to_string()]
     );
+  }
+
+  #[tokio::test]
+  async fn test_prepared_dml_table_comes_from_the_parsed_statement() {
+    let engine = create_test_engine().await;
+    for query in [
+      "INSERT INTO test.\"table\" (id, value) VALUES (?, ?)",
+      "UPDATE test.table AS t SET value = ? WHERE t.id = ?",
+      "DELETE FROM test.table WHERE id = ?",
+    ] {
+      let request = ActionCreatePreparedStatementRequest {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let result = engine.create_prepared_statement(&request).await;
+      assert!(result.is_ok(), "{query}: {result:?}");
+    }
+    for query in [
+      "INSERT INTO",
+      "INSERT INTO test.table VALUES (1); INSERT INTO test.table VALUES (2)",
+      "DELETE FROM (SELECT 1) AS s",
+    ] {
+      let request = ActionCreatePreparedStatementRequest {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let result = engine.create_prepared_statement(&request).await;
+      assert!(
+        matches!(result, Err(SqlError::SyntaxError(_))),
+        "{query}: {result:?}"
+      );
+    }
   }
 
   #[tokio::test]

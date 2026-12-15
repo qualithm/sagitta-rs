@@ -154,7 +154,7 @@ fn default_log_format() -> String {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ServerConfig {
-  /// Graceful shutdown timeout in seconds.
+  /// Longest wait, in seconds, for in-flight calls to finish once shutdown starts (0 = no wait).
   #[serde(default = "default_shutdown_timeout_secs")]
   pub shutdown_timeout_secs: u64,
 

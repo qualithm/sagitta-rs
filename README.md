@@ -31,7 +31,8 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 - **TLS & mTLS** — optional transport security with configurable client certificate requirements
 - **Configuration** — a TOML file read from the `SAGITTA_CONFIG` path or `./sagitta.toml`;
   unknown keys and invalid values are refused at load
-- **Observability** — structured logging via `tracing`, health checks, graceful shutdown
+- **Observability** — structured logging via `tracing`, health checks, graceful shutdown on
+  SIGTERM or SIGINT, or on an embedder's own signal via `serve_with_shutdown`
 
 ## Installation
 
@@ -107,7 +108,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[[users]]`  | `access`                                | `read_only`     | `read_only` or `full_access`                                                       |
 | `[logging]`  | `level`                                 | `info`          | Log level (trace/debug/info/warn/error)                                            |
 | `[logging]`  | `format`                                | `pretty`        | Log format (`pretty` or `json`)                                                    |
-| `[server]`   | `shutdown_timeout_secs`                 | `30`            | Graceful shutdown timeout                                                          |
+| `[server]`   | `shutdown_timeout_secs`                 | `30`            | Longest wait for in-flight calls once shutdown starts (0 = no wait)                |
 | `[server]`   | `tcp_keepalive_secs`                    | `60`            | Idle seconds before TCP keepalive probes start (0 to disable)                      |
 | `[server]`   | `http2_keepalive_interval_secs`         | `30`            | Seconds between HTTP/2 PINGs to each client (0 to disable)                         |
 | `[server]`   | `http2_keepalive_timeout_secs`          | `10`            | Seconds to wait for a PING answer before closing the connection                    |
