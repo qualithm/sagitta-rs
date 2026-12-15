@@ -780,15 +780,25 @@ impl SagittaService {
       .map_err(Status::from)
   }
 
-  /// The metadata engine reading through `ctx`'s caller's store, so
-  /// `GetTables` and `GetDbSchemas` list only what that store lists.
-  #[allow(clippy::result_large_err)]
-  async fn caller_metadata(&self, ctx: &InterceptContext) -> Result<MetadataEngine, Status> {
-    Ok(
+  /// Run a Flight SQL metadata command as `ctx`'s caller. `GetTables` and `GetDbSchemas` read
+  /// through the caller's store ([`Store::for_caller`]), so they list only what it lists; the
+  /// rest read no stored data and never ask for it.
+  async fn run_metadata_query(
+    &self,
+    query: &MetadataQuery,
+    ctx: &InterceptContext,
+  ) -> Result<(arrow_schema::SchemaRef, Vec<Arc<arrow_array::RecordBatch>>), Status> {
+    let result = if MetadataEngine::reads_store(query) {
+      let store = self.caller_store(ctx).await?;
       self
         .metadata_engine
-        .with_store(self.caller_store(ctx).await?),
-    )
+        .with_store(store)
+        .execute_metadata_query(query)
+        .await?
+    } else {
+      self.metadata_engine.execute_metadata_query(query).await?
+    };
+    Ok(result)
   }
 
   /// Convert a stored dataset to a FlightInfo.
@@ -1213,11 +1223,7 @@ impl SagittaService {
 
     if let Some(query) = MetadataQuery::from_command(&command) {
       debug!(type_url = %command.type_url(), "metadata command");
-      let (schema, batches) = self
-        .caller_metadata(ctx)
-        .await?
-        .execute_metadata_query(&query)
-        .await?;
+      let (schema, batches) = self.run_metadata_query(&query, ctx).await?;
       let total_records: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
       // DoGet runs the command again from the ticket, so it keeps every filter.
@@ -1421,11 +1427,7 @@ impl SagittaService {
           .ok_or_else(|| Status::invalid_argument("invalid ticket"))?;
         debug!(type_url = %command.type_url(), "do_get: metadata");
         // Metadata results are small, so they are materialised.
-        let (schema, batches) = self
-          .caller_metadata(ctx)
-          .await?
-          .execute_metadata_query(&query)
-          .await?;
+        let (schema, batches) = self.run_metadata_query(&query, ctx).await?;
         let batches = batches.into_iter().map(|b| Ok(b.as_ref().clone()));
         (schema, Box::pin(futures::stream::iter(batches)))
       }
@@ -7561,8 +7563,11 @@ mod tests {
 
   /// A [`Store`] that refuses table `billing` to the caller it was scoped for, and lists only the
   /// other tables.
+  /// Hides and refuses every `billing` table and the explicitly created `hidden` schema; with
+  /// `refuse_list`, refuses every listing instead.
   struct DenyBilling {
     inner: Arc<dyn crate::Store>,
+    refuse_list: bool,
   }
 
   impl DenyBilling {
@@ -7583,6 +7588,11 @@ mod tests {
   #[async_trait::async_trait]
   impl crate::Store for DenyBilling {
     async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<Dataset>> {
+      if self.refuse_list {
+        return Err(crate::Error::PermissionDenied(
+          "listing is not yours".to_string(),
+        ));
+      }
       let all = self.inner.list(schema_filter).await?;
       Ok(
         all
@@ -7660,14 +7670,16 @@ mod tests {
       self.inner.drop_schema(name).await
     }
     async fn list_schemas(&self) -> crate::Result<Vec<String>> {
-      self.inner.list_schemas().await
+      let all = self.inner.list_schemas().await?;
+      Ok(all.into_iter().filter(|s| s != "hidden").collect())
     }
     async fn schema_exists(&self, name: &str) -> crate::Result<bool> {
       self.inner.schema_exists(name).await
     }
   }
 
-  /// A store that scopes `bob` to [`DenyBilling`] and records every caller it is asked for.
+  /// A store that scopes `bob` and `carol` to [`DenyBilling`], refuses `mallory` any store, and
+  /// records every caller it is asked for.
   struct ScopedStore {
     inner: Arc<dyn crate::Store>,
     seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
@@ -7680,12 +7692,16 @@ mod tests {
       ctx: &InterceptContext,
     ) -> crate::Result<Option<Arc<dyn crate::Store>>> {
       self.seen.lock().unwrap().push(ctx.principal.clone());
-      if ctx.principal.as_deref() == Some("bob") {
-        return Ok(Some(Arc::new(DenyBilling {
+      match ctx.principal.as_deref() {
+        Some(principal @ ("bob" | "carol")) => Ok(Some(Arc::new(DenyBilling {
           inner: self.inner.clone(),
-        })));
+          refuse_list: principal == "carol",
+        }))),
+        Some("mallory") => Err(crate::Error::PermissionDenied(
+          "mallory may use no store".to_string(),
+        )),
+        _ => Ok(None),
       }
-      Ok(None)
     }
     async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<Dataset>> {
       self.inner.list(schema_filter).await
@@ -7885,33 +7901,28 @@ mod tests {
     assert_eq!(seen.lock().unwrap().as_slice(), &[Some("bob".to_string())]);
   }
 
-  /// Run a Flight SQL metadata command through GetFlightInfo and DoGet as `token`'s caller, and
-  /// return its total record count and the strings in column `column`.
-  async fn metadata_column(
+  /// The record batches DoGet streams for `ticket` as `token`'s caller.
+  async fn do_get_batches(
     service: &SagittaService,
+    ticket: Ticket,
     token: &crate::AuthToken,
-    cmd: impl arrow_flight::sql::ProstMessageExt,
-    column: usize,
-  ) -> (i64, Vec<String>) {
+  ) -> Vec<arrow_array::RecordBatch> {
     use arrow_flight::decode::FlightRecordBatchStream;
     use arrow_flight::error::FlightError;
-    let bytes: bytes::Bytes = cmd.as_any().encode_to_vec().into();
-    let info = service
-      .get_flight_info(token_request(FlightDescriptor::new_cmd(bytes), token))
-      .await
-      .unwrap()
-      .into_inner();
-    let ticket = info.endpoint[0].ticket.clone().unwrap();
     let stream = service
       .do_get(token_request(ticket, token))
       .await
       .unwrap()
       .into_inner()
       .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
-    let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(stream)
+    FlightRecordBatchStream::new_from_flight_data(stream)
       .try_collect()
       .await
-      .unwrap();
+      .unwrap()
+  }
+
+  /// The sorted strings in column `column` of `batches`.
+  fn string_column(batches: &[arrow_array::RecordBatch], column: usize) -> Vec<String> {
     let mut values: Vec<String> = batches
       .iter()
       .flat_map(|batch| {
@@ -7926,45 +7937,79 @@ mod tests {
       })
       .collect();
     values.sort();
-    (info.total_records, values)
+    values
+  }
+
+  /// A CMD descriptor for a Flight SQL command.
+  fn cmd_descriptor(cmd: impl arrow_flight::sql::ProstMessageExt) -> FlightDescriptor {
+    FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec())
+  }
+
+  /// Run a Flight SQL metadata command through GetFlightInfo and DoGet as `token`'s caller, and
+  /// return its total record count and the strings in column `column`.
+  async fn metadata_column(
+    service: &SagittaService,
+    token: &crate::AuthToken,
+    cmd: impl arrow_flight::sql::ProstMessageExt,
+    column: usize,
+  ) -> (i64, Vec<String>) {
+    let info = service
+      .get_flight_info(token_request(cmd_descriptor(cmd), token))
+      .await
+      .unwrap()
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches = do_get_batches(service, ticket, token).await;
+    (info.total_records, string_column(&batches, column))
+  }
+
+  fn get_tables(include_schema: bool) -> arrow_flight::sql::CommandGetTables {
+    arrow_flight::sql::CommandGetTables {
+      catalog: None,
+      db_schema_filter_pattern: None,
+      table_name_filter_pattern: None,
+      table_types: vec![],
+      include_schema,
+    }
+  }
+
+  fn get_db_schemas() -> arrow_flight::sql::CommandGetDbSchemas {
+    arrow_flight::sql::CommandGetDbSchemas {
+      catalog: None,
+      db_schema_filter_pattern: None,
+    }
   }
 
   #[tokio::test]
   async fn test_for_caller_scopes_flight_sql_metadata() {
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_flight::sql::{
-      CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
-      CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetTables,
+      CommandGetCrossReference, CommandGetExportedKeys, CommandGetImportedKeys,
+      CommandGetPrimaryKeys,
     };
     use arrow_schema::{DataType, Field, Schema};
     let (service, inner, seen, bob, alice) = scoped_service().await;
-    // A schema whose only table bob may not read.
+    // A schema whose only table bob may not read, and an explicitly created schema he may not see.
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch =
       RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
     inner
       .put(
-        DataPath::new(vec!["hidden".to_string(), "billing".to_string()]),
-        schema,
+        DataPath::new(vec!["derived".to_string(), "billing".to_string()]),
+        schema.clone(),
         vec![batch],
       )
       .await
       .unwrap();
+    inner.create_schema("hidden").await.unwrap();
 
     for include_schema in [false, true] {
-      let tables = || CommandGetTables {
-        catalog: None,
-        db_schema_filter_pattern: None,
-        table_name_filter_pattern: None,
-        table_types: vec![],
-        include_schema,
-      };
       assert_eq!(
-        metadata_column(&service, &bob, tables(), 2).await,
+        metadata_column(&service, &bob, get_tables(include_schema), 2).await,
         (1, vec!["open".to_string()])
       );
       assert_eq!(
-        metadata_column(&service, &alice, tables(), 2).await,
+        metadata_column(&service, &alice, get_tables(include_schema), 2).await,
         (
           3,
           vec![
@@ -7976,29 +8021,48 @@ mod tests {
       );
     }
 
-    let schemas = || CommandGetDbSchemas {
-      catalog: None,
-      db_schema_filter_pattern: None,
-    };
-    let (_, bob_schemas) = metadata_column(&service, &bob, schemas(), 1).await;
-    assert!(
-      !bob_schemas.contains(&"hidden".to_string()),
-      "{bob_schemas:?}"
-    );
+    // include_schema carries each listed table's schema as IPC bytes.
+    let info = service
+      .get_flight_info(token_request(cmd_descriptor(get_tables(true)), &bob))
+      .await
+      .unwrap()
+      .into_inner();
+    let batches = do_get_batches(&service, info.endpoint[0].ticket.clone().unwrap(), &bob).await;
+    let schemas = batches[0]
+      .column(4)
+      .as_any()
+      .downcast_ref::<arrow_array::BinaryArray>()
+      .unwrap();
+    assert_eq!(arrow_array::Array::len(schemas), 1);
+    let decoded = Schema::try_from(arrow_flight::IpcMessage(bytes::Bytes::copy_from_slice(
+      schemas.value(0),
+    )))
+    .unwrap();
+    assert_eq!(&decoded, schema.as_ref());
+
+    let (_, bob_schemas) = metadata_column(&service, &bob, get_db_schemas(), 1).await;
+    for hidden in ["derived", "hidden"] {
+      assert!(
+        !bob_schemas.contains(&hidden.to_string()),
+        "{bob_schemas:?}"
+      );
+    }
     assert!(bob_schemas.contains(&"test".to_string()), "{bob_schemas:?}");
-    let (_, alice_schemas) = metadata_column(&service, &alice, schemas(), 1).await;
-    assert!(
-      alice_schemas.contains(&"hidden".to_string()),
-      "{alice_schemas:?}"
-    );
+    let (_, alice_schemas) = metadata_column(&service, &alice, get_db_schemas(), 1).await;
+    for shown in ["derived", "hidden", "test"] {
+      assert!(
+        alice_schemas.contains(&shown.to_string()),
+        "{alice_schemas:?}"
+      );
+    }
 
     // Key commands track no keys, so they answer empty for every table, readable or not.
-    let key = || CommandGetPrimaryKeys {
+    let key = CommandGetPrimaryKeys {
       catalog: None,
       db_schema: Some("test".to_string()),
       table: "billing".to_string(),
     };
-    assert_eq!(metadata_column(&service, &bob, key(), 2).await, (0, vec![]));
+    assert_eq!(metadata_column(&service, &bob, key, 2).await, (0, vec![]));
     let exported = CommandGetExportedKeys {
       catalog: None,
       db_schema: Some("test".to_string()),
@@ -8032,12 +8096,87 @@ mod tests {
       seen.iter().all(Option::is_some),
       "a metadata command ran with no caller: {seen:?}"
     );
-    // GetFlightInfo and DoGet each ask for bob's store: two GetTables, GetDbSchemas and four key
-    // commands.
+    // GetFlightInfo and DoGet each ask for bob's store for the three GetTables runs and
+    // GetDbSchemas; the key commands read no stored data and never ask.
     assert_eq!(
       seen.iter().filter(|p| p.as_deref() == Some("bob")).count(),
-      2 * 7
+      2 * 4
     );
+  }
+
+  #[tokio::test]
+  async fn test_metadata_ticket_runs_as_the_redeeming_caller() {
+    let (service, _, _, bob, alice) = scoped_service().await;
+    let info = service
+      .get_flight_info(token_request(cmd_descriptor(get_tables(false)), &alice))
+      .await
+      .unwrap()
+      .into_inner();
+    assert_eq!(info.total_records, 2);
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches = do_get_batches(&service, ticket, &bob).await;
+    assert_eq!(string_column(&batches, 2), ["open"]);
+  }
+
+  #[tokio::test]
+  async fn test_poll_flight_info_scopes_metadata() {
+    let (service, _, seen, bob, _) = scoped_service().await;
+    let poll = service
+      .poll_flight_info(token_request(cmd_descriptor(get_tables(false)), &bob))
+      .await
+      .unwrap()
+      .into_inner();
+    let info = poll.info.unwrap();
+    assert_eq!(info.total_records, 1);
+    let batches = do_get_batches(&service, info.endpoint[0].ticket.clone().unwrap(), &bob).await;
+    assert_eq!(string_column(&batches, 2), ["open"]);
+    assert_eq!(
+      seen.lock().unwrap().as_slice(),
+      &[Some("bob".to_string()), Some("bob".to_string())]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_metadata_keeps_store_refusals() {
+    use arrow_flight::sql::{CommandGetCatalogs, CommandGetSqlInfo, CommandGetTableTypes};
+    let (service, _, _, _, _) = scoped_service().await;
+    let caller = |name: &str| InterceptContext {
+      principal: Some(name.to_string()),
+      read_only: false,
+    };
+    let bytes = |descriptor: FlightDescriptor| descriptor.cmd;
+    // mallory's for_caller refuses, and carol's store refuses every listing: both reach the
+    // client as PermissionDenied, at GetFlightInfo and at DoGet.
+    for name in ["mallory", "carol"] {
+      for cmd in [
+        bytes(cmd_descriptor(get_tables(false))),
+        bytes(cmd_descriptor(get_db_schemas())),
+      ] {
+        let err = service
+          .get_flight_info_cmd(cmd.clone(), &caller(name))
+          .await
+          .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{name}: {err}");
+        let err = service
+          .do_get_ticket(TicketKind::MetadataCmd(cmd), &caller(name))
+          .await
+          .err()
+          .unwrap();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{name}: {err}");
+      }
+    }
+    // Commands that read no stored data still answer a caller refused any store, so a driver
+    // can connect.
+    for cmd in [
+      bytes(cmd_descriptor(CommandGetSqlInfo { info: vec![] })),
+      bytes(cmd_descriptor(CommandGetCatalogs {})),
+      bytes(cmd_descriptor(CommandGetTableTypes {})),
+    ] {
+      service
+        .get_flight_info_cmd(cmd, &caller("mallory"))
+        .await
+        .unwrap();
+    }
   }
 
   #[tokio::test]

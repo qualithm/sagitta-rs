@@ -38,20 +38,22 @@ pub struct Dataset {
 /// or other backends.
 #[async_trait]
 pub trait Store: Send + Sync {
-  /// The store a request from this caller reads and writes through: the
-  /// authorization seam for every RPC and statement that touches stored data.
+  /// The store a request from this caller reads and writes through.
   ///
   /// The server calls this once per request with the authenticated caller
   /// (`ctx.principal` is the username) and uses the store it returns for
   /// `ListFlights`, `GetFlightInfo`, `PollFlightInfo`, `GetSchema`, `DoGet`
-  /// with a path ticket, `DoExchange` store mode and the Flight SQL metadata
-  /// commands (`GetTables`, `GetDbSchemas` and the rest, at both
-  /// `GetFlightInfo` and `DoGet`). The SQL engine calls it
-  /// once per update statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, upserts,
-  /// `CREATE TABLE`, `CREATE TABLE AS`, `ALTER TABLE` and `DROP TABLE`) and runs
-  /// the statement's reads and writes against it. A backend that authorizes per
-  /// table returns a store that lists only what the caller may see and refuses
-  /// the rest with [`Error::PermissionDenied`].
+  /// with a path ticket, `DoExchange` store mode, and the Flight SQL
+  /// `GetTables` and `GetDbSchemas` commands; the other metadata commands read
+  /// no stored data and never call it. The SQL engine calls it once per update
+  /// statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, upserts, `CREATE TABLE`,
+  /// `CREATE TABLE AS`, `ALTER TABLE` and `DROP TABLE`) and runs the
+  /// statement's reads and writes against it. SQL queries (`SELECT`) do not
+  /// call it yet. A backend that authorizes per table returns a store that
+  /// lists only what the caller may see and refuses the rest with
+  /// [`Error::PermissionDenied`]. `GetDbSchemas` lists the schemas of the
+  /// tables the returned store lists plus whatever its [`Self::list_schemas`]
+  /// returns, so filter that too to hide explicitly created schemas.
   ///
   /// `DoPut` writes go through [`Self::ingest_with_context`] instead.
   ///
@@ -300,8 +302,9 @@ pub trait Store: Send + Sync {
   /// as `PermissionDenied` with the error's message.
   ///
   /// The default implementation ignores `ctx` and calls [`Self::ingest`].
-  /// Backends that check per-table permissions override this method; every
-  /// other RPC and SQL statement reaches the store [`Self::for_caller`] returns.
+  /// Backends that check per-table permissions override this method; the
+  /// other RPCs and SQL update statements reach the store [`Self::for_caller`]
+  /// returns.
   ///
   /// # Errors
   ///

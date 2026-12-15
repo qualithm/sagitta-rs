@@ -14,7 +14,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use tracing::{debug, info};
 
 use crate::catalog::StoreCatalog;
-use crate::sql::{SqlError, SqlResult};
+use crate::sql::{SqlError, SqlResult, store_error};
 
 /// Default catalog name for Sagitta.
 pub const DEFAULT_CATALOG: &str = "default";
@@ -482,26 +482,19 @@ impl MetadataEngine {
     schema_set.insert(self.default_schema.clone());
 
     // Add schemas from table paths
-    if let Ok(datasets) = self.store.list(None).await {
-      for dataset in &datasets {
-        if let Some((_, schema_name, _)) =
-          crate::catalog::StoreCatalog::path_to_catalog_schema_table(
-            &dataset.path,
-            &self.catalog_name,
-            &self.default_schema,
-          )
-        {
-          schema_set.insert(schema_name);
-        }
+    let datasets = self.store.list(None).await.map_err(store_error)?;
+    for dataset in &datasets {
+      if let Some((_, schema_name, _)) = crate::catalog::StoreCatalog::path_to_catalog_schema_table(
+        &dataset.path,
+        &self.catalog_name,
+        &self.default_schema,
+      ) {
+        schema_set.insert(schema_name);
       }
     }
 
     // Add explicitly stored schemas
-    if let Ok(explicit) = self.store.list_schemas().await {
-      for s in explicit {
-        schema_set.insert(s);
-      }
-    }
+    schema_set.extend(self.store.list_schemas().await.map_err(store_error)?);
 
     let mut schema_list: Vec<String> = schema_set.into_iter().collect();
     schema_list.sort();
@@ -551,11 +544,7 @@ impl MetadataEngine {
     }
 
     // Get all datasets from store
-    let datasets = self
-      .store
-      .list(None)
-      .await
-      .map_err(|e| SqlError::Internal(format!("failed to list datasets: {e}")))?;
+    let datasets = self.store.list(None).await.map_err(store_error)?;
 
     // Filter by table type if specified
     let table_type = "TABLE"; // All our datasets are tables
@@ -806,6 +795,14 @@ impl MetadataEngine {
     info!(row_count = batch.num_rows(), "returning xdbc type info");
 
     Ok((schema, vec![Arc::new(batch)]))
+  }
+
+  /// Whether `query` reads the store: only these need the caller's store.
+  pub fn reads_store(query: &MetadataQuery) -> bool {
+    matches!(
+      query,
+      MetadataQuery::GetDbSchemas { .. } | MetadataQuery::GetTables { .. }
+    )
   }
 
   /// Get schema and data for a metadata query.
