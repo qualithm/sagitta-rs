@@ -10,8 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 use crate::sql::{
-  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
-  DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL, HandleLimits,
+  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL, HandleLimits,
 };
 
 /// Arrow Flight server configuration.
@@ -34,7 +33,7 @@ pub struct Config {
   #[serde(default)]
   pub server: ServerConfig,
 
-  /// Limits on the prepared statements and transactions each principal may hold open.
+  /// Limits on the prepared statements each principal may hold open.
   #[serde(default)]
   pub sessions: SessionConfig,
 
@@ -289,7 +288,7 @@ fn default_tcp_keepalive_secs() -> u64 {
   60
 }
 
-/// Per-principal limits on open prepared statements and transactions.
+/// Per-principal limits on open prepared statements.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -298,12 +297,11 @@ pub struct SessionConfig {
   #[serde(default = "default_max_prepared_statements_per_principal")]
   pub max_prepared_statements_per_principal: usize,
 
-  /// The most transactions one principal may hold open (0 for no limit).
-  #[serde(default = "default_max_transactions_per_principal")]
-  pub max_transactions_per_principal: usize,
+  /// Accepted so existing files still load, and ignored: transactions are not supported.
+  #[serde(default, rename = "max_transactions_per_principal")]
+  _max_transactions_per_principal: Option<serde::de::IgnoredAny>,
 
-  /// Milliseconds a prepared statement or transaction may sit unused before it expires
-  /// (0 for never).
+  /// Milliseconds a prepared statement may sit unused before it expires (0 for never).
   #[serde(default = "default_handle_idle_timeout_ms")]
   pub handle_idle_timeout_ms: u64,
 }
@@ -312,7 +310,7 @@ impl Default for SessionConfig {
   fn default() -> Self {
     Self {
       max_prepared_statements_per_principal: default_max_prepared_statements_per_principal(),
-      max_transactions_per_principal: default_max_transactions_per_principal(),
+      _max_transactions_per_principal: None,
       handle_idle_timeout_ms: default_handle_idle_timeout_ms(),
     }
   }
@@ -324,7 +322,6 @@ impl SessionConfig {
   pub fn handle_limits(&self) -> HandleLimits {
     HandleLimits {
       max_prepared_statements_per_principal: self.max_prepared_statements_per_principal,
-      max_transactions_per_principal: self.max_transactions_per_principal,
       idle_timeout: std::time::Duration::from_millis(self.handle_idle_timeout_ms),
     }
   }
@@ -332,10 +329,6 @@ impl SessionConfig {
 
 fn default_max_prepared_statements_per_principal() -> usize {
   DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL
-}
-
-fn default_max_transactions_per_principal() -> usize {
-  DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL
 }
 
 fn default_handle_idle_timeout_ms() -> u64 {
@@ -586,12 +579,12 @@ mod tests {
     let toml = r#"
 [sessions]
 max_prepared_statements_per_principal = 4
+# Retired: still loads, and is ignored.
 max_transactions_per_principal = 2
 handle_idle_timeout_ms = 1500
 "#;
     let limits = Config::parse_toml(toml).unwrap().sessions.handle_limits();
     assert_eq!(limits.max_prepared_statements_per_principal, 4);
-    assert_eq!(limits.max_transactions_per_principal, 2);
     assert_eq!(limits.idle_timeout, std::time::Duration::from_millis(1500));
   }
 
