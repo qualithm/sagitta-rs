@@ -16,6 +16,7 @@ use crate::sql::{
   SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
   object_name_path, quote_sql_ident, read_only_sql_options, store_error, table_error,
 };
+use crate::store::lock_table;
 
 /// What a MERGE WHEN clause does to the row it picks.
 enum MergeEffect {
@@ -139,6 +140,7 @@ impl SqlEngine {
     }
 
     let (target_path, target_ref) = merge_table(&merge.table, "target")?;
+    let _write = lock_table(&target_path).await;
     let target_schema = store
       .get_schema(&target_path)
       .await
