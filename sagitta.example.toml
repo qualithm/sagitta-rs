@@ -65,6 +65,11 @@ max_decoded_stream_bytes = 0
 # Most streams the server may reset for a protocol error on one connection before closing it (0 is
 # treated as 1)
 # http2_max_local_error_reset_streams = 1024
+# Largest gRPC message the server accepts; a larger DoPut or DoExchange data message fails with
+# RESOURCE_EXHAUSTED, other calls with OUT_OF_RANGE
+# max_decoding_message_size_bytes = 4194304
+# Largest gRPC message the server sends (0 for no limit)
+# max_encoding_message_size_bytes = 0
 
 # Per-principal limits on open prepared statements
 [sessions]
