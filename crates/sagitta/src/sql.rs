@@ -1379,8 +1379,8 @@ impl SqlEngine {
           if !create.or_replace {
             return Err(SqlError::TableAlreadyExists(path.to_string()));
           }
-          // Remove existing table for OR REPLACE
-          store.remove(&path).await.map_err(store_error)?;
+          // OR REPLACE keeps the existing table until `put` overwrites it, so
+          // the input may read it and a failure leaves it in place.
         }
 
         // Get schema from the input plan
@@ -1804,9 +1804,7 @@ impl SqlEngine {
       ));
     };
 
-    // Replace the table with the new schema and data
-    store.remove(&path).await.map_err(store_error)?;
-
+    // `put` overwrites, so a failed write leaves the original table in place.
     let batches: Vec<RecordBatch> = new_batches.into_iter().map(|b| (*b).clone()).collect();
     store
       .put(path.clone(), new_schema, batches)
@@ -4571,8 +4569,9 @@ mod tests {
       .unwrap();
   }
 
-  /// A store that counts its transaction hooks, can fail `begin_transaction`,
-  /// and yields inside it so concurrent begins interleave.
+  /// A store that counts its transaction hooks, can fail `begin_transaction`
+  /// and `put`, and yields inside `begin_transaction` so concurrent begins
+  /// interleave.
   #[derive(Default)]
   struct HookStore {
     inner: MemoryStore,
@@ -4580,6 +4579,7 @@ mod tests {
     commits: std::sync::atomic::AtomicUsize,
     rollbacks: std::sync::atomic::AtomicUsize,
     fail_begin: std::sync::atomic::AtomicBool,
+    fail_put: std::sync::atomic::AtomicBool,
   }
 
   impl HookStore {
@@ -4608,6 +4608,9 @@ mod tests {
       schema: SchemaRef,
       batches: Vec<RecordBatch>,
     ) -> crate::Result<()> {
+      if self.fail_put.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(crate::Error::Internal("put refused".to_string()));
+      }
       self.inner.put(path, schema, batches).await
     }
     async fn append_batches(
@@ -7093,6 +7096,107 @@ mod tests {
     };
     let result = engine.execute_statement_update(&cmd).await.unwrap();
     assert_eq!(result.record_count, 1);
+  }
+
+  async fn table_ids(store: &Arc<dyn Store>, name: &str) -> Vec<i64> {
+    use futures::TryStreamExt;
+    let path = DataPath::new(vec![name.to_string()]);
+    let batches: Vec<RecordBatch> = store
+      .get_batches(&path)
+      .await
+      .unwrap()
+      .try_collect()
+      .await
+      .unwrap();
+    let mut ids = Vec::new();
+    for batch in &batches {
+      let col = batch
+        .column_by_name("id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+      ids.extend(col.iter().flatten());
+    }
+    ids.sort_unstable();
+    ids
+  }
+
+  async fn run_update(engine: &SqlEngine, query: &str) -> SqlResult<i64> {
+    let cmd = CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    engine
+      .execute_statement_update(&cmd)
+      .await
+      .map(|r| r.record_count)
+  }
+
+  #[tokio::test]
+  async fn test_create_or_replace_reads_the_table_it_replaces() {
+    let store = create_test_store().await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+
+    run_update(&engine, "CREATE TABLE r AS SELECT id FROM test.table")
+      .await
+      .unwrap();
+    assert_eq!(table_ids(&store, "r").await, vec![1, 2, 3]);
+
+    let count = run_update(
+      &engine,
+      "CREATE OR REPLACE TABLE r AS SELECT * FROM r WHERE id > 1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(table_ids(&store, "r").await, vec![2, 3]);
+  }
+
+  #[tokio::test]
+  async fn test_create_or_replace_failure_keeps_original() {
+    let store = create_test_store().await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+
+    run_update(&engine, "CREATE TABLE r AS SELECT id FROM test.table")
+      .await
+      .unwrap();
+
+    let result = run_update(
+      &engine,
+      "CREATE OR REPLACE TABLE r AS SELECT CAST('x' AS BIGINT) AS id",
+    )
+    .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(table_ids(&store, "r").await, vec![1, 2, 3]);
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_put_failure_keeps_original() {
+    let hook_store = Arc::new(HookStore::default());
+    let store: Arc<dyn Store> = hook_store.clone();
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+
+    let path = DataPath::new(vec!["r".to_string()]);
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+    )
+    .unwrap();
+    store.put(path.clone(), schema, vec![batch]).await.unwrap();
+
+    hook_store
+      .fail_put
+      .store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = run_update(&engine, "ALTER TABLE r ADD COLUMN note VARCHAR").await;
+    assert!(result.is_err(), "{result:?}");
+    hook_store
+      .fail_put
+      .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    assert_eq!(store.get_schema(&path).await.unwrap().fields().len(), 1);
+    assert_eq!(table_ids(&store, "r").await, vec![1, 2, 3]);
   }
 
   #[tokio::test]
