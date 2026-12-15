@@ -239,9 +239,9 @@ pub trait Store: Send + Sync {
   ///
   /// The SQL engine serialises writes per table within one process: each
   /// such statement holds the table's write lock from its read to its `put`,
-  /// and SQL INSERT and the default [`Self::ingest`] take the same lock, so no
-  /// append lands in between. Writers in other processes, and an overridden
-  /// `ingest`, are not covered.
+  /// and SQL INSERT, CREATE and DROP TABLE and the default [`Self::ingest`]
+  /// take the same lock, so no other write lands in between. Writers in other
+  /// processes, and an overridden `ingest`, are not covered.
   ///
   /// # Errors
   ///

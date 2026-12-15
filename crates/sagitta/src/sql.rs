@@ -1186,6 +1186,7 @@ impl SqlEngine {
     match ddl {
       DdlStatement::CreateMemoryTable(create) => {
         let path = self.table_reference_to_path(&create.name)?;
+        let _write = lock_table(&path).await;
 
         // Check if table already exists
         if store.contains(&path).await.map_err(store_error)? {
@@ -1241,6 +1242,7 @@ impl SqlEngine {
         name, if_exists, ..
       }) => {
         let path = self.table_reference_to_path(name)?;
+        let _write = lock_table(&path).await;
 
         if !store.contains(&path).await.map_err(store_error)? {
           if *if_exists {
