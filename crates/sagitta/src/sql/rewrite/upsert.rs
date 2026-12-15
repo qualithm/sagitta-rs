@@ -17,6 +17,7 @@ use crate::sql::{
   SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
   object_name_path, quote_sql_ident, read_only_sql_options, store_error, table_error,
 };
+use crate::store::lock_table;
 
 /// Point an ON CONFLICT DO UPDATE expression at the upsert's relations:
 /// `EXCLUDED.c` reads the statement row (`_nv`), and a bare or
@@ -81,6 +82,7 @@ impl SqlEngine {
       ));
     };
     let path = object_name_path(table_name)?;
+    let _write = lock_table(&path).await;
     let table_qualifier = path.segments().last().cloned().unwrap_or_default();
 
     let target_schema = store

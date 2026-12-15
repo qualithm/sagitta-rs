@@ -1,6 +1,9 @@
 //! Storage backend trait definition.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError, Weak};
+
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::interceptor::InterceptContext;
 use crate::{DataPath, Error, Result};
@@ -228,10 +231,17 @@ pub trait Store: Send + Sync {
 
   /// Store a dataset with its schema and data.
   ///
-  /// Overwrites any existing dataset at the given path. SQL statements that
-  /// rewrite a table (ALTER TABLE, MERGE, upserts) write it with one `put`,
+  /// Overwrites any existing dataset at the given path, unconditionally: it
+  /// checks no version. SQL statements that rewrite a table (UPDATE, DELETE,
+  /// ALTER TABLE, MERGE, upserts) read it and write it back with one `put`,
   /// so an implementation must leave the existing dataset intact when the
   /// write fails.
+  ///
+  /// The SQL engine serialises writes per table within one process: each
+  /// such statement holds the table's write lock from its read to its `put`,
+  /// and SQL INSERT, CREATE and DROP TABLE and the default [`Self::ingest`]
+  /// take the same lock, so no other write lands in between. Writers in other
+  /// processes, and an overridden `ingest`, are not covered.
   ///
   /// # Errors
   ///
@@ -256,7 +266,8 @@ pub trait Store: Send + Sync {
   /// deduplication key in and a durability watermark out.
   ///
   /// The default implementation appends the batches, creating the dataset on
-  /// first write, and returns empty metadata. Backends that need request or
+  /// first write, under the table's write lock (see [`Self::put`]), and
+  /// returns empty metadata. Backends that need request or
   /// response metadata override this method.
   ///
   /// # Errors
@@ -270,6 +281,7 @@ pub trait Store: Send + Sync {
     request_metadata: Bytes,
   ) -> Result<Bytes> {
     let _ = request_metadata;
+    let _write = lock_table(path).await;
     if self.contains(path).await? {
       self.append_batches(path, batches).await?;
     } else {
@@ -471,6 +483,31 @@ pub async fn store_for_caller(
       .await?
       .unwrap_or_else(|| store.clone()),
   )
+}
+
+/// Per-table write locks for the whole process, by table path. An entry
+/// lives while a writer holds or waits for its lock.
+static TABLE_LOCKS: LazyLock<StdMutex<HashMap<DataPath, Weak<AsyncMutex<()>>>>> =
+  LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Wait for and hold `path`'s write lock until the guard drops.
+///
+/// Every read-modify-write of a table and every append to it takes this lock,
+/// so no acknowledged write lands between a statement's read and its `put`.
+pub(crate) async fn lock_table(path: &DataPath) -> OwnedMutexGuard<()> {
+  let lock = {
+    let mut locks = TABLE_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    match locks.get(path).and_then(Weak::upgrade) {
+      Some(lock) => lock,
+      None => {
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(path.clone(), Arc::downgrade(&lock));
+        lock
+      }
+    }
+  };
+  lock.lock_owned().await
 }
 
 #[cfg(test)]
