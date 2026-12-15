@@ -13,8 +13,37 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::Expr;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
+
+/// What a scan reads: the columns, the predicates offered for pruning, and a
+/// row limit.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct ScanRequest<'a> {
+  /// The column indices to return, in this order; `None` returns every
+  /// column. An empty projection asks for row counts only: batches with no
+  /// columns and the scanned number of rows.
+  pub projection: Option<&'a [usize]>,
+  /// Predicates DataFusion offered for pushdown. Pushdown is inexact: the
+  /// engine re-applies every filter, so a store may honour any subset.
+  pub filters: &'a [Expr],
+  /// The most rows the caller needs; a store may return more.
+  pub limit: Option<usize>,
+}
+
+impl<'a> ScanRequest<'a> {
+  /// A request for `projection` of the rows `filters` may match, up to
+  /// `limit` rows.
+  pub fn new(projection: Option<&'a [usize]>, filters: &'a [Expr], limit: Option<usize>) -> Self {
+    Self {
+      projection,
+      filters,
+      limit,
+    }
+  }
+}
 
 /// Metadata about a stored dataset.
 #[derive(Debug, Clone)]
@@ -125,12 +154,12 @@ pub trait Store: Send + Sync {
   /// # Errors
   ///
   /// Returns `Error::NotFound` if the dataset does not exist.
+  #[deprecated(since = "0.18.0", note = "implement and call `scan_stream`")]
   async fn scan(
     &self,
     path: &DataPath,
     projection: Option<&[usize]>,
   ) -> Result<Vec<Arc<RecordBatch>>> {
-    let schema = self.get_schema(path).await?;
     let stream = self.get_batches(path).await?;
     let batches: Vec<RecordBatch> = stream
       .try_collect()
@@ -139,22 +168,15 @@ pub trait Store: Send + Sync {
 
     match projection {
       None => Ok(batches.into_iter().map(Arc::new).collect()),
-      Some(proj) => {
-        let projected_schema = Arc::new(
-          schema
+      Some(proj) => batches
+        .into_iter()
+        .map(|batch| {
+          batch
             .project(proj)
-            .map_err(|e| Error::Arrow(Box::new(e)))?,
-        );
-        batches
-          .into_iter()
-          .map(|batch| {
-            let columns: Vec<_> = proj.iter().map(|&i| batch.column(i).clone()).collect();
-            RecordBatch::try_new(projected_schema.clone(), columns)
-              .map(Arc::new)
-              .map_err(|e| Error::Arrow(Box::new(e)))
-          })
-          .collect()
-      }
+            .map(Arc::new)
+            .map_err(|e| Error::Arrow(Box::new(e)))
+        })
+        .collect(),
     }
   }
 
@@ -171,6 +193,8 @@ pub trait Store: Send + Sync {
   /// # Errors
   ///
   /// Returns `Error::NotFound` if the dataset does not exist.
+  #[deprecated(since = "0.18.0", note = "implement and call `scan_stream`")]
+  #[allow(deprecated)]
   async fn scan_with_limit(
     &self,
     path: &DataPath,
@@ -219,6 +243,8 @@ pub trait Store: Send + Sync {
   /// # Errors
   ///
   /// Returns `Error::NotFound` if the dataset does not exist.
+  #[deprecated(since = "0.18.0", note = "implement and call `scan_stream`")]
+  #[allow(deprecated)]
   async fn scan_with_filters(
     &self,
     path: &DataPath,
@@ -228,6 +254,55 @@ pub trait Store: Send + Sync {
   ) -> Result<Vec<Arc<RecordBatch>>> {
     let _ = filters;
     self.scan_with_limit(path, projection, limit).await
+  }
+
+  /// Scan a dataset as a stream, reading only what `req` asks for.
+  ///
+  /// The SQL engine calls this when a query executes, never while it plans,
+  /// and stops polling once it has the rows it needs, so a backend that reads
+  /// lazily as the stream is polled holds only the batches in flight. Batches
+  /// carry `req.projection`'s columns; for an empty projection they carry no
+  /// columns, only row counts. `req.filters` and `req.limit` are hints, as on
+  /// [`Self::scan_with_filters`].
+  ///
+  /// The default implementation calls [`Self::scan_with_filters`], so it
+  /// reads the whole result before the first batch; for an empty projection
+  /// it reads the first column and keeps only the row counts. Backends that
+  /// can read lazily should override this method; [`project_stream`] narrows
+  /// a full-width stream.
+  ///
+  /// # Errors
+  ///
+  /// Returns `Error::NotFound` if the dataset does not exist, or the error
+  /// the scan fails with.
+  #[allow(deprecated)]
+  async fn scan_stream(
+    &self,
+    path: &DataPath,
+    req: &ScanRequest<'_>,
+  ) -> Result<SendableRecordBatchStream> {
+    let schema = self.get_schema(path).await?;
+    let counts_only = req.projection.is_some_and(<[usize]>::is_empty);
+    let first_column = [0];
+    let projection = if counts_only && !schema.fields().is_empty() {
+      Some(&first_column[..])
+    } else {
+      req.projection
+    };
+    let batches = self
+      .scan_with_filters(path, projection, req.filters, req.limit)
+      .await?;
+    let read_schema = match projection {
+      Some(projection) => Arc::new(schema.project(projection)?),
+      None => schema,
+    };
+    let batches = futures::stream::iter(batches.into_iter().map(|b| Ok(Arc::unwrap_or_clone(b))));
+    let stream: SendableRecordBatchStream =
+      Box::pin(RecordBatchStreamAdapter::new(read_schema, batches));
+    if counts_only {
+      return project_stream(stream, &ScanRequest::new(Some(&[]), &[], None));
+    }
+    Ok(stream)
   }
 
   /// Store a dataset with its schema and data.
@@ -501,6 +576,51 @@ pub async fn store_for_caller(
   )
 }
 
+/// `batches` narrowed to `req`'s projection and cut off after `req.limit`
+/// rows, lazily: each batch is read only when the returned stream is polled,
+/// and the input is not polled again once the limit is met. `req.filters` is
+/// ignored.
+///
+/// # Errors
+///
+/// Returns an error if the projection names a column `batches` lacks.
+pub fn project_stream(
+  batches: SendableRecordBatchStream,
+  req: &ScanRequest<'_>,
+) -> Result<SendableRecordBatchStream> {
+  let schema = batches.schema();
+  let projection = req.projection.map(<[usize]>::to_vec);
+  let out_schema = match &projection {
+    Some(projection) => Arc::new(schema.project(projection)?),
+    None => schema,
+  };
+  let projected = batches.map(move |batch| match &projection {
+    Some(projection) => batch.and_then(|b| b.project(projection).map_err(Into::into)),
+    None => batch,
+  });
+  let Some(limit) = req.limit else {
+    return Ok(Box::pin(RecordBatchStreamAdapter::new(
+      out_schema, projected,
+    )));
+  };
+  let limited = futures::stream::unfold(
+    (Box::pin(projected), limit),
+    |(mut input, remaining)| async move {
+      if remaining == 0 {
+        return None;
+      }
+      match input.next().await? {
+        Ok(batch) => {
+          let rows = batch.num_rows().min(remaining);
+          Some((Ok(batch.slice(0, rows)), (input, remaining - rows)))
+        }
+        Err(e) => Some((Err(e), (input, 0))),
+      }
+    },
+  );
+  Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, limited)))
+}
+
 /// `batch` in `schema`'s columns, matched by name: each column cast to the
 /// dataset type, refusing an overflow or any lossy cast, and a nullable column
 /// the batch lacks filled with nulls.
@@ -584,7 +704,10 @@ pub(crate) async fn lock_table(path: &DataPath) -> OwnedMutexGuard<()> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
   use super::*;
   use crate::MemoryStore;
   use arrow_array::Int64Array;
@@ -592,6 +715,102 @@ mod tests {
 
   fn test_path() -> DataPath {
     DataPath::from(vec!["test", "tbl"])
+  }
+
+  async fn collect_stream(stream: SendableRecordBatchStream) -> Vec<RecordBatch> {
+    stream.try_collect().await.unwrap()
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_projects_and_limits() {
+    let store = make_store_with_data().await;
+    let req = ScanRequest::new(Some(&[1]), &[], Some(2));
+    let stream = store.scan_stream(&test_path(), &req).await.unwrap();
+    assert_eq!(stream.schema().field(0).name(), "val");
+    let batches = collect_stream(stream).await;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert_eq!(batches[0].num_columns(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_empty_projection_counts_rows() {
+    let store = make_store_with_data().await;
+    let req = ScanRequest::new(Some(&[]), &[], None);
+    let stream = store.scan_stream(&test_path(), &req).await.unwrap();
+    assert!(stream.schema().fields().is_empty());
+    let batches = collect_stream(stream).await;
+    assert!(batches.iter().all(|b| b.num_columns() == 0));
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_whole_table() {
+    let store = make_store_with_data().await;
+    let stream = store
+      .scan_stream(&test_path(), &ScanRequest::default())
+      .await
+      .unwrap();
+    let batches = collect_stream(stream).await;
+    assert_eq!(batches[0].num_columns(), 2);
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_not_found() {
+    let store = MemoryStore::new();
+    let result = store
+      .scan_stream(&test_path(), &ScanRequest::default())
+      .await;
+    assert!(matches!(result, Err(Error::NotFound(_))));
+  }
+
+  #[tokio::test]
+  async fn test_project_stream_stops_polling_at_the_limit() {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let counter = pulled.clone();
+    let batch_schema = schema.clone();
+    let batches = futures::stream::iter(0..4).map(move |i| {
+      counter.fetch_add(1, Ordering::SeqCst);
+      RecordBatch::try_new(
+        batch_schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![i, i, i]))],
+      )
+      .map_err(datafusion::error::DataFusionError::from)
+    });
+    let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+    let stream = project_stream(input, &ScanRequest::new(None, &[], Some(4))).unwrap();
+    let batches = collect_stream(stream).await;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    assert_eq!(pulled.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
+  async fn test_project_stream_refuses_an_unknown_column() {
+    let store = make_store_with_data().await;
+    let input = store.get_batches(&test_path()).await.unwrap();
+    let result = project_stream(input, &ScanRequest::new(Some(&[7]), &[], None));
+    assert!(result.is_err());
+  }
+
+  #[tokio::test]
+  async fn test_project_stream_passes_errors_through() {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let batches = futures::stream::iter([Err(datafusion::error::DataFusionError::Execution(
+      "boom".to_string(),
+    ))]);
+    let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+    let mut stream = project_stream(input, &ScanRequest::new(Some(&[0]), &[], Some(1))).unwrap();
+    assert!(stream.next().await.unwrap().is_err());
+    assert!(stream.next().await.is_none());
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_with_empty_projection_keeps_row_counts() {
+    let store = make_store_with_data().await;
+    let batches = store.scan(&test_path(), Some(&[])).await.unwrap();
+    assert_eq!(batches[0].num_columns(), 0);
+    assert_eq!(batches[0].num_rows(), 5);
   }
 
   async fn make_store_with_data() -> Arc<MemoryStore> {

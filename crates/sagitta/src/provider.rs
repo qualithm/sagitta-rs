@@ -4,15 +4,64 @@ use std::sync::Arc;
 
 use crate::DataPath;
 use crate::Store;
-use arrow_array::RecordBatch;
+use crate::store::ScanRequest;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::Result as DfResult;
-use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::error::DataFusionError;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::TableProviderFilterPushDown;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::prelude::Expr;
+use futures::TryStreamExt;
+
+/// One scan of a [`Store`] entry, opened through [`Store::scan_stream`] only
+/// when the plan executes.
+struct StoreScan {
+  store: Arc<dyn Store>,
+  path: DataPath,
+  schema: SchemaRef,
+  projection: Option<Vec<usize>>,
+  filters: Vec<Expr>,
+  limit: Option<usize>,
+}
+
+impl std::fmt::Debug for StoreScan {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("StoreScan")
+      .field("path", &self.path)
+      .field("projection", &self.projection)
+      .field("limit", &self.limit)
+      .finish()
+  }
+}
+
+impl PartitionStream for StoreScan {
+  fn schema(&self) -> &SchemaRef {
+    &self.schema
+  }
+
+  fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+    let store = self.store.clone();
+    let path = self.path.clone();
+    let projection = self.projection.clone();
+    let filters = self.filters.clone();
+    let limit = self.limit;
+    let opened = futures::stream::once(async move {
+      let req = ScanRequest::new(projection.as_deref(), &filters, limit);
+      store
+        .scan_stream(&path, &req)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+    })
+    .try_flatten();
+    Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), opened))
+  }
+}
 
 /// A DataFusion `TableProvider` backed by a [`Store`] entry.
 pub struct StoreTableProvider {
@@ -76,49 +125,41 @@ impl TableProvider for StoreTableProvider {
     Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
   }
 
+  /// Plan a lazy scan: nothing is read until the plan executes, and then only
+  /// the projected columns, through [`Store::scan_stream`]. An empty
+  /// projection, as `COUNT(*)` sends, reaches the store as row counts only.
   async fn scan(
     &self,
-    state: &dyn Session,
+    _state: &dyn Session,
     projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
   ) -> DfResult<Arc<dyn ExecutionPlan>> {
-    // Fetch only the projected columns from the store (pushdown).
-    // An empty projection (e.g. COUNT(*)) would produce zero-column batches that
-    // some Arrow implementations reject, so fall back to a full scan in that case.
-    let effective_proj = projection.filter(|p| !p.is_empty());
-    let batches = self
-      .store
-      .scan_with_filters(&self.path, effective_proj, filters, limit)
-      .await
-      .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
-
-    // Convert Arc<RecordBatch> to owned RecordBatch
-    let batches: Vec<RecordBatch> = batches.iter().map(|b| b.as_ref().clone()).collect();
-
-    // Compute the schema after projection so MemTable is consistent.
-    // When the effective projection differs from what was requested (empty proj case),
-    // use the full schema and let MemTable re-apply the original projection.
-    let (mem_schema, mem_projection) = if effective_proj != projection {
-      (self.schema.clone(), projection)
-    } else {
-      let projected_schema = match projection {
-        Some(proj) => Arc::new(self.schema.project(proj)?),
-        None => self.schema.clone(),
-      };
-      (projected_schema, None)
+    let schema = match projection {
+      Some(projection) => Arc::new(self.schema.project(projection)?),
+      None => self.schema.clone(),
     };
-
-    // Use MemTable for filter and limit pushdown.
-    let mem_table = MemTable::try_new(mem_schema, vec![batches])?;
-    mem_table.scan(state, mem_projection, filters, limit).await
+    let scan = StoreScan {
+      store: self.store.clone(),
+      path: self.path.clone(),
+      schema: schema.clone(),
+      projection: projection.map(<[usize]>::to_vec),
+      filters: filters.to_vec(),
+      limit,
+    };
+    let exec = StreamingTableExec::try_new(schema, vec![Arc::new(scan)], None, [], false, limit)?;
+    Ok(Arc::new(exec))
   }
 }
 
 #[cfg(test)]
 mod tests {
+  use std::sync::Mutex as StdMutex;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
   use super::*;
   use crate::MemoryStore;
+  use arrow_array::RecordBatch;
   use arrow_array::builder::Int64Builder;
   use arrow_schema::{DataType, Field, Schema};
   use datafusion::prelude::SessionContext;
@@ -262,6 +303,228 @@ mod tests {
 
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].num_rows(), 1);
+  }
+
+  /// A store over [`MemoryStore`] that streams lazily and counts the batches
+  /// pulled from it, the `scan_stream` calls, and the projections asked for.
+  struct CountingStore {
+    inner: MemoryStore,
+    pulled: Arc<AtomicUsize>,
+    opened: AtomicUsize,
+    projections: StdMutex<Vec<Option<Vec<usize>>>>,
+  }
+
+  #[async_trait]
+  impl Store for CountingStore {
+    async fn scan_stream(
+      &self,
+      path: &DataPath,
+      req: &ScanRequest<'_>,
+    ) -> crate::Result<SendableRecordBatchStream> {
+      self.opened.fetch_add(1, Ordering::SeqCst);
+      self
+        .projections
+        .lock()
+        .unwrap()
+        .push(req.projection.map(<[usize]>::to_vec));
+      let batches = self.get_batches(path).await?;
+      crate::project_stream(batches, req)
+    }
+    async fn get_batches(&self, path: &DataPath) -> crate::Result<SendableRecordBatchStream> {
+      let batches = self.inner.get_batches(path).await?;
+      let schema = batches.schema();
+      let pulled = self.pulled.clone();
+      let counted = batches.inspect_ok(move |_| {
+        pulled.fetch_add(1, Ordering::SeqCst);
+      });
+      Ok(Box::pin(RecordBatchStreamAdapter::new(schema, counted)))
+    }
+    async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<crate::Dataset>> {
+      self.inner.list(schema_filter).await
+    }
+    async fn get(&self, path: &DataPath) -> crate::Result<crate::Dataset> {
+      self.inner.get(path).await
+    }
+    async fn get_schema(&self, path: &DataPath) -> crate::Result<SchemaRef> {
+      self.inner.get_schema(path).await
+    }
+    async fn put(
+      &self,
+      path: DataPath,
+      schema: SchemaRef,
+      batches: Vec<RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.put(path, schema, batches).await
+    }
+    async fn append_batches(
+      &self,
+      path: &DataPath,
+      batches: Vec<RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.append_batches(path, batches).await
+    }
+    async fn truncate(&self, path: &DataPath) -> crate::Result<()> {
+      self.inner.truncate(path).await
+    }
+    async fn update_schema(&self, path: &DataPath, schema: SchemaRef) -> crate::Result<()> {
+      self.inner.update_schema(path, schema).await
+    }
+    async fn contains(&self, path: &DataPath) -> crate::Result<bool> {
+      self.inner.contains(path).await
+    }
+    async fn remove(&self, path: &DataPath) -> crate::Result<()> {
+      self.inner.remove(path).await
+    }
+    async fn copy(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      self.inner.copy(src, dst).await
+    }
+    async fn rename(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
+      self.inner.rename(src, dst).await
+    }
+    async fn create_schema(&self, name: &str) -> crate::Result<()> {
+      self.inner.create_schema(name).await
+    }
+    async fn drop_schema(&self, name: &str) -> crate::Result<bool> {
+      self.inner.drop_schema(name).await
+    }
+    async fn list_schemas(&self) -> crate::Result<Vec<String>> {
+      self.inner.list_schemas().await
+    }
+    async fn schema_exists(&self, name: &str) -> crate::Result<bool> {
+      self.inner.schema_exists(name).await
+    }
+  }
+
+  /// A context over a counting store holding four batches of three rows.
+  async fn counting_context() -> (SessionContext, Arc<CountingStore>) {
+    let schema = Arc::new(Schema::new(vec![
+      Field::new("id", DataType::Int64, false),
+      Field::new("value", DataType::Int64, false),
+    ]));
+    let batches = (0..4_i64)
+      .map(|i| {
+        RecordBatch::try_new(
+          schema.clone(),
+          vec![
+            Arc::new(arrow_array::Int64Array::from(vec![
+              i * 3,
+              i * 3 + 1,
+              i * 3 + 2,
+            ])),
+            Arc::new(arrow_array::Int64Array::from(vec![i, i, i])),
+          ],
+        )
+        .unwrap()
+      })
+      .collect();
+    let store = Arc::new(CountingStore {
+      inner: MemoryStore::new(),
+      pulled: Arc::default(),
+      opened: AtomicUsize::new(0),
+      projections: StdMutex::default(),
+    });
+    let path = DataPath::from(vec!["test", "data"]);
+    store.put(path.clone(), schema, batches).await.unwrap();
+    let provider = StoreTableProvider::new(store.clone(), path).await.unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("test_data", Arc::new(provider)).unwrap();
+    (ctx, store)
+  }
+
+  #[tokio::test]
+  async fn test_planning_and_explain_read_nothing() {
+    let (ctx, store) = counting_context().await;
+    let df = ctx
+      .sql("SELECT * FROM test_data WHERE id > 2")
+      .await
+      .unwrap();
+    df.create_physical_plan().await.unwrap();
+    ctx
+      .sql("EXPLAIN SELECT * FROM test_data")
+      .await
+      .unwrap()
+      .collect()
+      .await
+      .unwrap();
+    assert_eq!(store.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(store.pulled.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test]
+  async fn test_limit_pulls_one_batch() {
+    let (ctx, store) = counting_context().await;
+    let batches = ctx
+      .sql("SELECT * FROM test_data LIMIT 1")
+      .await
+      .unwrap()
+      .collect()
+      .await
+      .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(store.pulled.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn test_count_star_asks_for_row_counts_only() {
+    let (ctx, store) = counting_context().await;
+    let batches = ctx
+      .sql("SELECT COUNT(*) FROM test_data")
+      .await
+      .unwrap()
+      .collect()
+      .await
+      .unwrap();
+    let count = batches[0]
+      .column(0)
+      .as_any()
+      .downcast_ref::<arrow_array::Int64Array>()
+      .unwrap()
+      .value(0);
+    assert_eq!(count, 12);
+    assert_eq!(*store.projections.lock().unwrap(), vec![Some(vec![])]);
+  }
+
+  #[tokio::test]
+  async fn test_projection_reaches_the_store() {
+    let (ctx, store) = counting_context().await;
+    let batches = ctx
+      .sql("SELECT value FROM test_data WHERE id >= 6")
+      .await
+      .unwrap()
+      .collect()
+      .await
+      .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+    let projections = store.projections.lock().unwrap();
+    assert_eq!(projections.len(), 1);
+    let projection = projections[0].clone().unwrap();
+    assert!(projection.contains(&0) && projection.contains(&1));
+  }
+
+  #[tokio::test]
+  async fn test_scan_error_surfaces_at_execution() {
+    let (ctx, store) = counting_context().await;
+    store
+      .remove(&DataPath::from(vec!["test", "data"]))
+      .await
+      .unwrap();
+    let df = ctx.sql("SELECT * FROM test_data").await.unwrap();
+    let err = df.collect().await.unwrap_err();
+    assert!(err.to_string().contains("test"), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_store_scan_debug_names_the_path() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let scan = StoreScan {
+      store,
+      path: DataPath::from(vec!["test", "data"]),
+      schema: Arc::new(Schema::empty()),
+      projection: None,
+      filters: vec![],
+      limit: Some(1),
+    };
+    assert!(format!("{scan:?}").contains("StoreScan"));
   }
 
   #[tokio::test]
