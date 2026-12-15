@@ -163,6 +163,12 @@ fn planning_error(e: datafusion::error::DataFusionError) -> SqlError {
   }
 }
 
+/// An execution failure as the caller's error: a store refusal raised while scanning keeps its
+/// status, and anything else is internal.
+fn execution_error(e: datafusion::error::DataFusionError) -> SqlError {
+  store_refusal(&e).unwrap_or_else(|| SqlError::QueryExecution(e.to_string()))
+}
+
 /// A store error looking up `table`: a refusal or an unreachable store keeps its status, anything
 /// else means the table is not there.
 fn table_error(error: crate::Error, table: String) -> SqlError {
@@ -743,28 +749,39 @@ impl SqlEngine {
     self.ctx.read().unwrap().clone()
   }
 
-  /// The context an update statement plans and runs on: the engine's own when `store` is the
-  /// engine's store, else one whose catalog reads only through `store`, so the statement's source
-  /// tables are read as the caller too, not just its target written.
-  async fn statement_context(&self, store: &Arc<dyn Store>) -> SessionContext {
+  /// The context a statement plans and runs on: the engine's own when `store` is the engine's
+  /// store, else one whose catalog (and so `information_schema`) reads only through `store`, so
+  /// every table the statement names is read as the caller. Views registered on the engine's
+  /// context are not carried over: they were planned over the engine's store.
+  ///
+  /// # Errors
+  ///
+  /// Returns the store's error when `store` refuses to list its tables or schemas.
+  async fn statement_context(&self, store: &Arc<dyn Store>) -> SqlResult<SessionContext> {
     let shared = self.ctx.read().unwrap().clone();
     if std::ptr::addr_eq(Arc::as_ptr(store), Arc::as_ptr(&self.store)) {
-      return shared;
+      return Ok(shared);
     }
     let state = SessionStateBuilder::new_from_existing(shared.state())
       .with_catalog_list(Arc::new(MemoryCatalogProviderList::new()))
       .build();
     let ctx = SessionContext::new_with_state(state);
-    let catalog = StoreCatalog::new(store.clone(), &self.catalog_name, &self.default_schema).await;
+    let catalog = StoreCatalog::try_new(store.clone(), &self.catalog_name, &self.default_schema)
+      .await
+      .map_err(store_error)?;
     ctx.register_catalog(&self.catalog_name, Arc::new(catalog));
-    ctx
+    Ok(ctx)
   }
 
-  /// Plan a client's query on the engine context with [`read_only_sql_options`],
-  /// so it can only read: DDL, DML and session statements are refused.
-  async fn plan_client_query(&self, query: &str) -> SqlResult<DataFrame> {
-    let ctx = self.ctx.read().unwrap().clone();
-    ctx
+  /// Plan a client's query as the caller in `ctx`, on the context over the caller's store
+  /// ([`Store::for_caller`]), with [`read_only_sql_options`], so it can only read: DDL, DML and
+  /// session statements are refused.
+  async fn plan_client_query(&self, ctx: &InterceptContext, query: &str) -> SqlResult<DataFrame> {
+    let store = store_for_caller(&self.store, ctx)
+      .await
+      .map_err(store_error)?;
+    let session = self.statement_context(&store).await?;
+    session
       .sql_with_options(query, read_only_sql_options())
       .await
       .map_err(planning_error)
@@ -832,7 +849,7 @@ impl SqlEngine {
     }
 
     // Use DataFusion to validate the query and get the logical plan
-    let df = self.plan_client_query(query).await?;
+    let df = self.plan_client_query(ctx, query).await?;
 
     let schema = df.schema().inner().clone();
 
@@ -869,7 +886,7 @@ impl SqlEngine {
     let (schema, stream) = self.get_statement_query_data_stream(ticket).await?;
     let batches = datafusion::physical_plan::common::collect(stream.inner)
       .await
-      .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+      .map_err(execution_error)?;
     Ok((schema, batches.into_iter().map(Arc::new).collect()))
   }
 
@@ -931,15 +948,12 @@ impl SqlEngine {
     }
 
     // Execute the query using DataFusion
-    let df = self.plan_client_query(&query).await?;
+    let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = df
-      .execute_stream()
-      .await
-      .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+    let stream = df.execute_stream().await.map_err(execution_error)?;
 
     info!(
       statement_kind,
@@ -1104,7 +1118,7 @@ impl SqlEngine {
       return self.execute_upsert(store, query).await;
     }
 
-    let ctx = self.statement_context(store).await;
+    let ctx = self.statement_context(store).await?;
 
     // Use DataFusion to create a logical plan - this handles qualified name resolution
     let plan = ctx
@@ -1374,7 +1388,7 @@ impl SqlEngine {
         let arrow_schema: SchemaRef = schema.inner().clone();
 
         // Execute the input plan to get initial data (for CREATE TABLE AS SELECT)
-        let ctx = self.statement_context(store).await;
+        let ctx = self.statement_context(store).await?;
         let df = ctx
           .execute_logical_plan(create.input.as_ref().clone())
           .await
@@ -2180,7 +2194,7 @@ impl SqlEngine {
       .map(|f| f.name().as_str())
       .collect();
 
-    let ctx = self.statement_context(store).await;
+    let ctx = self.statement_context(store).await?;
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut affected_count: i64 = 0;
 
@@ -2369,7 +2383,7 @@ impl SqlEngine {
       .map(|f| f.name().as_str())
       .collect();
 
-    let ctx = self.statement_context(store).await;
+    let ctx = self.statement_context(store).await?;
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut affected_count: i64 = 0;
 
@@ -2839,7 +2853,7 @@ impl SqlEngine {
       let schema = match self.intercept_query(ctx, query).await? {
         Some(interception) => interception.schema,
         None => self
-          .plan_client_query(query)
+          .plan_client_query(ctx, query)
           .await?
           .schema()
           .inner()
@@ -2851,10 +2865,11 @@ impl SqlEngine {
       || query_lower.starts_with("update")
       || query_lower.starts_with("delete")
     {
-      // For DML statements, validate the table exists
+      // For DML statements, validate the table exists in the caller's store
       let path = self.parse_dml_table_name(query)?;
-      self
-        .store
+      store_for_caller(&self.store, ctx)
+        .await
+        .map_err(store_error)?
         .get_schema(&path)
         .await
         .map_err(|e| table_error(e, path.to_string()))?;
@@ -3054,7 +3069,7 @@ impl SqlEngine {
     }
 
     // Use DataFusion to get the schema
-    let df = self.plan_client_query(&query).await?;
+    let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
 
@@ -3083,7 +3098,7 @@ impl SqlEngine {
     let (schema, stream) = self.get_prepared_statement_data_stream(handle).await?;
     let batches = datafusion::physical_plan::common::collect(stream.inner)
       .await
-      .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+      .map_err(execution_error)?;
 
     // Convert to Arc<RecordBatch>
     let batches: Vec<Arc<RecordBatch>> = batches.into_iter().map(Arc::new).collect();
@@ -3141,15 +3156,12 @@ impl SqlEngine {
     }
 
     // Execute using DataFusion
-    let df = self.plan_client_query(&query).await?;
+    let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = df
-      .execute_stream()
-      .await
-      .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+    let stream = df.execute_stream().await.map_err(execution_error)?;
 
     info!(
         handle = %String::from_utf8_lossy(handle),
