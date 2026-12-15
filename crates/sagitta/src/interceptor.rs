@@ -5,6 +5,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use datafusion::common::ScalarValue;
 
 use crate::sql::SqlResult;
 
@@ -31,7 +32,8 @@ pub struct QueryInterception {
 /// path ticket, `DoExchange` store mode, `GetTables`, `GetDbSchemas` and every
 /// SQL statement the engine plans (queries, updates and prepared statements)
 /// read and write through the store it returns, and `DoPut` with a path descriptor
-/// through `ingest_with_context`. An interceptor sees only the statement text.
+/// through `ingest_with_context`. An interceptor sees only the statement text
+/// and a prepared statement's bound values.
 /// The struct is `#[non_exhaustive]`: construct it with
 /// [`InterceptContext::default`] and set the fields you need, so new fields can
 /// be added without breaking embedders.
@@ -59,13 +61,17 @@ pub struct InterceptContext {
 /// - `CreatePreparedStatement` consults
 ///   [`intercept_query_with_context`](Self::intercept_query_with_context) for a
 ///   query as the creating caller, so a refusal fails the create.
-/// - `GetFlightInfo` and `DoGet` on a prepared query consult it again as the
-///   redeeming caller, with bound parameters substituted. A result produced at
+/// - `GetFlightInfo` and `DoGet` on a prepared query consult
+///   [`intercept_prepared_query_with_context`](Self::intercept_prepared_query_with_context)
+///   as the redeeming caller, with the bound values. A result produced at
 ///   `GetFlightInfo` is held for that caller's `DoGet`, as for an ad-hoc query.
 /// - `DoPut(CommandPreparedStatementUpdate)` consults
-///   [`intercept_update_with_context`](Self::intercept_update_with_context)
-///   with bound parameters substituted, before the engine runs the update. An
-///   update is not consulted at create, since handling it would execute it.
+///   [`intercept_prepared_update_with_context`](Self::intercept_prepared_update_with_context)
+///   once per parameter row, before the engine runs that row. An update is not
+///   consulted at create, since handling it would execute it.
+///
+/// A prepared statement reaches an interceptor with its placeholders numbered
+/// `$1`, `$2`, …; parameter values are never written into the SQL text.
 #[async_trait]
 pub trait StatementInterceptor: Send + Sync {
   /// Consulted before default update (DML/DDL) handling.
@@ -133,6 +139,50 @@ pub trait StatementInterceptor: Send + Sync {
   ) -> SqlResult<Option<QueryInterception>> {
     let _ = ctx;
     self.intercept_query(sql).await
+  }
+
+  /// Consulted before default handling of a prepared query.
+  ///
+  /// `sql` is the prepared statement with its placeholders numbered `$1`,
+  /// `$2`, …, and `parameters` holds the bound value of each, in order. The
+  /// default implementation passes `sql` without the values to
+  /// [`intercept_query_with_context`](Self::intercept_query_with_context);
+  /// override it to check or run the bound values.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the interceptor recognized the query but failed to
+  /// execute it.
+  async fn intercept_prepared_query_with_context(
+    &self,
+    ctx: &InterceptContext,
+    sql: &str,
+    parameters: &[ScalarValue],
+  ) -> SqlResult<Option<QueryInterception>> {
+    let _ = parameters;
+    self.intercept_query_with_context(ctx, sql).await
+  }
+
+  /// Consulted before the engine runs one parameter row of a prepared update.
+  ///
+  /// `sql` is the prepared statement with its placeholders numbered `$1`,
+  /// `$2`, …, and `parameters` holds the row's value for each, in order. The
+  /// default implementation passes `sql` without the values to
+  /// [`intercept_update_with_context`](Self::intercept_update_with_context);
+  /// override it to check or run the bound values.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the interceptor recognized the statement but failed to
+  /// execute it.
+  async fn intercept_prepared_update_with_context(
+    &self,
+    ctx: &InterceptContext,
+    sql: &str,
+    parameters: &[ScalarValue],
+  ) -> SqlResult<Option<i64>> {
+    let _ = parameters;
+    self.intercept_update_with_context(ctx, sql).await
   }
 }
 
