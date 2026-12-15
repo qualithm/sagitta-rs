@@ -689,6 +689,12 @@ impl SqlEngine {
     });
   }
 
+  /// The limits on held interceptor results.
+  #[cfg(test)]
+  pub(crate) fn interception_limits(&self) -> InterceptionLimits {
+    self.statements.interception_limits()
+  }
+
   /// Set the per-principal limits on open prepared statements.
   pub fn set_handle_limits(&mut self, limits: HandleLimits) {
     *self.handles.limits.write().unwrap() = limits;

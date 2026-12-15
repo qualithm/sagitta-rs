@@ -383,6 +383,12 @@ impl StatementCache {
     Some((query, held))
   }
 
+  /// The limits on held interceptor results.
+  #[cfg(test)]
+  pub(crate) fn interception_limits(&self) -> InterceptionLimits {
+    self.limits.interception
+  }
+
   /// Number of statements currently held.
   #[cfg(test)]
   pub(crate) fn len(&self) -> usize {
