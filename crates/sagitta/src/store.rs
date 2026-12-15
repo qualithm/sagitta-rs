@@ -44,7 +44,9 @@ pub trait Store: Send + Sync {
   /// The server calls this once per request with the authenticated caller
   /// (`ctx.principal` is the username) and uses the store it returns for
   /// `ListFlights`, `GetFlightInfo`, `PollFlightInfo`, `GetSchema`, `DoGet`
-  /// with a path ticket and `DoExchange` store mode. The SQL engine calls it
+  /// with a path ticket, `DoExchange` store mode and the Flight SQL metadata
+  /// commands (`GetTables`, `GetDbSchemas` and the rest, at both
+  /// `GetFlightInfo` and `DoGet`). The SQL engine calls it
   /// once per update statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, upserts,
   /// `CREATE TABLE`, `CREATE TABLE AS`, `ALTER TABLE` and `DROP TABLE`) and runs
   /// the statement's reads and writes against it. A backend that authorizes per

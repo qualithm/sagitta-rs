@@ -181,6 +181,13 @@ write without decoding its stream. The default allows every write; `Store::inges
 still runs with the batches. SQL writes are not covered: they run on the store `Store::for_caller`
 returns.
 
+### Per-caller stores
+
+`Store::for_caller` returns the store a caller reads through. Path RPCs and the Flight SQL metadata
+commands use it, so a store that lists only the caller's tables hides the rest from `ListFlights`,
+`GetTables` and `GetDbSchemas`, and a store that refuses a table refuses its `GetSchema`. The
+default returns the shared store.
+
 ### Error Handling
 
 Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and auth errors implement

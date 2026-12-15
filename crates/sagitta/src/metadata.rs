@@ -354,6 +354,16 @@ impl MetadataEngine {
     }
   }
 
+  /// This engine reading through `store`, such as the store a caller's
+  /// [`Store::for_caller`] returns.
+  pub fn with_store(&self, store: Arc<dyn Store>) -> Self {
+    Self {
+      store,
+      catalog_name: self.catalog_name.clone(),
+      default_schema: self.default_schema.clone(),
+    }
+  }
+
   /// Get the schema for CommandGetCatalogs result.
   pub fn catalogs_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new(
