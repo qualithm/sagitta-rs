@@ -7122,7 +7122,7 @@ mod tests {
     ids
   }
 
-  async fn run_update(engine: &SqlEngine, query: &str) -> SqlResult<i64> {
+  async fn try_update(engine: &SqlEngine, query: &str) -> SqlResult<i64> {
     let cmd = CommandStatementUpdate {
       query: query.to_string(),
       transaction_id: None,
@@ -7138,12 +7138,12 @@ mod tests {
     let store = create_test_store().await;
     let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
 
-    run_update(&engine, "CREATE TABLE r AS SELECT id FROM test.table")
+    try_update(&engine, "CREATE TABLE r AS SELECT id FROM test.table")
       .await
       .unwrap();
     assert_eq!(table_ids(&store, "r").await, vec![1, 2, 3]);
 
-    let count = run_update(
+    let count = try_update(
       &engine,
       "CREATE OR REPLACE TABLE r AS SELECT * FROM r WHERE id > 1",
     )
@@ -7158,11 +7158,11 @@ mod tests {
     let store = create_test_store().await;
     let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
 
-    run_update(&engine, "CREATE TABLE r AS SELECT id FROM test.table")
+    try_update(&engine, "CREATE TABLE r AS SELECT id FROM test.table")
       .await
       .unwrap();
 
-    let result = run_update(
+    let result = try_update(
       &engine,
       "CREATE OR REPLACE TABLE r AS SELECT CAST('x' AS BIGINT) AS id",
     )
@@ -7189,7 +7189,7 @@ mod tests {
     hook_store
       .fail_put
       .store(true, std::sync::atomic::Ordering::SeqCst);
-    let result = run_update(&engine, "ALTER TABLE r ADD COLUMN note VARCHAR").await;
+    let result = try_update(&engine, "ALTER TABLE r ADD COLUMN note VARCHAR").await;
     assert!(result.is_err(), "{result:?}");
     hook_store
       .fail_put
