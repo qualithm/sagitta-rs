@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::DataPath;
 use crate::Store;
 use crate::store::{lock_table, store_for_caller};
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
   ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
@@ -279,16 +279,34 @@ fn quote_sql_ident(name: &str) -> String {
   format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Cast `batch` column by column to `schema`, refusing a NULL in a
-/// non-nullable column.
+/// `batch`, whose columns are `schema`'s in order, conformed to `schema` by
+/// [`crate::store::conform_batch`]; a value that does not fit is the
+/// statement's fault.
 fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> SqlResult<RecordBatch> {
-  let columns = schema
+  let fields: Vec<Field> = schema
     .fields()
     .iter()
-    .zip(batch.columns())
-    .map(|(field, column)| datafusion::arrow::compute::cast(column, field.data_type()))
-    .collect::<Result<Vec<_>, _>>()?;
-  Ok(RecordBatch::try_new(schema.clone(), columns)?)
+    .zip(batch.schema().fields())
+    .map(|(target, produced)| Field::new(target.name(), produced.data_type().clone(), true))
+    .collect();
+  let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+  let named = RecordBatch::try_new_with_options(
+    Arc::new(Schema::new(fields)),
+    batch.columns().to_vec(),
+    &options,
+  )?;
+  crate::store::conform_batch(&named, schema).map_err(|e| match e {
+    crate::Error::InvalidRequest(msg) => SqlError::InvalidCommand(msg),
+    other => store_error(other),
+  })
+}
+
+/// Every batch a statement produced, conformed to `schema`.
+fn conform_batches(batches: &[RecordBatch], schema: &SchemaRef) -> SqlResult<Vec<RecordBatch>> {
+  batches
+    .iter()
+    .map(|batch| conform_batch(batch, schema))
+    .collect()
 }
 
 /// Result of executing a SQL query via `CommandStatementQuery`.
@@ -980,8 +998,13 @@ impl SqlEngine {
 
             let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
-            // Actually insert the batches into the store
+            // Append in the table's own schema, refusing rows that do not fit.
             if record_count > 0 {
+              let schema = store
+                .get_schema(&path)
+                .await
+                .map_err(|e| table_error(e, path.to_string()))?;
+              let batches = conform_batches(&batches, &schema)?;
               store
                 .append_batches(&path, batches)
                 .await
@@ -1073,6 +1096,7 @@ impl SqlEngine {
               }
             }
 
+            let modified_batches = conform_batches(&modified_batches, &schema)?;
             store
               .put(path.clone(), schema, modified_batches)
               .await
@@ -1136,6 +1160,7 @@ impl SqlEngine {
             // is the number of rows that matched.
             let deleted_count = old_count - new_count;
 
+            let surviving_batches = conform_batches(&surviving_batches, &schema)?;
             store
               .put(path.clone(), schema, surviving_batches)
               .await
@@ -5241,6 +5266,81 @@ mod tests {
       .collect()
   }
 
+  /// The rows `SELECT * FROM {table}` returns; panics if the table no longer
+  /// reads.
+  async fn readable_rows(engine: &SqlEngine, table: &str) -> usize {
+    let cmd = CommandStatementQuery {
+      query: format!("SELECT * FROM {table}"),
+      transaction_id: None,
+    };
+    let handle = engine.execute_statement_query(&cmd).await.unwrap().handle;
+    let (_, batches) = engine
+      .get_statement_query_data(&TicketStatementQuery {
+        statement_handle: handle,
+      })
+      .await
+      .unwrap();
+    batches.iter().map(|b| b.num_rows()).sum()
+  }
+
+  #[tokio::test]
+  async fn test_writes_store_rows_in_the_table_schema() {
+    let engine = create_test_engine().await;
+    for query in [
+      "CREATE TABLE t32 (id INT, v INT, w INT)",
+      "INSERT INTO t32 (id, v, w) VALUES (1, 10, 100)",
+      "INSERT INTO t32 (id, v) VALUES (2, 20) ON CONFLICT (id) DO NOTHING",
+      "INSERT INTO t32 (id, v) VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+      "MERGE INTO t32 AS t USING (SELECT 3 AS id, 30 AS v) AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
+      "INSERT INTO t32 SELECT id + 10, v, w FROM t32",
+      "UPDATE t32 SET w = 5 WHERE id = 1",
+      "DELETE FROM t32 WHERE id = 13",
+      "CREATE TABLE names (id INT, name VARCHAR)",
+      "INSERT INTO names (id, name) VALUES (1, 'a')",
+      "INSERT INTO names (id, name) VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+    ] {
+      run_update(&engine, query).await;
+    }
+    assert_eq!(readable_rows(&engine, "t32").await, 5);
+    assert_eq!(readable_rows(&engine, "names").await, 1);
+  }
+
+  #[tokio::test]
+  async fn test_writes_that_do_not_fit_the_schema_are_refused() {
+    let engine = create_test_engine().await;
+    run_update(
+      &engine,
+      "CREATE TABLE strict (id INT NOT NULL, v INT NOT NULL)",
+    )
+    .await;
+    run_update(&engine, "INSERT INTO strict VALUES (1, 10)").await;
+
+    for (query, conform_refuses) in [
+      ("UPDATE strict SET v = NULL", false),
+      ("INSERT INTO strict SELECT 2, CAST(NULL AS INT)", false),
+      (
+        "INSERT INTO strict (id, v) VALUES (3, 9999999999) ON CONFLICT (id) DO NOTHING",
+        true,
+      ),
+      (
+        "INSERT INTO strict (id, v) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        true,
+      ),
+    ] {
+      let result = try_update(&engine, query).await;
+      if conform_refuses {
+        assert!(
+          matches!(result, Err(SqlError::InvalidCommand(_))),
+          "{query}: {result:?}"
+        );
+      } else {
+        assert!(result.is_err(), "{query}: {result:?}");
+      }
+      assert_eq!(readable_rows(&engine, "strict").await, 1, "{query}");
+    }
+  }
+
   #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
   async fn test_rewriting_statements_keep_concurrent_appends() {
     let appended = (100..100 + CONCURRENT_APPENDS).map(Some);
@@ -5258,7 +5358,8 @@ mod tests {
       "MERGE INTO test.c AS t USING (SELECT 1 AS id, 5 AS y) AS s ON t.id = s.id \
        WHEN MATCHED THEN UPDATE SET y = s.y",
       "INSERT INTO test.c (id, y) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
-      "ALTER TABLE test.c RENAME COLUMN y TO w",
+      // Adds a nullable column, so appends planned before it still conform.
+      "ALTER TABLE test.c ADD COLUMN z BIGINT",
     ] {
       assert_eq!(
         ids_after_concurrent_appends(statement).await,
