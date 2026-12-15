@@ -1288,7 +1288,7 @@ impl SqlEngine {
               .await
               .map_err(|e| table_error(e, path.to_string()))?;
 
-            let has_filter = self.plan_has_filter(input);
+            let has_filter = Self::dml_filter(input)?.is_some();
 
             // With WHERE, rewrite the input so every row passes through once
             // and the predicate is evaluated once per row.
@@ -1355,9 +1355,7 @@ impl SqlEngine {
               .map_err(|e| table_error(e, path.to_string()))?;
             let old_count = info.total_records as i64;
 
-            let has_filter = self.plan_has_filter(input);
-
-            if !has_filter {
+            let Some(predicate) = Self::dml_filter(input)? else {
               // DELETE without WHERE: remove all rows
               store.truncate(&path).await.map_err(store_error)?;
 
@@ -1368,16 +1366,10 @@ impl SqlEngine {
               );
 
               return Ok((path, old_count));
-            }
+            };
 
             // DELETE with WHERE: keep only non-matching rows.
-            // Extract the predicate from the logical plan (AST-based).
-            let condition = Self::extract_filter_from_plan(input)
-              .map(|expr| Self::filter_expr_to_sql(&expr))
-              .transpose()?
-              .ok_or_else(|| {
-                SqlError::Internal("could not extract WHERE clause from DELETE plan".to_string())
-              })?;
+            let condition = Self::filter_expr_to_sql(&predicate)?;
             let qualified = self.qualified_table_sql(&path)?;
 
             // A row whose predicate is NULL does not match, so it survives.
@@ -1731,14 +1723,39 @@ impl SqlEngine {
     }
   }
 
-  /// Extract the filter predicate `Expr` from a logical plan by walking down
-  /// through projections and subquery aliases.
-  fn extract_filter_from_plan(plan: &LogicalPlan) -> Option<datafusion::logical_expr::Expr> {
-    match plan {
-      LogicalPlan::Filter(filter) => Some(filter.predicate.clone()),
-      LogicalPlan::Projection(proj) => Self::extract_filter_from_plan(proj.input.as_ref()),
-      LogicalPlan::SubqueryAlias(alias) => Self::extract_filter_from_plan(alias.input.as_ref()),
+  /// Return the WHERE predicate of a DELETE or UPDATE input plan, or `None`
+  /// when it has none.
+  ///
+  /// Accepts a table scan under at most one filter, with projections and
+  /// subquery aliases around either. Every other shape is refused, so a node
+  /// this walker does not know is never read as "no WHERE".
+  ///
+  /// # Errors
+  ///
+  /// Returns `UnsupportedCommand` for any other plan shape, `LIMIT` included.
+  fn dml_filter(plan: &LogicalPlan) -> SqlResult<Option<datafusion::logical_expr::Expr>> {
+    let mut node = plan;
+    while let LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) = node {
+      node = node.inputs()[0];
+    }
+    let predicate = match node {
+      LogicalPlan::Filter(filter) => {
+        node = filter.input.as_ref();
+        Some(filter.predicate.clone())
+      }
       _ => None,
+    };
+    while let LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) = node {
+      node = node.inputs()[0];
+    }
+    match node {
+      LogicalPlan::TableScan(_) => Ok(predicate),
+      LogicalPlan::Limit(_) => Err(SqlError::UnsupportedCommand(
+        "LIMIT is not supported on DELETE or UPDATE".to_string(),
+      )),
+      _ => Err(SqlError::UnsupportedCommand(
+        "unsupported DELETE or UPDATE input".to_string(),
+      )),
     }
   }
 
@@ -1759,7 +1776,7 @@ impl SqlEngine {
   fn update_plan_single_pass(plan: &LogicalPlan) -> SqlResult<LogicalPlan> {
     use datafusion::logical_expr::{Expr, LogicalPlanBuilder, col, when};
 
-    let unsupported = || SqlError::Internal("unsupported UPDATE plan shape".to_string());
+    let unsupported = || SqlError::UnsupportedCommand("unsupported UPDATE input".to_string());
     let LogicalPlan::Projection(proj) = plan else {
       return Err(unsupported());
     };
@@ -1807,16 +1824,6 @@ impl SqlEngine {
       .and_then(|b| b.project(outer))
       .and_then(|b| b.build())
       .map_err(|e| SqlError::QueryExecution(e.to_string()))
-  }
-
-  /// Check if a logical plan contains a filter (WHERE clause).
-  fn plan_has_filter(&self, plan: &LogicalPlan) -> bool {
-    match plan {
-      LogicalPlan::Filter { .. } => true,
-      LogicalPlan::Projection(proj) => self.plan_has_filter(proj.input.as_ref()),
-      LogicalPlan::SubqueryAlias(alias) => self.plan_has_filter(alias.input.as_ref()),
-      _ => false,
-    }
   }
 
   /// Execute an ALTER TABLE statement.
@@ -6255,6 +6262,131 @@ mod tests {
     let result = engine.execute_statement_update(&cmd).await.unwrap();
     // Rows with id 2 and 3 are deleted
     assert_eq!(result.record_count, 2);
+  }
+
+  fn dml_limit_rows() -> Vec<(Option<i64>, Option<i64>)> {
+    vec![(Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(3))]
+  }
+
+  async fn assert_dml_refused(engine: &SqlEngine, query: &str) {
+    let cmd = CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let result = engine.execute_statement_update(&cmd).await;
+    assert!(result.is_err(), "{query}: {result:?}");
+  }
+
+  #[tokio::test]
+  async fn test_delete_with_where_and_limit_does_not_truncate() {
+    let (store, engine) = create_nullable_engine(dml_limit_rows()).await;
+
+    assert_dml_refused(&engine, "DELETE FROM test.n WHERE id > 1 LIMIT 1").await;
+
+    assert_eq!(read_nullable_rows(&store).await, dml_limit_rows());
+  }
+
+  #[tokio::test]
+  async fn test_delete_with_limit_and_no_where_does_not_truncate() {
+    let (store, engine) = create_nullable_engine(dml_limit_rows()).await;
+
+    assert_dml_refused(&engine, "DELETE FROM test.n LIMIT 1").await;
+
+    assert_eq!(read_nullable_rows(&store).await, dml_limit_rows());
+  }
+
+  #[tokio::test]
+  async fn test_delete_with_alias_still_filters() {
+    let (store, engine) = create_nullable_engine(dml_limit_rows()).await;
+
+    let count = run_update(&engine, "DELETE FROM test.n AS t WHERE id > 1").await;
+
+    assert_eq!(count, 2);
+    assert_eq!(read_nullable_rows(&store).await, vec![(Some(1), Some(1))]);
+  }
+
+  #[test]
+  fn test_dml_filter_refuses_unrecognised_input_shapes() {
+    use datafusion::logical_expr::logical_plan::table_scan;
+    use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+    let scan = || table_scan(Some("t"), &schema, None).unwrap();
+    let predicate = col("id").gt(lit(1i64));
+
+    let accepted = [
+      (scan().build().unwrap(), false),
+      (scan().alias("a").unwrap().build().unwrap(), false),
+      (
+        scan()
+          .filter(predicate.clone())
+          .unwrap()
+          .project(vec![col("id")])
+          .unwrap()
+          .build()
+          .unwrap(),
+        true,
+      ),
+      (
+        scan()
+          .alias("a")
+          .unwrap()
+          .filter(col("a.id").gt(lit(1i64)))
+          .unwrap()
+          .build()
+          .unwrap(),
+        true,
+      ),
+    ];
+    for (plan, has_filter) in accepted {
+      let filter = SqlEngine::dml_filter(&plan).unwrap();
+      assert_eq!(filter.is_some(), has_filter, "{plan}");
+    }
+
+    let refused = [
+      scan()
+        .filter(predicate.clone())
+        .unwrap()
+        .limit(0, Some(1))
+        .unwrap()
+        .build()
+        .unwrap(),
+      scan().limit(0, Some(1)).unwrap().build().unwrap(),
+      scan()
+        .filter(predicate.clone())
+        .unwrap()
+        .filter(predicate.clone())
+        .unwrap()
+        .build()
+        .unwrap(),
+      scan().distinct().unwrap().build().unwrap(),
+      scan()
+        .sort(vec![col("id").sort(true, false)])
+        .unwrap()
+        .build()
+        .unwrap(),
+      LogicalPlanBuilder::empty(true).build().unwrap(),
+    ];
+    for plan in refused {
+      let err = SqlEngine::dml_filter(&plan).unwrap_err();
+      assert!(matches!(err, SqlError::UnsupportedCommand(_)), "{plan}");
+    }
+
+    let limited = scan()
+      .filter(predicate.clone())
+      .unwrap()
+      .limit(0, Some(1))
+      .unwrap()
+      .build()
+      .unwrap();
+    let err = SqlEngine::dml_filter(&limited).unwrap_err();
+    assert!(
+      matches!(err, SqlError::UnsupportedCommand(ref msg) if msg.contains("LIMIT")),
+      "{err:?}"
+    );
+
+    let err = SqlEngine::update_plan_single_pass(&scan().build().unwrap()).unwrap_err();
+    assert!(matches!(err, SqlError::UnsupportedCommand(_)), "{err:?}");
   }
 
   fn nullable_path() -> DataPath {
