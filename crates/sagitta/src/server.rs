@@ -1222,11 +1222,11 @@ mod tests {
     arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
     AuthToken,
   ) {
-    let password = "admission-test-password";
+    let password = crate::auth::random_password();
     let mut users = InMemoryUserStore::new();
-    users.add_user("admin", password, AccessLevel::FullAccess);
+    users.add_user("admin", &password, AccessLevel::FullAccess);
     let users = Arc::new(users);
-    let token = users.create_token(&users.authenticate("admin", password).unwrap());
+    let token = users.create_token(&users.authenticate("admin", &password).unwrap());
     let service = SagittaService::builder(Arc::new(MemoryStore::new()))
       .user_store(users)
       .action(action)
