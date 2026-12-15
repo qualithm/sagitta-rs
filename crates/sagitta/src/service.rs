@@ -3177,6 +3177,183 @@ mod tests {
     assert!(rows[0] > rows[1]);
   }
 
+  /// Run `cmd` through GetFlightInfo, check its ticket carries `cmd` unchanged, then DoGet the
+  /// ticket and return the reported total and the streamed batches.
+  async fn metadata_round_trip<C>(
+    service: &SagittaService,
+    token: &crate::AuthToken,
+    cmd: C,
+  ) -> (i64, Vec<arrow_array::RecordBatch>)
+  where
+    C: arrow_flight::sql::ProstMessageExt + Clone,
+  {
+    let info = service
+      .get_flight_info(token_request(cmd_descriptor(cmd.clone()), token))
+      .await
+      .unwrap()
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let TicketKind::MetadataCmd(carried) = decode_ticket(&ticket.ticket).unwrap() else {
+      panic!("not a metadata ticket");
+    };
+    assert_eq!(
+      SqlEngine::parse_command(&carried).unwrap().into_any(),
+      cmd.as_any()
+    );
+    let batches = do_get_batches(service, ticket, token).await;
+    let streamed: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(streamed as i64, info.total_records);
+    (info.total_records, batches)
+  }
+
+  #[tokio::test]
+  async fn test_metadata_do_get_runs_the_request_get_flight_info_ran() {
+    use arrow_flight::sql::{
+      CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
+      CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTables,
+      CommandGetXdbcTypeInfo, XdbcDataType,
+    };
+
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+    let tables = |catalog: Option<&str>, table_types: &[&str]| CommandGetTables {
+      catalog: catalog.map(str::to_string),
+      db_schema_filter_pattern: None,
+      table_name_filter_pattern: None,
+      table_types: table_types.iter().map(|t| t.to_string()).collect(),
+      include_schema: false,
+    };
+
+    // GetTables: an unknown catalog and a type no dataset has stream nothing.
+    let (total, _) = metadata_round_trip(&service, &token, tables(Some("nope"), &[])).await;
+    assert_eq!(total, 0);
+    let (total, _) = metadata_round_trip(&service, &token, tables(None, &["VIEW"])).await;
+    assert_eq!(total, 0);
+    let (all, _) = metadata_round_trip(&service, &token, tables(None, &[])).await;
+    assert!(all > 0);
+    let (total, batches) =
+      metadata_round_trip(&service, &token, tables(Some(DEFAULT_CATALOG), &["TABLE"])).await;
+    assert_eq!(total, all);
+    assert!(
+      string_column(&batches, 0)
+        .iter()
+        .all(|c| c == DEFAULT_CATALOG)
+    );
+    // The schema and table patterns reach DoGet in the ticket.
+    let patterned = CommandGetTables {
+      db_schema_filter_pattern: Some("test".to_string()),
+      table_name_filter_pattern: Some("integers".to_string()),
+      include_schema: true,
+      ..tables(None, &[])
+    };
+    metadata_round_trip(&service, &token, patterned).await;
+
+    // GetDbSchemas.
+    let schemas = |catalog: &str| CommandGetDbSchemas {
+      catalog: Some(catalog.to_string()),
+      db_schema_filter_pattern: Some("test".to_string()),
+    };
+    let (total, _) = metadata_round_trip(&service, &token, schemas("nope")).await;
+    assert_eq!(total, 0);
+    let (total, _) = metadata_round_trip(&service, &token, schemas(DEFAULT_CATALOG)).await;
+    assert!(total > 0);
+
+    // GetSqlInfo: one code streams one row.
+    let (total, _) =
+      metadata_round_trip(&service, &token, CommandGetSqlInfo { info: vec![0] }).await;
+    assert_eq!(total, 1);
+
+    // GetXdbcTypeInfo: a data type streams only rows of that type.
+    let (every, _) =
+      metadata_round_trip(&service, &token, CommandGetXdbcTypeInfo { data_type: None }).await;
+    let integer = XdbcDataType::XdbcInteger as i32;
+    let (total, batches) = metadata_round_trip(
+      &service,
+      &token,
+      CommandGetXdbcTypeInfo {
+        data_type: Some(integer),
+      },
+    )
+    .await;
+    assert!(total > 0 && total < every, "{total} of {every}");
+    for batch in &batches {
+      let types = batch
+        .column_by_name("data_type")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::Int32Array>()
+        .unwrap();
+      assert!(types.iter().all(|t| t == Some(integer)));
+    }
+
+    // Key commands: DoGet runs on the table the request names.
+    let named = || (Some("test".to_string()), "integers".to_string());
+    let (db_schema, table) = named();
+    let primary = CommandGetPrimaryKeys {
+      catalog: Some(DEFAULT_CATALOG.to_string()),
+      db_schema,
+      table,
+    };
+    metadata_round_trip(&service, &token, primary).await;
+    let (db_schema, table) = named();
+    let exported = CommandGetExportedKeys {
+      catalog: Some(DEFAULT_CATALOG.to_string()),
+      db_schema,
+      table,
+    };
+    metadata_round_trip(&service, &token, exported).await;
+    let (db_schema, table) = named();
+    let imported = CommandGetImportedKeys {
+      catalog: Some(DEFAULT_CATALOG.to_string()),
+      db_schema,
+      table,
+    };
+    metadata_round_trip(&service, &token, imported).await;
+    let cross = CommandGetCrossReference {
+      pk_catalog: Some(DEFAULT_CATALOG.to_string()),
+      pk_db_schema: Some("test".to_string()),
+      pk_table: "customers".to_string(),
+      fk_catalog: Some(DEFAULT_CATALOG.to_string()),
+      fk_db_schema: Some("test".to_string()),
+      fk_table: "orders".to_string(),
+    };
+    metadata_round_trip(&service, &token, cross).await;
+  }
+
+  #[tokio::test]
+  async fn test_malformed_metadata_ticket_is_invalid_argument() {
+    use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt};
+
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+    let full = CommandGetTables {
+      catalog: Some("nope".to_string()),
+      db_schema_filter_pattern: None,
+      table_name_filter_pattern: None,
+      table_types: vec![],
+      include_schema: false,
+    }
+    .as_any()
+    .encode_to_vec();
+    let not_metadata = CommandStatementQuery {
+      query: "SELECT 1".to_string(),
+      transaction_id: None,
+    }
+    .as_any()
+    .encode_to_vec();
+    let bodies: [&[u8]; 4] = [
+      &full[..full.len() / 2],
+      &full[..1],
+      &[0xff; 8],
+      &not_metadata,
+    ];
+    for body in bodies {
+      let ticket = ticket(TicketKind::MetadataCmd(bytes::Bytes::copy_from_slice(body)));
+      let err = do_get_rows(&service, ticket, &token).await.unwrap_err();
+      assert_eq!(err.code(), tonic::Code::InvalidArgument, "{body:?}");
+    }
+  }
+
   struct EchoIngestStore {
     inner: crate::MemoryStore,
   }
