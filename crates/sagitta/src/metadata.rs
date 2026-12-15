@@ -167,12 +167,13 @@ static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyL
   // Server capabilities
   builder.append(SqlInfo::FlightSqlServerReadOnly, false);
   builder.append(SqlInfo::FlightSqlServerSql, true);
-  builder.append(SqlInfo::FlightSqlServerTransaction, 2i32); // Transaction support with savepoints
+  // Every statement commits on its own; transactions and savepoints are refused.
+  builder.append(SqlInfo::FlightSqlServerTransaction, 0i32);
   builder.append(SqlInfo::FlightSqlServerCancel, false);
 
   // SQL features
   builder.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
-  builder.append(SqlInfo::SqlTransactionsSupported, true);
+  builder.append(SqlInfo::SqlTransactionsSupported, false);
 
   builder.build().expect("valid sql info data")
 });
@@ -1452,6 +1453,42 @@ mod tests {
     let (schema, batches) = engine.get_sql_info(&[]).unwrap();
     assert!(!schema.fields().is_empty());
     assert!(!batches.is_empty());
+  }
+
+  #[test]
+  fn test_sql_info_advertises_no_transactions() {
+    use arrow_array::{Array, BooleanArray, UInt32Array, UnionArray};
+
+    let engine = create_test_engine();
+    let (_, batches) = engine
+      .get_sql_info(&[
+        SqlInfo::FlightSqlServerTransaction as u32,
+        SqlInfo::SqlTransactionsSupported as u32,
+      ])
+      .unwrap();
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 2);
+    let names = batch
+      .column(0)
+      .as_any()
+      .downcast_ref::<UInt32Array>()
+      .unwrap();
+    let values = batch
+      .column(1)
+      .as_any()
+      .downcast_ref::<UnionArray>()
+      .unwrap();
+    for row in 0..batch.num_rows() {
+      let value = values.value(row);
+      if names.value(row) == SqlInfo::FlightSqlServerTransaction as u32 {
+        let level = value.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(level.value(0), 0, "FlightSqlServerTransaction");
+      } else {
+        assert_eq!(names.value(row), SqlInfo::SqlTransactionsSupported as u32);
+        let supported = value.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert!(!supported.value(0), "SqlTransactionsSupported");
+      }
+    }
   }
 
   #[test]

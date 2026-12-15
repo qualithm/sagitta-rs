@@ -14,7 +14,8 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
   support
 - **SQL via DataFusion** — DDL (CREATE/DROP/ALTER TABLE, CREATE/DROP VIEW, CREATE/DROP SCHEMA), DML
   (INSERT, UPDATE, DELETE, MERGE), queries (joins, subqueries, CTEs, window functions, aggregates),
-  transactions, savepoints, and prepared statements
+  and prepared statements. Every statement commits on its own: transactions and savepoints are
+  refused with `UNIMPLEMENTED`, and SqlInfo advertises no transaction support
 - **Pluggable storage** — implement the `Store` trait for custom backends; ships with an in-memory
   store
 - **Pluggable authentication** — implement `UserStore` for custom identity providers; ships with
@@ -119,8 +120,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `http2_max_pending_accept_reset_streams` | `20`            | Most client-reset streams pending accept before the connection closes (0 = 1)      |
 | `[server]`   | `http2_max_local_error_reset_streams`   | `1024`          | Most streams the server resets for errors before closing the connection (0 = 1)    |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
-| `[sessions]` | `max_transactions_per_principal`        | `16`            | Most transactions one principal may hold open (0 = unlimited)                      |
-| `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement or transaction may sit unused (0 = never expire) |
+| `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement may sit unused (0 = never expire)                |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
 | `[tls]`      | `key_path`                              | —               | Server private key path                                                            |
 | `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS; gates the transport, identity comes from the `UserStore`  |
