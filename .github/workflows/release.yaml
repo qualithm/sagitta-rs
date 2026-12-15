@@ -478,7 +478,23 @@ jobs:
           title: "${{ github.event.repository.name }}: Trivy found a vulnerability in the image"
           severity: ${{ steps.findings.outputs.severity }}
           body: ${{ steps.findings.outputs.body }}
+          digests: ${{ needs.docker.outputs.image-digest }}
           github-token: ${{ steps.app-token.outputs.token }}
+
+      # A clean image fixes nothing until cloud deploys it: resolve reads which digests cloud's
+      # branches still pin. Without this token the issue stays open, so a repo the CI app can't reach
+      # never closes an issue early.
+      - name: Create cloud read token
+        id: cloud-token
+        if: steps.scan.outcome == 'success'
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.CI_GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_GH_APP_PRIVATE_KEY }}
+          owner: qualithm
+          repositories: cloud
+          permission-contents: read
 
       - name: Resolve stale findings issue
         if: steps.scan.outcome == 'success'
@@ -486,6 +502,7 @@ jobs:
         with:
           mode: resolve
           title: "${{ github.event.repository.name }}: Trivy found a vulnerability in the image"
+          cloud-token: ${{ steps.cloud-token.outputs.token }}
           github-token: ${{ steps.app-token.outputs.token }}
 
   publish-crate:
