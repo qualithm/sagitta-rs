@@ -7867,6 +7867,190 @@ mod tests {
     assert_eq!(row_count(&inner, &billing()).await, Some(3));
   }
 
+  /// Rows of `query` run as `token`'s caller through GetFlightInfo and DoGet, or the status the
+  /// first refusing step returns.
+  async fn sql_rows(
+    service: &SagittaService,
+    token: &crate::AuthToken,
+    query: &str,
+  ) -> Result<Vec<arrow_array::RecordBatch>, Status> {
+    use arrow_flight::sql::CommandStatementQuery;
+    let cmd = CommandStatementQuery {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let info = service
+      .get_flight_info(token_request(cmd_descriptor(cmd), token))
+      .await?
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    Ok(do_get_batches(service, ticket, token).await)
+  }
+
+  /// The gRPC code and message of `result`'s error.
+  fn refusal<T>(result: Result<T, Status>) -> (tonic::Code, String) {
+    let err = result.err().expect("expected a refusal");
+    (err.code(), err.message().to_string())
+  }
+
+  #[tokio::test]
+  async fn test_for_caller_scopes_sql_queries_and_information_schema() {
+    let (service, inner, seen, bob, alice) = scoped_service().await;
+    let tables = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'test'";
+    let columns =
+      "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_schema = 'test'";
+    for query in [tables, columns] {
+      let bob_rows = sql_rows(&service, &bob, query).await.unwrap();
+      assert_eq!(string_column(&bob_rows, 0), ["open"], "{query}");
+      let alice_rows = sql_rows(&service, &alice, query).await.unwrap();
+      assert_eq!(
+        string_column(&alice_rows, 0),
+        ["billing", "open"],
+        "{query}"
+      );
+    }
+
+    let rows = |batches: Vec<arrow_array::RecordBatch>| -> usize {
+      batches.iter().map(arrow_array::RecordBatch::num_rows).sum()
+    };
+    assert_eq!(
+      rows(
+        sql_rows(&service, &bob, "SELECT * FROM test.open")
+          .await
+          .unwrap()
+      ),
+      2
+    );
+    assert_eq!(
+      rows(
+        sql_rows(&service, &alice, "SELECT * FROM test.billing")
+          .await
+          .unwrap()
+      ),
+      2
+    );
+
+    let hidden = [
+      "SELECT * FROM test.billing",
+      "SELECT * FROM billing",
+      "SELECT o.id FROM test.open o JOIN test.billing b ON o.id = b.id",
+      "SELECT id FROM test.open WHERE id IN (SELECT id FROM test.billing)",
+    ];
+    let mut before = Vec::new();
+    for query in hidden {
+      let (code, message) = refusal(sql_rows(&service, &bob, query).await);
+      assert_eq!(code, tonic::Code::PermissionDenied, "{query}: {message}");
+      before.push((code, message));
+    }
+    // The refusal is the store's, whether or not the table exists.
+    inner.remove(&billing()).await.unwrap();
+    for (query, expected) in hidden.into_iter().zip(before) {
+      assert_eq!(
+        refusal(sql_rows(&service, &bob, query).await),
+        expected,
+        "{query}"
+      );
+    }
+
+    // A caller refused any store can run no query, not even one that names no table.
+    let mallory = InterceptContext {
+      principal: Some("mallory".to_string()),
+      read_only: false,
+    };
+    for query in ["SELECT 1", tables] {
+      let cmd = arrow_flight::sql::CommandStatementQuery {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let err = service
+        .get_flight_info_cmd(cmd_descriptor(cmd).cmd, &mallory)
+        .await
+        .unwrap_err();
+      assert_eq!(err.code(), tonic::Code::PermissionDenied, "{query}: {err}");
+    }
+
+    assert!(
+      seen.lock().unwrap().iter().all(Option::is_some),
+      "a query ran with no caller"
+    );
+  }
+
+  #[tokio::test]
+  async fn test_for_caller_scopes_prepared_statements() {
+    use arrow_flight::sql::CommandPreparedStatementQuery;
+    let (service, inner, _, bob, alice) = scoped_service().await;
+    let hidden = [
+      "SELECT * FROM test.billing",
+      "SELECT * FROM information_schema.tables t JOIN test.billing b ON true",
+      "INSERT INTO test.billing VALUES (3)",
+      "UPDATE test.billing SET id = 9",
+      "DELETE FROM test.billing",
+    ];
+    let mut before = Vec::new();
+    for query in hidden {
+      let (code, message) = refusal(prepare(&service, query, &bob).await);
+      assert_eq!(code, tonic::Code::PermissionDenied, "{query}: {message}");
+      before.push((code, message));
+      prepare(&service, query, &alice).await.unwrap();
+    }
+
+    // A prepared query bob may read plans and runs through his store.
+    let handle = prepare(&service, "SELECT * FROM test.open", &bob)
+      .await
+      .unwrap();
+    let cmd = CommandPreparedStatementQuery {
+      prepared_statement_handle: handle,
+    };
+    let info = service
+      .get_flight_info(token_request(cmd_descriptor(cmd), &bob))
+      .await
+      .unwrap()
+      .into_inner();
+    let batches = do_get_batches(&service, info.endpoint[0].ticket.clone().unwrap(), &bob).await;
+    assert_eq!(
+      batches
+        .iter()
+        .map(arrow_array::RecordBatch::num_rows)
+        .sum::<usize>(),
+      2
+    );
+
+    // The refusal is the store's, whether or not the table exists.
+    inner.remove(&billing()).await.unwrap();
+    for (query, expected) in hidden.into_iter().zip(before) {
+      assert_eq!(
+        refusal(prepare(&service, query, &bob).await),
+        expected,
+        "{query}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_unscoped_caller_plans_on_the_engine_context() {
+    let (service, _, _, bob, alice) = scoped_service().await;
+    // A view lives on the engine's own context: a caller whose store is the engine's plans
+    // there and sees it; a scoped caller plans over its own store and does not.
+    service
+      .sql_engine
+      .session_ctx()
+      .sql("CREATE VIEW only_shared AS SELECT * FROM test.open")
+      .await
+      .unwrap();
+    let batches = sql_rows(&service, &alice, "SELECT * FROM only_shared")
+      .await
+      .unwrap();
+    assert_eq!(
+      batches
+        .iter()
+        .map(arrow_array::RecordBatch::num_rows)
+        .sum::<usize>(),
+      2
+    );
+    let (code, _) = refusal(sql_rows(&service, &bob, "SELECT * FROM only_shared").await);
+    assert_eq!(code, tonic::Code::NotFound);
+  }
+
   #[tokio::test]
   async fn test_for_caller_scopes_exchange_store_mode() {
     use arrow_array::{Int64Array, RecordBatch};

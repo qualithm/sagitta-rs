@@ -743,9 +743,10 @@ impl SqlEngine {
     self.ctx.read().unwrap().clone()
   }
 
-  /// The context an update statement plans and runs on: the engine's own when `store` is the
-  /// engine's store, else one whose catalog reads only through `store`, so the statement's source
-  /// tables are read as the caller too, not just its target written.
+  /// The context a statement plans and runs on: the engine's own when `store` is the engine's
+  /// store, else one whose catalog (and so `information_schema`) reads only through `store`, so
+  /// every table the statement names is read as the caller. Views registered on the engine's
+  /// context are not carried over: they were planned over the engine's store.
   async fn statement_context(&self, store: &Arc<dyn Store>) -> SessionContext {
     let shared = self.ctx.read().unwrap().clone();
     if std::ptr::addr_eq(Arc::as_ptr(store), Arc::as_ptr(&self.store)) {
@@ -760,11 +761,15 @@ impl SqlEngine {
     ctx
   }
 
-  /// Plan a client's query on the engine context with [`read_only_sql_options`],
-  /// so it can only read: DDL, DML and session statements are refused.
-  async fn plan_client_query(&self, query: &str) -> SqlResult<DataFrame> {
-    let ctx = self.ctx.read().unwrap().clone();
-    ctx
+  /// Plan a client's query as the caller in `ctx`, on the context over the caller's store
+  /// ([`Store::for_caller`]), with [`read_only_sql_options`], so it can only read: DDL, DML and
+  /// session statements are refused.
+  async fn plan_client_query(&self, ctx: &InterceptContext, query: &str) -> SqlResult<DataFrame> {
+    let store = store_for_caller(&self.store, ctx)
+      .await
+      .map_err(store_error)?;
+    let session = self.statement_context(&store).await;
+    session
       .sql_with_options(query, read_only_sql_options())
       .await
       .map_err(planning_error)
@@ -832,7 +837,7 @@ impl SqlEngine {
     }
 
     // Use DataFusion to validate the query and get the logical plan
-    let df = self.plan_client_query(query).await?;
+    let df = self.plan_client_query(ctx, query).await?;
 
     let schema = df.schema().inner().clone();
 
@@ -931,7 +936,7 @@ impl SqlEngine {
     }
 
     // Execute the query using DataFusion
-    let df = self.plan_client_query(&query).await?;
+    let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
 
@@ -2839,7 +2844,7 @@ impl SqlEngine {
       let schema = match self.intercept_query(ctx, query).await? {
         Some(interception) => interception.schema,
         None => self
-          .plan_client_query(query)
+          .plan_client_query(ctx, query)
           .await?
           .schema()
           .inner()
@@ -2851,10 +2856,11 @@ impl SqlEngine {
       || query_lower.starts_with("update")
       || query_lower.starts_with("delete")
     {
-      // For DML statements, validate the table exists
+      // For DML statements, validate the table exists in the caller's store
       let path = self.parse_dml_table_name(query)?;
-      self
-        .store
+      store_for_caller(&self.store, ctx)
+        .await
+        .map_err(store_error)?
         .get_schema(&path)
         .await
         .map_err(|e| table_error(e, path.to_string()))?;
@@ -3054,7 +3060,7 @@ impl SqlEngine {
     }
 
     // Use DataFusion to get the schema
-    let df = self.plan_client_query(&query).await?;
+    let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
 
@@ -3141,7 +3147,7 @@ impl SqlEngine {
     }
 
     // Execute using DataFusion
-    let df = self.plan_client_query(&query).await?;
+    let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
 

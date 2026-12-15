@@ -45,11 +45,16 @@ pub trait Store: Send + Sync {
   /// `ListFlights`, `GetFlightInfo`, `PollFlightInfo`, `GetSchema`, `DoGet`
   /// with a path ticket, `DoExchange` store mode, and the Flight SQL
   /// `GetTables` and `GetDbSchemas` commands; the other metadata commands read
-  /// no stored data and never call it. The SQL engine calls it once per update
-  /// statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, upserts, `CREATE TABLE`,
-  /// `CREATE TABLE AS`, `ALTER TABLE` and `DROP TABLE`) and runs the
-  /// statement's reads and writes against it. SQL queries (`SELECT`) do not
-  /// call it yet. A backend that authorizes per table returns a store that
+  /// no stored data and never call it. The SQL engine calls it for every
+  /// statement it plans after any interceptor passes: each query (`SELECT`,
+  /// `information_schema` included) at `GetFlightInfo` and again at `DoGet`,
+  /// each update statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, upserts,
+  /// `CREATE TABLE`, `CREATE TABLE AS`, `ALTER TABLE` and `DROP TABLE`), and
+  /// prepared statements at `CreatePreparedStatement` (planning a query, or
+  /// checking an update's target table) and at each execution. Those
+  /// statements plan, read and write only through the returned store; a query
+  /// planned over a returned store does not see views registered on the
+  /// engine's context. A backend that authorizes per table returns a store that
   /// lists only what the caller may see and refuses the rest with
   /// [`Error::PermissionDenied`]. `GetDbSchemas` lists the schemas of the
   /// tables the returned store lists plus whatever its [`Self::list_schemas`]

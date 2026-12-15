@@ -183,12 +183,16 @@ returns.
 
 ### Per-caller stores
 
-`Store::for_caller` returns the store a caller reads through. Path RPCs, SQL update statements and
-the Flight SQL `GetTables` and `GetDbSchemas` commands use it, so a store that lists only the
-caller's tables hides the rest from `ListFlights` and `GetTables`, and a store that refuses a table
-refuses its `GetSchema`. `GetDbSchemas` also lists every schema `Store::list_schemas` returns, so
-filter that too to hide explicitly created schemas. SQL queries do not use it yet. The default
-returns the shared store.
+`Store::for_caller` returns the store a caller reads through. Path RPCs (`ListFlights`,
+`GetFlightInfo`, `PollFlightInfo`, `GetSchema`, path `DoGet`), `DoExchange` store mode, the Flight
+SQL `GetTables` and `GetDbSchemas` commands, and every SQL statement the engine plans use it: queries
+(`information_schema` included), update statements, and prepared statements at creation and at each
+execution. So a store that lists only the caller's tables hides the rest from `ListFlights`,
+`GetTables` and `information_schema`, and a store that refuses a table refuses its `GetSchema`, its
+`SELECT` and its prepared statements. `GetDbSchemas` also lists every schema `Store::list_schemas`
+returns, so filter that too to hide explicitly created schemas. A statement planned over a returned
+store does not see views registered on the engine's own context. The default returns the shared
+store, and statements then plan on the engine's context as before.
 
 ### Error Handling
 
