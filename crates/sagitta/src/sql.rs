@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::DataPath;
 use crate::Store;
-use crate::store::store_for_caller;
+use crate::store::{lock_table, store_for_caller};
 use arrow_array::RecordBatch;
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
@@ -961,6 +961,9 @@ impl SqlEngine {
         ..
       }) => {
         let path = self.table_reference_to_path(table_name)?;
+        // Held from the statement's read to its write, so no other write to
+        // the table lands in between.
+        let _write = lock_table(&path).await;
 
         match op {
           WriteOp::Insert(_insert_op) => {
@@ -1183,6 +1186,7 @@ impl SqlEngine {
     match ddl {
       DdlStatement::CreateMemoryTable(create) => {
         let path = self.table_reference_to_path(&create.name)?;
+        let _write = lock_table(&path).await;
 
         // Check if table already exists
         if store.contains(&path).await.map_err(store_error)? {
@@ -1238,6 +1242,7 @@ impl SqlEngine {
         name, if_exists, ..
       }) => {
         let path = self.table_reference_to_path(name)?;
+        let _write = lock_table(&path).await;
 
         if !store.contains(&path).await.map_err(store_error)? {
           if *if_exists {
@@ -5152,6 +5157,113 @@ mod tests {
         read_upsert_rows(&store).await,
         vec![vec![Some(1), Some(10)]],
         "{query}"
+      );
+    }
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn test_concurrent_inserts_and_updates_lose_no_write() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(&store, "cc", &["id", "y"], vec![vec![Some(1), Some(0)]]).await;
+    let engine = Arc::new(SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await);
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 2..=26 {
+      let inserter = engine.clone();
+      tasks.spawn(async move {
+        run_update(&inserter, &format!("INSERT INTO test.cc VALUES ({n}, 0)")).await;
+      });
+      let updater = engine.clone();
+      tasks.spawn(async move {
+        run_update(&updater, "UPDATE test.cc SET y = y + 1 WHERE id = 1").await;
+      });
+    }
+    while let Some(joined) = tasks.join_next().await {
+      joined.unwrap();
+    }
+
+    let rows = read_int_table(&store, "cc").await;
+    assert_eq!(rows.len(), 26);
+    assert_eq!(rows[0], vec![Some(1), Some(25)]);
+  }
+
+  /// Rows appended to `test.c` while a statement runs.
+  const CONCURRENT_APPENDS: i64 = 20;
+
+  /// Run `statement` on `test.c` (ids 1 and 2) while [`CONCURRENT_APPENDS`]
+  /// rows are ingested into it, as Flight `DoPut` does, and return the ids
+  /// left in the table.
+  async fn ids_after_concurrent_appends(statement: &str) -> Vec<Option<i64>> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(
+      &store,
+      "c",
+      &["id", "y"],
+      vec![vec![Some(1), Some(0)], vec![Some(2), Some(0)]],
+    )
+    .await;
+    let engine = Arc::new(SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await);
+    let path = DataPath::new(vec!["test".to_string(), "c".to_string()]);
+    let schema = store.get_schema(&path).await.unwrap();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for id in 100..100 + CONCURRENT_APPENDS {
+      if id == 100 + CONCURRENT_APPENDS / 2 {
+        let (engine, statement) = (engine.clone(), statement.to_string());
+        tasks.spawn(async move {
+          run_update(&engine, &statement).await;
+        });
+      }
+      let (store, path, schema) = (store.clone(), path.clone(), schema.clone());
+      tasks.spawn(async move {
+        let batch = RecordBatch::try_new(
+          schema.clone(),
+          vec![
+            Arc::new(Int64Array::from(vec![id])),
+            Arc::new(Int64Array::from(vec![0])),
+          ],
+        )
+        .unwrap();
+        store
+          .ingest(&path, schema, vec![batch], Bytes::new())
+          .await
+          .unwrap();
+      });
+    }
+    while let Some(joined) = tasks.join_next().await {
+      joined.unwrap();
+    }
+
+    read_int_table(&store, "c")
+      .await
+      .into_iter()
+      .map(|row| row[0])
+      .collect()
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn test_rewriting_statements_keep_concurrent_appends() {
+    let appended = (100..100 + CONCURRENT_APPENDS).map(Some);
+    let all: Vec<Option<i64>> = [Some(1), Some(2)]
+      .into_iter()
+      .chain(appended.clone())
+      .collect();
+    let without_one: Vec<Option<i64>> = std::iter::once(Some(2)).chain(appended).collect();
+
+    assert_eq!(
+      ids_after_concurrent_appends("DELETE FROM test.c WHERE id = 1").await,
+      without_one
+    );
+    for statement in [
+      "MERGE INTO test.c AS t USING (SELECT 1 AS id, 5 AS y) AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET y = s.y",
+      "INSERT INTO test.c (id, y) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
+      "ALTER TABLE test.c RENAME COLUMN y TO w",
+    ] {
+      assert_eq!(
+        ids_after_concurrent_appends(statement).await,
+        all,
+        "{statement}"
       );
     }
   }

@@ -15,6 +15,7 @@ use crate::Store;
 use crate::sql::{
   SqlEngine, SqlError, SqlResult, normalize_ident, object_name_path, store_error, table_error,
 };
+use crate::store::lock_table;
 
 /// Where a column of the altered table takes its values from.
 enum Source {
@@ -214,6 +215,7 @@ impl SqlEngine {
       ));
     }
     let path = object_name_path(&alter.name)?;
+    let _write = lock_table(&path).await;
 
     let current_schema = store
       .get_schema(&path)
