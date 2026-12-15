@@ -68,9 +68,6 @@ pub trait Store: Send + Sync {
   ///
   /// `DoPut` writes go through [`Self::ingest_with_context`] instead.
   ///
-  /// SQL transactions begin, commit and roll back on this store, not the one
-  /// returned, so a returned store must share this store's transaction state.
-  ///
   /// The default returns `None`, meaning this store, unchanged.
   ///
   /// # Errors
@@ -412,10 +409,9 @@ pub trait Store: Send + Sync {
   // -------------------------------------------------------------------------
   // Transaction hooks
   // -------------------------------------------------------------------------
-  // These are optional hooks for storage backends that support native
-  // transactions. The default implementations are no-ops that return a
-  // dummy transaction ID; backends that have real transactional semantics
-  // should override them.
+  // Optional hooks for storage backends that support native transactions. The
+  // SQL engine refuses Flight SQL transactions and does not call them, since the
+  // write methods take no transaction to tie a write to one.
 
   /// Begin a storage-level transaction.
   ///

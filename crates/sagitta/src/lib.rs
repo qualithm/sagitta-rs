@@ -44,9 +44,8 @@ pub use service::{
   SagittaServiceBuilder, default_max_concurrent_authentications,
 };
 pub use sql::{
-  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
-  DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL, HandleLimits, SqlError, SqlResult, read_only_sql_options,
-  restricted_session_state,
+  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL, HandleLimits,
+  SqlError, SqlResult, read_only_sql_options, restricted_session_state,
 };
 pub use store::{Dataset, Store, store_for_caller};
 /// The DER certificate type [`UserStore::user_for_certificate`] takes, re-exported so
@@ -62,5 +61,5 @@ pub mod internals {
   pub use crate::catalog::{StoreCatalog, StoreSchema};
   pub use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, MetadataQuery};
   pub use crate::provider::StoreTableProvider;
-  pub use crate::sql::{EndSavepoint, IsolationLevel, QueryDataStream, SqlEngine};
+  pub use crate::sql::{QueryDataStream, SqlEngine};
 }

@@ -1,7 +1,6 @@
 //! Flight SQL command handling.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -15,7 +14,7 @@ use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
   ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
   ActionCreatePreparedStatementResult, Any, Command, CommandPreparedStatementQuery,
-  CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate, EndTransaction,
+  CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate,
   TicketStatementQuery,
 };
 use arrow_ipc::writer::IpcWriteOptions;
@@ -92,17 +91,9 @@ pub enum SqlError {
   #[error("prepared statement not found: {0}")]
   PreparedStatementNotFound(String),
 
-  /// Transaction not found.
-  #[error("transaction not found: {0}")]
-  TransactionNotFound(String),
-
-  /// Savepoint not found.
-  #[error("savepoint not found: {0}")]
-  SavepointNotFound(String),
-
-  /// Invalid transaction action.
-  #[error("invalid transaction action: {0}")]
-  InvalidTransactionAction(String),
+  /// The statement or action names a transaction or savepoint; neither is supported.
+  #[error("transactions are not supported")]
+  TransactionsUnsupported,
 
   /// Internal error.
   #[error("internal error: {0}")]
@@ -116,7 +107,7 @@ pub enum SqlError {
   #[error("query execution error: {0}")]
   QueryExecution(String),
 
-  /// A per-principal limit on open prepared statements or transactions was reached.
+  /// A per-principal limit on open prepared statements was reached.
   #[error("resource exhausted: {0}")]
   ResourceExhausted(String),
 
@@ -136,9 +127,9 @@ impl From<SqlError> for tonic::Status {
       SqlError::TableAlreadyExists(msg) => tonic::Status::already_exists(msg),
       SqlError::StatementNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::PreparedStatementNotFound(msg) => tonic::Status::not_found(msg),
-      SqlError::TransactionNotFound(msg) => tonic::Status::not_found(msg),
-      SqlError::SavepointNotFound(msg) => tonic::Status::not_found(msg),
-      SqlError::InvalidTransactionAction(msg) => tonic::Status::invalid_argument(msg),
+      SqlError::TransactionsUnsupported => {
+        tonic::Status::unimplemented(SqlError::TransactionsUnsupported.to_string())
+      }
       SqlError::Internal(msg) => crate::error::internal_status(msg),
       SqlError::Arrow(e) => crate::error::internal_status(e),
       SqlError::QueryExecution(msg) => crate::error::internal_status(msg),
@@ -397,169 +388,26 @@ struct PreparedStatement {
   last_used: Instant,
 }
 
-/// A pending operation within a transaction.
-#[derive(Debug, Clone)]
-enum PendingOperation {
-  /// INSERT operation.
-  Insert {
-    path: DataPath,
-    query: String,
-    record_count: i64,
-  },
-  /// UPDATE operation.
-  Update {
-    path: DataPath,
-    query: String,
-    record_count: i64,
-  },
-  /// DELETE operation.
-  Delete {
-    path: DataPath,
-    query: String,
-    record_count: i64,
-  },
-}
-
-impl PendingOperation {
-  fn record_count(&self) -> i64 {
-    match self {
-      PendingOperation::Insert { record_count, .. } => *record_count,
-      PendingOperation::Update { record_count, .. } => *record_count,
-      PendingOperation::Delete { record_count, .. } => *record_count,
-    }
-  }
-}
-
-/// Transaction isolation level.
-///
-/// Defines the degree of isolation between concurrent transactions.
-/// Flight SQL supports this via SqlInfo metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum IsolationLevel {
-  /// Transactions can read uncommitted data from other transactions.
-  ReadUncommitted,
-  /// Transactions only read committed data (default).
-  #[default]
-  ReadCommitted,
-  /// Prevents non-repeatable reads within a transaction.
-  RepeatableRead,
-  /// Full isolation - transactions appear to execute serially.
-  Serializable,
-}
-
-impl std::fmt::Display for IsolationLevel {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self {
-      IsolationLevel::ReadUncommitted => write!(f, "READ UNCOMMITTED"),
-      IsolationLevel::ReadCommitted => write!(f, "READ COMMITTED"),
-      IsolationLevel::RepeatableRead => write!(f, "REPEATABLE READ"),
-      IsolationLevel::Serializable => write!(f, "SERIALIZABLE"),
-    }
-  }
-}
-
-/// Savepoint action for end_savepoint.
-///
-/// Matches Flight SQL ActionEndSavepointRequest action values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndSavepoint {
-  /// Unspecified action (invalid).
-  Unspecified = 0,
-  /// Release the savepoint (commit changes since savepoint).
-  Release = 1,
-  /// Rollback to the savepoint (discard changes since savepoint).
-  Rollback = 2,
-}
-
-impl TryFrom<i32> for EndSavepoint {
-  type Error = SqlError;
-
-  fn try_from(value: i32) -> Result<Self, Self::Error> {
-    match value {
-      0 => Ok(EndSavepoint::Unspecified),
-      1 => Ok(EndSavepoint::Release),
-      2 => Ok(EndSavepoint::Rollback),
-      _ => Err(SqlError::InvalidTransactionAction(format!(
-        "invalid EndSavepoint value: {value}"
-      ))),
-    }
-  }
-}
-
-/// A savepoint within a transaction.
-///
-/// Savepoints allow partial rollback of a transaction.
-#[derive(Debug, Clone)]
-struct Savepoint {
-  /// User-provided name for the savepoint.
-  name: String,
-  /// Index into pending_operations where this savepoint was created.
-  operation_index: usize,
-}
-
-/// Stored transaction.
-#[derive(Debug, Clone)]
-struct Transaction {
-  /// Transaction isolation level.
-  ///
-  /// Currently stored for future per-transaction isolation behavior.
-  #[allow(dead_code)]
-  isolation_level: IsolationLevel,
-  /// Pending operations to be committed or rolled back.
-  pending_operations: Vec<PendingOperation>,
-  /// Named savepoints within this transaction.
-  savepoints: HashMap<Bytes, Savepoint>,
-  /// Opaque transaction ID returned by the store's `begin_transaction` hook.
-  store_transaction_id: Bytes,
-  /// Principal that began the transaction; only it can use the transaction
-  /// and its savepoints.
-  owner: Option<String>,
-  /// When the transaction was last used, for idle expiry.
-  last_used: Instant,
-  /// Operations in flight on the transaction (or 1 while it is being begun);
-  /// a busy transaction never expires and cannot be ended.
-  busy: usize,
-}
-
-impl Transaction {
-  /// Whether the transaction sat idle past the timeout with nothing in flight.
-  fn is_expired(&self, limits: &HandleLimits, now: Instant) -> bool {
-    self.busy == 0 && limits.is_idle(self.last_used, now)
-  }
-}
-
 /// Prefix of a prepared statement handle.
 const PREPARED_STATEMENT_PREFIX: &str = "ps_";
-
-/// Prefix of a transaction id.
-const TRANSACTION_PREFIX: &str = "tx_";
-
-/// Prefix of a savepoint id.
-const SAVEPOINT_PREFIX: &str = "sp_";
 
 /// Default most prepared statements one principal may hold open.
 pub const DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL: usize = 128;
 
-/// Default most transactions one principal may hold open.
-pub const DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL: usize = 16;
-
-/// Default time a prepared statement or transaction may sit unused before it expires.
+/// Default time a prepared statement may sit unused before it expires.
 pub const DEFAULT_HANDLE_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Limits on the prepared statements and transactions each principal may hold open.
+/// Limits on the prepared statements each principal may hold open.
 ///
 /// A handle is bound to the principal that created it; another principal gets
 /// not-found for it. A handle unused for `idle_timeout` expires: a background
-/// sweep drops expired prepared statements and rolls back expired transactions
-/// through the store's `rollback_transaction` hook.
+/// sweep drops expired prepared statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandleLimits {
   /// The most prepared statements one principal may hold open (0 for no limit).
   pub max_prepared_statements_per_principal: usize,
-  /// The most transactions one principal may hold open (0 for no limit).
-  pub max_transactions_per_principal: usize,
-  /// How long a prepared statement or transaction may sit unused before it
-  /// expires (zero for never).
+  /// How long a prepared statement may sit unused before it expires (zero for
+  /// never).
   pub idle_timeout: Duration,
 }
 
@@ -567,7 +415,6 @@ impl Default for HandleLimits {
   fn default() -> Self {
     Self {
       max_prepared_statements_per_principal: DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
-      max_transactions_per_principal: DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL,
       idle_timeout: DEFAULT_HANDLE_IDLE_TIMEOUT,
     }
   }
@@ -592,13 +439,11 @@ fn sweep_interval(limits: &HandleLimits) -> Duration {
   }
 }
 
-/// Prepared statements and transactions, shared with the idle sweep.
+/// Prepared statements, shared with the idle sweep.
 struct Handles {
-  store: Arc<dyn Store>,
   limits: RwLock<HandleLimits>,
   limits_changed: tokio::sync::Notify,
   prepared_statements: RwLock<HashMap<Bytes, PreparedStatement>>,
-  transactions: RwLock<HashMap<Bytes, Transaction>>,
 }
 
 impl Handles {
@@ -606,8 +451,8 @@ impl Handles {
     *self.limits.read().unwrap()
   }
 
-  /// Drop expired prepared statements and roll back expired transactions.
-  async fn sweep(&self) {
+  /// Drop expired prepared statements.
+  fn sweep(&self) {
     let limits = self.limits();
     let now = Instant::now();
     self
@@ -615,19 +460,6 @@ impl Handles {
       .write()
       .unwrap()
       .retain(|_, s| !limits.is_idle(s.last_used, now));
-    let expired: Vec<Bytes> = self
-      .transactions
-      .write()
-      .unwrap()
-      .extract_if(|_, t| t.is_expired(&limits, now))
-      .map(|(_, t)| t.store_transaction_id)
-      .collect();
-    for store_txn_id in expired {
-      info!("idle_transaction_expired");
-      if let Err(error) = self.store.rollback_transaction(&store_txn_id).await {
-        warn!(error = %error, "idle_transaction_rollback_failed");
-      }
-    }
   }
 }
 
@@ -636,42 +468,19 @@ async fn sweep_idle_handles(handles: Arc<Handles>) {
   loop {
     let interval = sweep_interval(&handles.limits());
     tokio::select! {
-      () = tokio::time::sleep(interval) => handles.sweep().await,
+      () = tokio::time::sleep(interval) => handles.sweep(),
       () = handles.limits_changed.notified() => {}
     }
   }
 }
 
-/// Marks a transaction busy until dropped, so it neither expires nor ends
-/// while a statement runs in it.
-struct BusyTransaction<'a> {
-  handles: &'a Handles,
-  id: Bytes,
-}
-
-impl Drop for BusyTransaction<'_> {
-  fn drop(&mut self) {
-    if let Some(transaction) = self.handles.transactions.write().unwrap().get_mut(&self.id) {
-      transaction.busy = transaction.busy.saturating_sub(1);
-      transaction.last_used = Instant::now();
-    }
-  }
-}
-
-/// Holds a transaction slot while the store begins its transaction, and
-/// releases it if the begin fails or is cancelled.
-struct TransactionReservation<'a> {
-  handles: &'a Handles,
-  id: Bytes,
-  /// Cleared once the transaction is begun, so the slot is kept.
-  armed: bool,
-}
-
-impl Drop for TransactionReservation<'_> {
-  fn drop(&mut self) {
-    if self.armed {
-      self.handles.transactions.write().unwrap().remove(&self.id);
-    }
+/// Refuse a statement that names a transaction before it runs: the engine has no
+/// transactions, so its writes would apply at once whatever the client later
+/// commits or rolls back.
+fn refuse_transaction(transaction_id: Option<&Bytes>) -> SqlResult<()> {
+  match transaction_id {
+    Some(_) => Err(SqlError::TransactionsUnsupported),
+    None => Ok(()),
   }
 }
 
@@ -682,8 +491,9 @@ fn generate_handle(prefix: &str) -> Bytes {
 
 /// SQL query engine backed by DataFusion.
 ///
-/// Manages query execution, prepared statements, and transactions
-/// against tables registered from a [`Store`].
+/// Manages query execution and prepared statements against tables registered
+/// from a [`Store`]. Transactions and savepoints are not supported: a statement
+/// that names a transaction is refused with [`SqlError::TransactionsUnsupported`].
 pub struct SqlEngine {
   store: Arc<dyn Store>,
   catalog_name: String,
@@ -708,11 +518,9 @@ impl SqlEngine {
   pub async fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
     let ctx = Self::build_session_context(&store, catalog_name, default_schema).await;
     let handles = Arc::new(Handles {
-      store: store.clone(),
       limits: RwLock::new(HandleLimits::default()),
       limits_changed: tokio::sync::Notify::new(),
       prepared_statements: RwLock::new(HashMap::new()),
-      transactions: RwLock::new(HashMap::new()),
     });
     let sweeper = tokio::runtime::Handle::try_current()
       .ok()
@@ -736,7 +544,7 @@ impl SqlEngine {
     self.interceptor = Some(interceptor);
   }
 
-  /// Set the per-principal limits on open prepared statements and transactions.
+  /// Set the per-principal limits on open prepared statements.
   pub fn set_handle_limits(&mut self, limits: HandleLimits) {
     *self.handles.limits.write().unwrap() = limits;
     self.handles.limits_changed.notify_one();
@@ -895,6 +703,7 @@ impl SqlEngine {
     cmd: &CommandStatementQuery,
     ctx: &InterceptContext,
   ) -> SqlResult<QueryResult> {
+    refuse_transaction(cmd.transaction_id.as_ref())?;
     let query = &cmd.query;
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(query);
@@ -1045,7 +854,11 @@ impl SqlEngine {
   /// Execute a statement update command.
   ///
   /// Returns the number of affected records.
-  /// If a transaction_id is provided, the operation is buffered until commit.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::TransactionsUnsupported`], before anything runs, when
+  /// the command names a transaction.
   pub async fn execute_statement_update(
     &self,
     cmd: &CommandStatementUpdate,
@@ -1064,20 +877,19 @@ impl SqlEngine {
     cmd: &CommandStatementUpdate,
     ctx: &InterceptContext,
   ) -> SqlResult<UpdateResult> {
+    refuse_transaction(cmd.transaction_id.as_ref())?;
     let query = &cmd.query;
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(query);
     let statement_kind = statement_kind(query);
     debug!(
       statement_kind,
-      statement_fingerprint,
-      in_transaction = cmd.transaction_id.is_some(),
-      "statement_update_started"
+      statement_fingerprint, "statement_update_started"
     );
 
     // Give a registered interceptor first refusal on the statement. A handled
     // statement reports its own affected-row count and bypasses the default
-    // store-backed execution; transaction buffering does not apply to it.
+    // store-backed execution.
     if let Some(interceptor) = &self.interceptor
       && let Some(record_count) = interceptor
         .intercept_update_with_context(ctx, query)
@@ -1093,80 +905,22 @@ impl SqlEngine {
       return Ok(UpdateResult { record_count });
     }
 
-    // Refuse a transaction the caller does not hold before running anything,
-    // and keep it busy until the update is buffered, so it neither expires nor
-    // ends while the statement runs.
-    let _busy = match &cmd.transaction_id {
-      Some(txn_id) => Some(self.mark_transaction_busy(txn_id, ctx)?),
-      None => None,
-    };
-
     // The statement reads and writes through the caller's store.
     let store = store_for_caller(&self.store, ctx)
       .await
       .map_err(store_error)?;
     let (path, record_count) = self.parse_and_execute_update_async(&store, query).await?;
 
-    // If within a transaction, buffer the operation
-    if let Some(ref txn_id) = cmd.transaction_id {
-      self.add_pending_operation(txn_id, query, &path, record_count, ctx)?;
-      info!(
-        statement_kind,
-        statement_fingerprint,
-        path = %path,
-        record_count,
-        transaction_id = %String::from_utf8_lossy(txn_id),
-        duration_ms = started.elapsed().as_millis(),
-        "update_buffered"
-      );
-    } else {
-      info!(
-        statement_kind,
-        statement_fingerprint,
-        path = %path,
-        record_count,
-        duration_ms = started.elapsed().as_millis(),
-        "update_executed"
-      );
-    }
+    info!(
+      statement_kind,
+      statement_fingerprint,
+      path = %path,
+      record_count,
+      duration_ms = started.elapsed().as_millis(),
+      "update_executed"
+    );
 
     Ok(UpdateResult { record_count })
-  }
-
-  /// Add a pending operation to a transaction.
-  fn add_pending_operation(
-    &self,
-    transaction_id: &Bytes,
-    query: &str,
-    path: &DataPath,
-    record_count: i64,
-    ctx: &InterceptContext,
-  ) -> SqlResult<()> {
-    let query_lower = query.trim().to_lowercase();
-    let operation = if query_lower.starts_with("insert") {
-      PendingOperation::Insert {
-        path: path.clone(),
-        query: query.to_string(),
-        record_count,
-      }
-    } else if query_lower.starts_with("update") {
-      PendingOperation::Update {
-        path: path.clone(),
-        query: query.to_string(),
-        record_count,
-      }
-    } else {
-      PendingOperation::Delete {
-        path: path.clone(),
-        query: query.to_string(),
-        record_count,
-      }
-    };
-
-    self.with_transaction(transaction_id, ctx, |transaction| {
-      transaction.pending_operations.push(operation);
-      Ok(())
-    })
   }
 
   /// Parse and execute an update statement using DataFusion for parsing.
@@ -2930,12 +2684,14 @@ impl SqlEngine {
   /// # Errors
   ///
   /// Returns [`SqlError::ResourceExhausted`] when the caller already holds the
-  /// most prepared statements [`HandleLimits`] allows.
+  /// most prepared statements [`HandleLimits`] allows, or
+  /// [`SqlError::TransactionsUnsupported`] when the request names a transaction.
   pub async fn create_prepared_statement_with_context(
     &self,
     request: &ActionCreatePreparedStatementRequest,
     ctx: &InterceptContext,
   ) -> SqlResult<CreatePreparedStatementResult> {
+    refuse_transaction(request.transaction_id.as_ref())?;
     let query = &request.query;
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(query);
@@ -3512,443 +3268,6 @@ impl SqlEngine {
         "unknown DML statement type".to_string(),
       ))
     }
-  }
-
-  /// Begin a new transaction.
-  ///
-  /// Returns a unique transaction ID. Also calls the store's
-  /// `begin_transaction` hook so backends with native transaction support
-  /// can participate.
-  pub async fn begin_transaction(&self) -> SqlResult<Bytes> {
-    self
-      .begin_transaction_with_isolation(IsolationLevel::default())
-      .await
-  }
-
-  /// Begin a new transaction with a specific isolation level.
-  ///
-  /// Returns a unique transaction ID.
-  pub async fn begin_transaction_with_isolation(
-    &self,
-    isolation_level: IsolationLevel,
-  ) -> SqlResult<Bytes> {
-    self
-      .begin_transaction_with_context(isolation_level, &InterceptContext::default())
-      .await
-  }
-
-  /// Begin a transaction owned by the caller in `ctx`.
-  ///
-  /// Only that caller can use or end the returned transaction and its
-  /// savepoints. The caller's slot is reserved before the store's
-  /// `begin_transaction` hook runs, so concurrent begins cannot pass the cap.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::ResourceExhausted`] when the caller already holds the
-  /// most transactions [`HandleLimits`] allows, or an internal error when the
-  /// store's `begin_transaction` hook fails.
-  pub async fn begin_transaction_with_context(
-    &self,
-    isolation_level: IsolationLevel,
-    ctx: &InterceptContext,
-  ) -> SqlResult<Bytes> {
-    let limits = self.handles.limits();
-    let now = Instant::now();
-    let id = generate_handle(TRANSACTION_PREFIX);
-    {
-      let mut transactions = self.handles.transactions.write().unwrap();
-      let held = transactions
-        .values()
-        .filter(|t| t.owner == ctx.principal && !t.is_expired(&limits, now))
-        .count();
-      if limits.max_transactions_per_principal > 0 && held >= limits.max_transactions_per_principal
-      {
-        warn!(principal = ?ctx.principal, held, "transaction_limit_reached");
-        return Err(SqlError::ResourceExhausted(
-          "too many open transactions".to_string(),
-        ));
-      }
-      // A busy placeholder holds the slot until the store's transaction exists.
-      transactions.insert(
-        id.clone(),
-        Transaction {
-          isolation_level,
-          pending_operations: Vec::new(),
-          savepoints: HashMap::new(),
-          store_transaction_id: Bytes::new(),
-          owner: ctx.principal.clone(),
-          last_used: now,
-          busy: 1,
-        },
-      );
-    }
-    let mut reservation = TransactionReservation {
-      handles: &self.handles,
-      id: id.clone(),
-      armed: true,
-    };
-
-    let store_txn_id = self.store.begin_transaction().await.map_err(store_error)?;
-
-    if let Some(transaction) = self.handles.transactions.write().unwrap().get_mut(&id) {
-      transaction.store_transaction_id = store_txn_id;
-      transaction.last_used = Instant::now();
-      transaction.busy = 0;
-    }
-    reservation.armed = false;
-
-    info!(
-        transaction_id = %String::from_utf8_lossy(&id),
-        isolation_level = %isolation_level,
-        "transaction_started"
-    );
-
-    Ok(id)
-  }
-
-  /// Mark the caller's transaction busy until the returned guard drops.
-  fn mark_transaction_busy(
-    &self,
-    transaction_id: &Bytes,
-    ctx: &InterceptContext,
-  ) -> SqlResult<BusyTransaction<'_>> {
-    self.with_transaction(transaction_id, ctx, |transaction| {
-      transaction.busy += 1;
-      Ok(())
-    })?;
-    Ok(BusyTransaction {
-      handles: &self.handles,
-      id: transaction_id.clone(),
-    })
-  }
-
-  /// Run `f` on the caller's live transaction `transaction_id`, marking it used.
-  ///
-  /// A transaction another principal began, or one that has expired, is
-  /// reported as not found, so a caller cannot probe for ids.
-  fn with_transaction<T>(
-    &self,
-    transaction_id: &Bytes,
-    ctx: &InterceptContext,
-    f: impl FnOnce(&mut Transaction) -> SqlResult<T>,
-  ) -> SqlResult<T> {
-    let limits = self.handles.limits();
-    let now = Instant::now();
-    let mut transactions = self.handles.transactions.write().unwrap();
-    let transaction = transactions
-      .get_mut(transaction_id)
-      .filter(|t| t.owner == ctx.principal && !t.is_expired(&limits, now))
-      .ok_or_else(|| {
-        SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-      })?;
-    transaction.last_used = now;
-    f(transaction)
-  }
-
-  /// End a transaction (commit or rollback).
-  ///
-  /// Calls the store's `commit_transaction` or `rollback_transaction` hook
-  /// after updating the engine's internal transaction state.
-  pub async fn end_transaction(
-    &self,
-    transaction_id: &Bytes,
-    action: EndTransaction,
-  ) -> SqlResult<()> {
-    self
-      .end_transaction_with_context(transaction_id, action, &InterceptContext::default())
-      .await
-  }
-
-  /// End the caller's transaction (commit or rollback).
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::TransactionNotFound`] when the caller holds no
-  /// transaction with that id, or an internal error when the store's hook fails.
-  pub async fn end_transaction_with_context(
-    &self,
-    transaction_id: &Bytes,
-    action: EndTransaction,
-    ctx: &InterceptContext,
-  ) -> SqlResult<()> {
-    debug!(
-        transaction_id = %String::from_utf8_lossy(transaction_id),
-        action = ?action,
-        "transaction_end_started"
-    );
-
-    if action == EndTransaction::Unspecified {
-      return Err(SqlError::InvalidTransactionAction(
-        "unspecified transaction action".to_string(),
-      ));
-    }
-
-    // Check and remove under one lock, so only one end acts on the transaction.
-    let transaction = {
-      let limits = self.handles.limits();
-      let now = Instant::now();
-      let mut transactions = self.handles.transactions.write().unwrap();
-      let entry = match transactions.entry(transaction_id.clone()) {
-        Entry::Occupied(entry)
-          if entry.get().owner == ctx.principal && !entry.get().is_expired(&limits, now) =>
-        {
-          entry
-        }
-        _ => {
-          return Err(SqlError::TransactionNotFound(
-            String::from_utf8_lossy(transaction_id).to_string(),
-          ));
-        }
-      };
-      if entry.get().busy > 0 {
-        return Err(SqlError::InvalidTransactionAction(
-          "transaction is busy".to_string(),
-        ));
-      }
-      entry.remove()
-    };
-
-    let pending_count = transaction.pending_operations.len();
-    let total_records: i64 = transaction
-      .pending_operations
-      .iter()
-      .map(|op| op.record_count())
-      .sum();
-    if action == EndTransaction::Commit {
-      for op in &transaction.pending_operations {
-        match op {
-          PendingOperation::Insert {
-            path,
-            query,
-            record_count,
-          } => {
-            debug!(
-              path = %path,
-              statement_fingerprint = statement_fingerprint(query),
-              record_count,
-              "pending_insert_committed"
-            );
-          }
-          PendingOperation::Update {
-            path,
-            query,
-            record_count,
-          } => {
-            debug!(
-              path = %path,
-              statement_fingerprint = statement_fingerprint(query),
-              record_count,
-              "pending_update_committed"
-            );
-          }
-          PendingOperation::Delete {
-            path,
-            query,
-            record_count,
-          } => {
-            debug!(
-              path = %path,
-              statement_fingerprint = statement_fingerprint(query),
-              record_count,
-              "pending_delete_committed"
-            );
-          }
-        }
-      }
-      info!(
-          transaction_id = %String::from_utf8_lossy(transaction_id),
-          pending_operations = pending_count,
-          total_records_affected = total_records,
-          "transaction_committed"
-      );
-    } else {
-      info!(
-          transaction_id = %String::from_utf8_lossy(transaction_id),
-          pending_operations = pending_count,
-          total_records_discarded = total_records,
-          "transaction_rolled_back"
-      );
-    }
-    let store_txn_id = transaction.store_transaction_id;
-    let commit = matches!(action, EndTransaction::Commit);
-
-    // Call store hooks outside the lock.
-    if commit {
-      self
-        .store
-        .commit_transaction(&store_txn_id)
-        .await
-        .map_err(store_error)?;
-    } else {
-      self
-        .store
-        .rollback_transaction(&store_txn_id)
-        .await
-        .map_err(store_error)?;
-    }
-
-    Ok(())
-  }
-
-  /// Get the count of pending operations in a transaction.
-  #[cfg(test)]
-  pub fn get_pending_operation_count(&self, transaction_id: &Bytes) -> SqlResult<usize> {
-    let transactions = self.handles.transactions.read().unwrap();
-    let transaction = transactions.get(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
-    Ok(transaction.pending_operations.len())
-  }
-
-  /// Begin a savepoint within an existing transaction.
-  ///
-  /// Returns a unique savepoint ID that can be used to rollback or release.
-  pub fn begin_savepoint(&self, transaction_id: &Bytes, name: String) -> SqlResult<Bytes> {
-    self.begin_savepoint_with_context(transaction_id, name, &InterceptContext::default())
-  }
-
-  /// Begin a savepoint within the caller's transaction.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::TransactionNotFound`] when the caller holds no
-  /// transaction with that id.
-  pub fn begin_savepoint_with_context(
-    &self,
-    transaction_id: &Bytes,
-    name: String,
-    ctx: &InterceptContext,
-  ) -> SqlResult<Bytes> {
-    self.with_transaction(transaction_id, ctx, |transaction| {
-      let savepoint_id = generate_handle(SAVEPOINT_PREFIX);
-
-      // Record the current position in pending operations
-      let savepoint = Savepoint {
-        name: name.clone(),
-        operation_index: transaction.pending_operations.len(),
-      };
-
-      transaction
-        .savepoints
-        .insert(savepoint_id.clone(), savepoint);
-
-      info!(
-          transaction_id = %String::from_utf8_lossy(transaction_id),
-          savepoint_id = %String::from_utf8_lossy(&savepoint_id),
-          savepoint_name = %name,
-          operation_index = transaction.pending_operations.len(),
-          "savepoint created"
-      );
-
-      Ok(savepoint_id)
-    })
-  }
-
-  /// End a savepoint (release or rollback).
-  ///
-  /// - Release: Removes the savepoint but keeps all operations since.
-  /// - Rollback: Discards all operations since the savepoint was created.
-  pub fn end_savepoint(&self, savepoint_id: &Bytes, action: EndSavepoint) -> SqlResult<()> {
-    self.end_savepoint_with_context(savepoint_id, action, &InterceptContext::default())
-  }
-
-  /// End a savepoint in one of the caller's transactions.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::SavepointNotFound`] when none of the caller's live
-  /// transactions holds that savepoint.
-  pub fn end_savepoint_with_context(
-    &self,
-    savepoint_id: &Bytes,
-    action: EndSavepoint,
-    ctx: &InterceptContext,
-  ) -> SqlResult<()> {
-    let limits = self.handles.limits();
-    let now = Instant::now();
-    let mut transactions = self.handles.transactions.write().unwrap();
-
-    // Find the caller's transaction containing this savepoint
-    let transaction = transactions
-      .values_mut()
-      .find(|t| {
-        t.owner == ctx.principal
-          && !t.is_expired(&limits, now)
-          && t.savepoints.contains_key(savepoint_id)
-      })
-      .ok_or_else(|| {
-        SqlError::SavepointNotFound(String::from_utf8_lossy(savepoint_id).to_string())
-      })?;
-    transaction.last_used = now;
-
-    let savepoint = transaction.savepoints.remove(savepoint_id).ok_or_else(|| {
-      SqlError::SavepointNotFound(String::from_utf8_lossy(savepoint_id).to_string())
-    })?;
-
-    match action {
-      EndSavepoint::Release => {
-        // Simply remove the savepoint marker, keeping all operations
-        info!(
-            savepoint_id = %String::from_utf8_lossy(savepoint_id),
-            savepoint_name = %savepoint.name,
-            "savepoint released"
-        );
-      }
-      EndSavepoint::Rollback => {
-        // Discard all operations since the savepoint
-        let discarded_count = transaction.pending_operations.len() - savepoint.operation_index;
-        transaction
-          .pending_operations
-          .truncate(savepoint.operation_index);
-
-        // Also invalidate any savepoints created after this one
-        transaction
-          .savepoints
-          .retain(|_, sp| sp.operation_index <= savepoint.operation_index);
-
-        info!(
-            savepoint_id = %String::from_utf8_lossy(savepoint_id),
-            savepoint_name = %savepoint.name,
-            discarded_operations = discarded_count,
-            "savepoint rolled back"
-        );
-      }
-      EndSavepoint::Unspecified => {
-        // Re-insert the savepoint since we didn't process it
-        transaction
-          .savepoints
-          .insert(savepoint_id.clone(), savepoint);
-        return Err(SqlError::InvalidTransactionAction(
-          "unspecified savepoint action".to_string(),
-        ));
-      }
-    }
-
-    Ok(())
-  }
-
-  /// Get the isolation level of a transaction.
-  #[cfg(test)]
-  pub fn get_transaction_isolation_level(
-    &self,
-    transaction_id: &Bytes,
-  ) -> SqlResult<IsolationLevel> {
-    let transactions = self.handles.transactions.read().unwrap();
-    let transaction = transactions.get(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
-    Ok(transaction.isolation_level)
-  }
-
-  /// Get the count of savepoints in a transaction.
-  #[cfg(test)]
-  pub fn get_savepoint_count(&self, transaction_id: &Bytes) -> SqlResult<usize> {
-    let transactions = self.handles.transactions.read().unwrap();
-    let transaction = transactions.get(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
-    Ok(transaction.savepoints.len())
   }
 }
 
@@ -4569,22 +3888,6 @@ mod tests {
       handle_bits(&second.handle, PREPARED_STATEMENT_PREFIX),
     );
     assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
-
-    let t1 = engine.begin_transaction().await.unwrap();
-    let t2 = engine.begin_transaction().await.unwrap();
-    let (a, b) = (
-      handle_bits(&t1, TRANSACTION_PREFIX),
-      handle_bits(&t2, TRANSACTION_PREFIX),
-    );
-    assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
-
-    let s1 = engine.begin_savepoint(&t1, "a".to_string()).unwrap();
-    let s2 = engine.begin_savepoint(&t1, "b".to_string()).unwrap();
-    let (a, b) = (
-      handle_bits(&s1, SAVEPOINT_PREFIX),
-      handle_bits(&s2, SAVEPOINT_PREFIX),
-    );
-    assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
   }
 
   #[tokio::test]
@@ -4672,23 +3975,11 @@ mod tests {
       .unwrap();
   }
 
-  /// A store that counts its transaction hooks, can fail `begin_transaction`
-  /// and `put`, and yields inside `begin_transaction` so concurrent begins
-  /// interleave.
+  /// A store whose `put` can be made to fail.
   #[derive(Default)]
   struct HookStore {
     inner: MemoryStore,
-    begins: std::sync::atomic::AtomicUsize,
-    commits: std::sync::atomic::AtomicUsize,
-    rollbacks: std::sync::atomic::AtomicUsize,
-    fail_begin: std::sync::atomic::AtomicBool,
     fail_put: std::sync::atomic::AtomicBool,
-  }
-
-  impl HookStore {
-    fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
-      counter.load(std::sync::atomic::Ordering::SeqCst)
-    }
   }
 
   #[async_trait::async_trait]
@@ -4753,45 +4044,15 @@ mod tests {
     async fn list_schemas(&self) -> crate::Result<Vec<String>> {
       self.inner.list_schemas().await
     }
-    async fn begin_transaction(&self) -> crate::Result<Bytes> {
-      use std::sync::atomic::Ordering;
-
-      tokio::task::yield_now().await;
-      if self.fail_begin.swap(false, Ordering::SeqCst) {
-        return Err(crate::Error::Internal("begin refused".to_string()));
-      }
-      let n = self.begins.fetch_add(1, Ordering::SeqCst);
-      Ok(Bytes::from(format!("store_{n}")))
-    }
-    async fn commit_transaction(&self, _id: &Bytes) -> crate::Result<()> {
-      self
-        .commits
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-      Ok(())
-    }
-    async fn rollback_transaction(&self, _id: &Bytes) -> crate::Result<()> {
-      self
-        .rollbacks
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-      Ok(())
-    }
-  }
-
-  async fn hook_engine(limits: HandleLimits) -> (Arc<SqlEngine>, Arc<HookStore>) {
-    let store = Arc::new(HookStore::default());
-    let mut engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
-    engine.set_handle_limits(limits);
-    (Arc::new(engine), store)
   }
 
   #[tokio::test]
   async fn test_idle_handles_expire() {
-    let (engine, store) = hook_engine(HandleLimits {
+    let mut engine = create_test_engine().await;
+    engine.set_handle_limits(HandleLimits {
       max_prepared_statements_per_principal: 0,
-      max_transactions_per_principal: 1,
       idle_timeout: Duration::from_millis(20),
-    })
-    .await;
+    });
     let alice = as_user("alice");
     let request = ActionCreatePreparedStatementRequest {
       query: "SELECT 1".to_string(),
@@ -4801,14 +4062,9 @@ mod tests {
       .create_prepared_statement_with_context(&request, &alice)
       .await
       .unwrap();
-    let transaction = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
 
-    // The background sweep rolls the abandoned transaction back on its own.
+    // The background sweep drops the abandoned statement on its own.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(HookStore::count(&store.rollbacks), 1);
     assert!(
       engine
         .handles
@@ -4817,20 +4073,11 @@ mod tests {
         .unwrap()
         .is_empty()
     );
-    assert!(engine.handles.transactions.read().unwrap().is_empty());
 
     let err = engine
       .bind_parameters_with_context(&statement.handle, Vec::new(), &alice)
       .unwrap_err();
     assert!(matches!(err, SqlError::PreparedStatementNotFound(_)));
-    let err = engine
-      .begin_savepoint_with_context(&transaction, "sp".to_string(), &alice)
-      .unwrap_err();
-    assert!(matches!(err, SqlError::TransactionNotFound(_)));
-    engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
   }
 
   #[test]
@@ -4848,149 +4095,6 @@ mod tests {
       MAX_SWEEP_INTERVAL
     );
     assert_eq!(sweep_interval(&limits(Duration::ZERO)), MAX_SWEEP_INTERVAL);
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-  async fn test_concurrent_end_transaction_runs_one_store_hook() {
-    let (engine, store) = hook_engine(HandleLimits::default()).await;
-    let alice = as_user("alice");
-    for _ in 0..20 {
-      let transaction = engine
-        .begin_transaction_with_context(IsolationLevel::default(), &alice)
-        .await
-        .unwrap();
-      let barrier = Arc::new(tokio::sync::Barrier::new(2));
-      let end = |action| {
-        let (engine, barrier, transaction, alice) = (
-          engine.clone(),
-          barrier.clone(),
-          transaction.clone(),
-          alice.clone(),
-        );
-        tokio::spawn(async move {
-          barrier.wait().await;
-          engine
-            .end_transaction_with_context(&transaction, action, &alice)
-            .await
-        })
-      };
-      let (commit, rollback) =
-        tokio::join!(end(EndTransaction::Commit), end(EndTransaction::Rollback));
-      let ok = [commit.unwrap(), rollback.unwrap()]
-        .iter()
-        .filter(|r| r.is_ok())
-        .count();
-      assert_eq!(ok, 1);
-    }
-    assert_eq!(
-      HookStore::count(&store.commits) + HookStore::count(&store.rollbacks),
-      20
-    );
-  }
-
-  #[tokio::test]
-  async fn test_concurrent_begins_respect_the_cap() {
-    let (engine, store) = hook_engine(HandleLimits {
-      max_transactions_per_principal: 2,
-      ..HandleLimits::default()
-    })
-    .await;
-    let alice = as_user("alice");
-    let begin = || engine.begin_transaction_with_context(IsolationLevel::default(), &alice);
-
-    let results = futures::future::join_all((0..6).map(|_| begin())).await;
-
-    let ok = results.iter().filter(|r| r.is_ok()).count();
-    assert_eq!(ok, 2);
-    assert!(
-      results
-        .iter()
-        .filter_map(|r| r.as_ref().err())
-        .all(|e| matches!(e, SqlError::ResourceExhausted(_)))
-    );
-    assert_eq!(HookStore::count(&store.begins), 2);
-  }
-
-  #[tokio::test]
-  async fn test_failed_begin_releases_the_slot() {
-    let (engine, store) = hook_engine(HandleLimits {
-      max_transactions_per_principal: 1,
-      ..HandleLimits::default()
-    })
-    .await;
-    let alice = as_user("alice");
-    store
-      .fail_begin
-      .store(true, std::sync::atomic::Ordering::SeqCst);
-
-    let err = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap_err();
-    assert!(matches!(err, SqlError::Internal(_)), "{err}");
-
-    engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_busy_transaction_neither_expires_nor_ends() {
-    let (engine, store) = hook_engine(HandleLimits {
-      idle_timeout: Duration::from_millis(20),
-      ..HandleLimits::default()
-    })
-    .await;
-    let alice = as_user("alice");
-    let transaction = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
-
-    let busy = engine.mark_transaction_busy(&transaction, &alice).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let err = engine
-      .end_transaction_with_context(&transaction, EndTransaction::Commit, &alice)
-      .await
-      .unwrap_err();
-    assert!(
-      matches!(err, SqlError::InvalidTransactionAction(_)),
-      "{err}"
-    );
-    assert_eq!(HookStore::count(&store.rollbacks), 0);
-
-    drop(busy);
-    engine
-      .end_transaction_with_context(&transaction, EndTransaction::Commit, &alice)
-      .await
-      .unwrap();
-    assert_eq!(HookStore::count(&store.commits), 1);
-  }
-
-  #[tokio::test]
-  async fn test_update_refuses_another_principals_transaction() {
-    let engine = create_test_engine().await;
-    let transaction = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &as_user("alice"))
-      .await
-      .unwrap();
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.\"table\" VALUES (4, 40)".to_string(),
-      transaction_id: Some(transaction.clone()),
-    };
-
-    let err = engine
-      .execute_statement_update_with_context(&cmd, &as_user("bob"))
-      .await
-      .unwrap_err();
-    assert!(matches!(err, SqlError::TransactionNotFound(_)), "{err}");
-
-    engine
-      .execute_statement_update_with_context(&cmd, &as_user("alice"))
-      .await
-      .unwrap();
-    assert_eq!(engine.get_pending_operation_count(&transaction).unwrap(), 1);
   }
 
   fn as_user(name: &str) -> InterceptContext {
@@ -7288,160 +6392,6 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_begin_transaction() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    assert!(!transaction_id.is_empty());
-    // Transaction IDs should be unique
-    let transaction_id2 = engine.begin_transaction().await.unwrap();
-    assert_ne!(transaction_id, transaction_id2);
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_commit() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_rollback() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Rollback)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_not_found() {
-    let engine = create_test_engine().await;
-
-    let result = engine
-      .end_transaction(&bytes::Bytes::from("nonexistent"), EndTransaction::Commit)
-      .await;
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_unspecified_fails() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    let result = engine
-      .end_transaction(&transaction_id, EndTransaction::Unspecified)
-      .await;
-    assert!(matches!(result, Err(SqlError::InvalidTransactionAction(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_twice_fails() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-
-    // Ending the same transaction again should fail (transaction removed)
-    let result = engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await;
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_transaction_buffers_update() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-
-    // Execute an update within the transaction
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (4, 40)".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    let result = engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(result.record_count, 1);
-
-    // Check pending operations count
-    let pending = engine.get_pending_operation_count(&transaction_id).unwrap();
-    assert_eq!(pending, 1);
-
-    // Execute another update
-    let cmd2 = CommandStatementUpdate {
-      query: "UPDATE test.table SET value = 100".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    engine.execute_statement_update(&cmd2).await.unwrap();
-
-    // Check pending operations count increased
-    let pending = engine.get_pending_operation_count(&transaction_id).unwrap();
-    assert_eq!(pending, 2);
-
-    // Commit should succeed
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_transaction_rollback_discards_operations() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-
-    // Execute updates within the transaction
-    let cmd1 = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (5, 50)".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    engine.execute_statement_update(&cmd1).await.unwrap();
-
-    let cmd2 = CommandStatementUpdate {
-      query: "DELETE FROM test.table WHERE id = 1".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    engine.execute_statement_update(&cmd2).await.unwrap();
-
-    // Check pending operations count
-    let pending = engine.get_pending_operation_count(&transaction_id).unwrap();
-    assert_eq!(pending, 2);
-
-    // Rollback discards operations
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Rollback)
-      .await
-      .unwrap();
-
-    // Transaction is gone
-    let result = engine.get_pending_operation_count(&transaction_id);
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_transaction_update_fails_for_invalid_transaction() {
-    let engine = create_test_engine().await;
-
-    // Try to execute update with non-existent transaction ID
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (6, 60)".to_string(),
-      transaction_id: Some(bytes::Bytes::from("nonexistent_txn")),
-    };
-    let result = engine.execute_statement_update(&cmd).await;
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
   async fn test_auto_commit_without_transaction_id() {
     let engine = create_test_engine().await;
 
@@ -7453,6 +6403,114 @@ mod tests {
     let result = engine.execute_statement_update(&cmd).await.unwrap();
     assert_eq!(result.record_count, 1);
     // No transaction to check - this is auto-committed
+  }
+
+  /// The `(id, value)` rows of `test.table`, ordered by id.
+  async fn table_rows(engine: &SqlEngine) -> Vec<(i64, i64)> {
+    let cmd = CommandStatementQuery {
+      query: "SELECT id, value FROM test.\"table\" ORDER BY id".to_string(),
+      transaction_id: None,
+    };
+    let handle = engine.execute_statement_query(&cmd).await.unwrap().handle;
+    let (_, batches) = engine
+      .get_statement_query_data(&TicketStatementQuery {
+        statement_handle: handle,
+      })
+      .await
+      .unwrap();
+    let column = |batch: &RecordBatch, i: usize| {
+      batch
+        .column(i)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .values()
+        .to_vec()
+    };
+    batches
+      .iter()
+      .flat_map(|batch| column(batch, 0).into_iter().zip(column(batch, 1)))
+      .collect()
+  }
+
+  const INITIAL_ROWS: [(i64, i64); 3] = [(1, 10), (2, 20), (3, 30)];
+
+  #[tokio::test]
+  async fn test_update_with_unknown_transaction_writes_nothing() {
+    let engine = create_test_engine().await;
+    let cmd = CommandStatementUpdate {
+      query: "DELETE FROM test.\"table\" WHERE id = 1".to_string(),
+      transaction_id: Some(Bytes::from("nope")),
+    };
+
+    let err = engine.execute_statement_update(&cmd).await.unwrap_err();
+
+    assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
+    assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_dml_in_a_transaction_is_refused_before_it_writes() {
+    let engine = create_test_engine().await;
+    for query in [
+      "INSERT INTO test.\"table\" VALUES (4, 40)",
+      "UPDATE test.\"table\" SET value = 0 WHERE id = 2",
+      "DELETE FROM test.\"table\" WHERE id = 3",
+      "TRUNCATE TABLE test.\"table\"",
+    ] {
+      let cmd = CommandStatementUpdate {
+        query: query.to_string(),
+        transaction_id: Some(Bytes::from("tx_00000000000000000000000000000000")),
+      };
+
+      let err = engine
+        .execute_statement_update_with_context(&cmd, &as_user("alice"))
+        .await
+        .unwrap_err();
+
+      assert_eq!(table_rows(&engine).await, INITIAL_ROWS, "{query}");
+      let status = tonic::Status::from(err);
+      assert_eq!(status.code(), tonic::Code::Unimplemented, "{query}");
+      assert_eq!(status.message(), "transactions are not supported");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_prepared_dml_in_a_transaction_is_refused() {
+    let engine = create_test_engine().await;
+    let request = ActionCreatePreparedStatementRequest {
+      query: "DELETE FROM test.\"table\" WHERE id = 1".to_string(),
+      transaction_id: Some(Bytes::from("tx_00000000000000000000000000000000")),
+    };
+
+    let err = engine
+      .create_prepared_statement(&request)
+      .await
+      .unwrap_err();
+
+    assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+    assert!(
+      engine
+        .handles
+        .prepared_statements
+        .read()
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
+  }
+
+  #[tokio::test]
+  async fn test_query_in_a_transaction_is_refused() {
+    let engine = create_test_engine().await;
+    let cmd = CommandStatementQuery {
+      query: "SELECT id FROM test.\"table\"".to_string(),
+      transaction_id: Some(Bytes::from("tx_00000000000000000000000000000000")),
+    };
+
+    let err = engine.execute_statement_query(&cmd).await.unwrap_err();
+
+    assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
   }
 
   // ===== DDL Tests =====
@@ -9078,245 +8136,6 @@ mod tests {
     assert_eq!(total_rows, 10); // ids 0-9
   }
 
-  // ===== Transaction Isolation Level Tests =====
-
-  #[test]
-  fn test_isolation_level_default() {
-    assert_eq!(IsolationLevel::default(), IsolationLevel::ReadCommitted);
-  }
-
-  #[test]
-  fn test_isolation_level_display() {
-    assert_eq!(
-      IsolationLevel::ReadUncommitted.to_string(),
-      "READ UNCOMMITTED"
-    );
-    assert_eq!(IsolationLevel::ReadCommitted.to_string(), "READ COMMITTED");
-    assert_eq!(
-      IsolationLevel::RepeatableRead.to_string(),
-      "REPEATABLE READ"
-    );
-    assert_eq!(IsolationLevel::Serializable.to_string(), "SERIALIZABLE");
-  }
-
-  #[tokio::test]
-  async fn test_begin_transaction_with_isolation_level() {
-    let engine = create_test_engine().await;
-
-    // Test each isolation level
-    let txn1 = engine
-      .begin_transaction_with_isolation(IsolationLevel::ReadUncommitted)
-      .await
-      .unwrap();
-    assert_eq!(
-      engine.get_transaction_isolation_level(&txn1).unwrap(),
-      IsolationLevel::ReadUncommitted
-    );
-
-    let txn2 = engine
-      .begin_transaction_with_isolation(IsolationLevel::Serializable)
-      .await
-      .unwrap();
-    assert_eq!(
-      engine.get_transaction_isolation_level(&txn2).unwrap(),
-      IsolationLevel::Serializable
-    );
-
-    // Default transaction uses ReadCommitted
-    let txn3 = engine.begin_transaction().await.unwrap();
-    assert_eq!(
-      engine.get_transaction_isolation_level(&txn3).unwrap(),
-      IsolationLevel::ReadCommitted
-    );
-  }
-
-  // ===== Savepoint Tests =====
-
-  #[tokio::test]
-  async fn test_begin_savepoint() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-
-    // Create a savepoint
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-    assert!(!savepoint_id.is_empty());
-
-    // Check savepoint count
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 1);
-
-    // Create another savepoint
-    let _savepoint_id2 = engine.begin_savepoint(&txn_id, "sp2".to_string()).unwrap();
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 2);
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_in_inactive_transaction() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&txn_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-
-    // Try to create savepoint in ended transaction
-    let result = engine.begin_savepoint(&txn_id, "sp1".to_string());
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_release() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Release savepoint (keeps operations)
-    engine
-      .end_savepoint(&savepoint_id, EndSavepoint::Release)
-      .unwrap();
-
-    // Savepoint should be removed
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 0);
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_rollback() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-
-    // Add an operation
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (1, 10)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 1);
-
-    // Create savepoint
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Add more operations
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (2, 20)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 2);
-
-    // Rollback to savepoint - should discard the second insert
-    engine
-      .end_savepoint(&savepoint_id, EndSavepoint::Rollback)
-      .unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 1);
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_rollback_nested() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-
-    // Add operation 1 (using existing table from test fixtures)
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (100, 1000)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-
-    // Create savepoint 1
-    let sp1 = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Add operation 2
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (200, 2000)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-
-    // Create savepoint 2
-    let sp2 = engine.begin_savepoint(&txn_id, "sp2".to_string()).unwrap();
-
-    // Add operation 3
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (300, 3000)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 3);
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 2);
-
-    // Rollback to sp1 - should discard operations 2 and 3, and invalidate sp2
-    engine.end_savepoint(&sp1, EndSavepoint::Rollback).unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 1);
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 0); // sp1 is gone, sp2 was invalidated
-
-    // sp2 should now be invalid
-    let result = engine.end_savepoint(&sp2, EndSavepoint::Release);
-    assert!(matches!(result, Err(SqlError::SavepointNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_savepoint_invalid_savepoint() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let _savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Try to end a non-existent savepoint
-    let result = engine.end_savepoint(&bytes::Bytes::from("invalid"), EndSavepoint::Release);
-    assert!(matches!(result, Err(SqlError::SavepointNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_savepoint_unspecified_action() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Unspecified action should fail
-    let result = engine.end_savepoint(&savepoint_id, EndSavepoint::Unspecified);
-    assert!(matches!(result, Err(SqlError::InvalidTransactionAction(_))));
-
-    // Savepoint should still exist after failed action
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 1);
-  }
-
-  #[test]
-  fn test_end_savepoint_try_from() {
-    assert_eq!(
-      EndSavepoint::try_from(0).unwrap(),
-      EndSavepoint::Unspecified
-    );
-    assert_eq!(EndSavepoint::try_from(1).unwrap(), EndSavepoint::Release);
-    assert_eq!(EndSavepoint::try_from(2).unwrap(), EndSavepoint::Rollback);
-    assert!(EndSavepoint::try_from(3).is_err());
-    assert!(EndSavepoint::try_from(-1).is_err());
-  }
-
-  #[tokio::test]
-  async fn test_transaction_commit_clears_savepoints() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let _sp1 = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-    let _sp2 = engine.begin_savepoint(&txn_id, "sp2".to_string()).unwrap();
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 2);
-
-    // Commit transaction
-    engine
-      .end_transaction(&txn_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-
-    // Transaction is gone
-    let result = engine.get_savepoint_count(&txn_id);
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
   // ===== Additional schema/view error path tests =====
 
   #[tokio::test]
@@ -9425,16 +8244,8 @@ mod tests {
         tonic::Code::NotFound,
       ),
       (
-        SqlError::TransactionNotFound("x".into()),
-        tonic::Code::NotFound,
-      ),
-      (
-        SqlError::SavepointNotFound("x".into()),
-        tonic::Code::NotFound,
-      ),
-      (
-        SqlError::InvalidTransactionAction("x".into()),
-        tonic::Code::InvalidArgument,
+        SqlError::TransactionsUnsupported,
+        tonic::Code::Unimplemented,
       ),
       (SqlError::Internal("x".into()), tonic::Code::Internal),
       (SqlError::QueryExecution("q".into()), tonic::Code::Internal),
