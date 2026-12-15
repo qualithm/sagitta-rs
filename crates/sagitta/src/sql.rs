@@ -208,7 +208,7 @@ fn is_caller_error(error: &crate::Error) -> bool {
 
 /// A store error from a statement's read or write: a refusal stays a refusal, anything else is
 /// internal.
-fn store_error(error: crate::Error) -> SqlError {
+pub(crate) fn store_error(error: crate::Error) -> SqlError {
   if is_caller_error(&error) {
     return SqlError::Store(error);
   }
