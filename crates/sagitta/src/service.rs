@@ -479,6 +479,14 @@ impl SagittaService {
     self
   }
 
+  /// Set the limits on interceptor results held between `GetFlightInfo` and
+  /// `DoGet`. Set them before serving. Returns `self` for chaining.
+  #[must_use]
+  pub fn with_interception_limits(mut self, limits: crate::InterceptionLimits) -> Self {
+    self.sql_engine.set_interception_limits(limits);
+    self
+  }
+
   /// Register a custom action handler.
   ///
   /// The action is discoverable via `ListActions` and invocable via
@@ -6359,7 +6367,7 @@ mod tests {
           vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64]))],
         )
         .unwrap();
-        Ok(Some(crate::QueryInterception {
+        Ok(Some(crate::QueryInterception::Batches {
           schema,
           batches: vec![batch],
         }))

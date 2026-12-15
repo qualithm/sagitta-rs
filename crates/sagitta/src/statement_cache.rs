@@ -17,7 +17,13 @@ const HANDLE_LEN: usize = 16;
 const DEFAULT_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Default time an interceptor result is held for its caller.
-const DEFAULT_HELD_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_INTERCEPTION_HELD_TTL: Duration = Duration::from_secs(60);
+
+/// Default most interceptor results held at once.
+pub const DEFAULT_INTERCEPTION_MAX_HELD: usize = 128;
+
+/// Default most Arrow memory held across all interceptor results.
+pub const DEFAULT_INTERCEPTION_MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default most statements held for one principal.
 const DEFAULT_MAX_STATEMENTS_PER_PRINCIPAL: usize = 1024;
@@ -31,16 +37,38 @@ const DEFAULT_MAX_STATEMENTS: usize = 10_000;
 /// Default most SQL text held across all principals.
 const DEFAULT_MAX_QUERY_BYTES: usize = 256 * 1024 * 1024;
 
-/// Default most Arrow memory held across all interceptor results.
-const DEFAULT_MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+/// Limits on the interceptor results the SQL engine holds between a caller's
+/// `GetFlightInfo` and its `DoGet`.
+///
+/// A result that is not held, or is released, makes `DoGet` consult the
+/// interceptor again. A [`QueryInterception::Stream`] holds no Arrow memory
+/// until it is redeemed, so only `held_ttl` and `max_held` bound it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterceptionLimits {
+  /// How long a result is held for the caller that produced it.
+  pub held_ttl: Duration,
+  /// The most results held at once; the oldest is released past this (0 holds none).
+  pub max_held: usize,
+  /// The most Arrow memory held across all results; the oldest is released
+  /// past this, and a result larger than this is not held.
+  pub max_held_bytes: usize,
+}
+
+impl Default for InterceptionLimits {
+  fn default() -> Self {
+    Self {
+      held_ttl: DEFAULT_INTERCEPTION_HELD_TTL,
+      max_held: DEFAULT_INTERCEPTION_MAX_HELD,
+      max_held_bytes: DEFAULT_INTERCEPTION_MAX_HELD_BYTES,
+    }
+  }
+}
 
 /// Limits on what a [`StatementCache`] holds.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StatementCacheLimits {
   /// Time a statement can be redeemed after it is issued.
   pub ttl: Duration,
-  /// Time an interceptor result is held for the caller that produced it.
-  pub held_ttl: Duration,
   /// Most statements held for one principal; its oldest is dropped past this.
   pub max_statements_per_principal: usize,
   /// Most SQL text held for one principal; its oldest is dropped past this,
@@ -50,20 +78,19 @@ pub(crate) struct StatementCacheLimits {
   pub max_statements: usize,
   /// Most SQL text held across all principals; a new statement is refused past this.
   pub max_query_bytes: usize,
-  /// Most Arrow memory held across all interceptor results.
-  pub max_held_bytes: usize,
+  /// Limits on held interceptor results.
+  pub interception: InterceptionLimits,
 }
 
 impl Default for StatementCacheLimits {
   fn default() -> Self {
     Self {
       ttl: DEFAULT_TTL,
-      held_ttl: DEFAULT_HELD_TTL,
       max_statements_per_principal: DEFAULT_MAX_STATEMENTS_PER_PRINCIPAL,
       max_query_bytes_per_principal: DEFAULT_MAX_QUERY_BYTES_PER_PRINCIPAL,
       max_statements: DEFAULT_MAX_STATEMENTS,
       max_query_bytes: DEFAULT_MAX_QUERY_BYTES,
-      max_held_bytes: DEFAULT_MAX_HELD_BYTES,
+      interception: InterceptionLimits::default(),
     }
   }
 }
@@ -97,6 +124,7 @@ struct State {
   usage: HashMap<Option<String>, Usage>,
   query_bytes: usize,
   held_bytes: usize,
+  held_count: usize,
 }
 
 impl State {
@@ -118,6 +146,7 @@ impl State {
   fn drop_held(&mut self, entry: &mut Entry) -> Option<Held> {
     let held = entry.held.take()?;
     self.held_bytes -= held.bytes;
+    self.held_count -= 1;
     Some(held)
   }
 
@@ -132,16 +161,19 @@ impl State {
       self.remove(id);
     }
     let mut released = 0;
+    let mut count = 0;
     for entry in self.entries.values_mut() {
       if entry
         .held
         .as_ref()
-        .is_some_and(|h| now.duration_since(h.inserted) >= limits.held_ttl)
+        .is_some_and(|h| now.duration_since(h.inserted) >= limits.interception.held_ttl)
       {
         released += entry.held.take().map_or(0, |h| h.bytes);
+        count += 1;
       }
     }
     self.held_bytes -= released;
+    self.held_count -= count;
   }
 
   /// Drop the oldest statement `owner` holds; `false` when it holds none.
@@ -166,6 +198,7 @@ impl State {
     let released = oldest.and_then(|(_, e)| e.held.take()).map(|h| h.bytes);
     released.is_some_and(|bytes| {
       self.held_bytes -= bytes;
+      self.held_count -= 1;
       true
     })
   }
@@ -247,13 +280,10 @@ impl StatementCache {
       ));
     }
 
+    let limits = &self.limits.interception;
     let held = interception.and_then(|interception| {
-      let bytes: usize = interception
-        .batches
-        .iter()
-        .map(|b| b.get_array_memory_size())
-        .sum();
-      if bytes > self.limits.max_held_bytes {
+      let bytes = interception.held_bytes();
+      if limits.max_held == 0 || bytes > limits.max_held_bytes {
         debug!(bytes, "interception_not_held");
         return None;
       }
@@ -265,7 +295,8 @@ impl StatementCache {
       })
     });
     if let Some(held) = &held {
-      while state.held_bytes + held.bytes > self.limits.max_held_bytes
+      while (state.held_count >= limits.max_held
+        || state.held_bytes + held.bytes > limits.max_held_bytes)
         && state.release_oldest_held()
       {}
     }
@@ -274,7 +305,10 @@ impl StatementCache {
     while state.entries.contains_key(&id) {
       id = rand::random::<u128>();
     }
-    state.held_bytes += held.as_ref().map_or(0, |h| h.bytes);
+    if let Some(held) = &held {
+      state.held_bytes += held.bytes;
+      state.held_count += 1;
+    }
     state.query_bytes += query.len();
     let usage = state.usage.entry(owner.clone()).or_default();
     usage.statements += 1;
@@ -369,6 +403,7 @@ mod tests {
 
   use arrow_array::{Int64Array, RecordBatch};
   use arrow_schema::{DataType, Field, Schema};
+  use datafusion::physical_plan::memory::MemoryStream;
 
   use super::*;
 
@@ -379,7 +414,7 @@ mod tests {
       vec![Arc::new(Int64Array::from_iter_values(0..rows))],
     )
     .unwrap();
-    QueryInterception {
+    QueryInterception::Batches {
       schema,
       batches: vec![batch],
     }
@@ -393,7 +428,7 @@ mod tests {
   }
 
   fn rows(held: Option<QueryInterception>) -> Option<usize> {
-    held.map(|h| h.batches[0].num_rows())
+    held.map(|h| h.total_records() as usize)
   }
 
   #[test]
@@ -468,7 +503,10 @@ mod tests {
   #[test]
   fn test_held_results_expire_before_their_statement() {
     let cache = StatementCache::new(StatementCacheLimits {
-      held_ttl: Duration::ZERO,
+      interception: InterceptionLimits {
+        held_ttl: Duration::ZERO,
+        ..InterceptionLimits::default()
+      },
       ..StatementCacheLimits::default()
     });
     let handle = cache
@@ -511,9 +549,12 @@ mod tests {
   #[test]
   fn test_held_byte_limit() {
     let one = interception(1000);
-    let size: usize = one.batches.iter().map(|b| b.get_array_memory_size()).sum();
+    let size = one.held_bytes();
     let cache = StatementCache::new(StatementCacheLimits {
-      max_held_bytes: size + size / 2,
+      interception: InterceptionLimits {
+        max_held_bytes: size + size / 2,
+        ..InterceptionLimits::default()
+      },
       ..StatementCacheLimits::default()
     });
 
@@ -530,6 +571,81 @@ mod tests {
     assert_eq!(cache.held_len(), 1);
     assert!(cache.get(&first, &user("a")).unwrap().1.is_none());
     assert!(cache.get(&second, &user("a")).unwrap().1.is_some());
+  }
+
+  #[test]
+  fn test_held_count_limit_releases_the_oldest() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      interception: InterceptionLimits {
+        max_held: 2,
+        ..InterceptionLimits::default()
+      },
+      ..StatementCacheLimits::default()
+    });
+    let first = cache
+      .insert(&user("a"), "q1", Some(interception(1)))
+      .unwrap();
+    let second = cache
+      .insert(&user("a"), "q2", Some(interception(2)))
+      .unwrap();
+    let third = cache
+      .insert(&user("a"), "q3", Some(interception(3)))
+      .unwrap();
+    assert_eq!(cache.held_len(), 2);
+    assert!(cache.get(&first, &user("a")).unwrap().1.is_none());
+    assert_eq!(rows(cache.get(&second, &user("a")).unwrap().1), Some(2));
+    assert_eq!(rows(cache.get(&third, &user("a")).unwrap().1), Some(3));
+    assert_eq!(cache.held_len(), 0);
+  }
+
+  #[test]
+  fn test_zero_max_held_holds_nothing() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      interception: InterceptionLimits {
+        max_held: 0,
+        ..InterceptionLimits::default()
+      },
+      ..StatementCacheLimits::default()
+    });
+    let handle = cache
+      .insert(&user("a"), "q", Some(interception(1)))
+      .unwrap();
+    assert_eq!(cache.held_len(), 0);
+    assert_eq!(cache.get(&handle, &user("a")).unwrap().0, "q");
+  }
+
+  #[test]
+  fn test_stream_is_held_whatever_the_byte_limit() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      interception: InterceptionLimits {
+        max_held_bytes: 0,
+        ..InterceptionLimits::default()
+      },
+      ..StatementCacheLimits::default()
+    });
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let stream = QueryInterception::Stream(Box::pin(
+      MemoryStream::try_new(vec![], schema, None).unwrap(),
+    ));
+    let handle = cache.insert(&user("a"), "q", Some(stream)).unwrap();
+    let held = cache.get(&handle, &user("a")).unwrap().1;
+    assert!(matches!(held, Some(QueryInterception::Stream(_))));
+  }
+
+  #[test]
+  fn test_held_results_expire_with_their_statement() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      ttl: Duration::ZERO,
+      ..StatementCacheLimits::default()
+    });
+    cache
+      .insert(&user("a"), "q", Some(interception(1)))
+      .unwrap();
+    // The next insert purges the expired statement and its held result.
+    cache.insert(&user("a"), "q2", None).unwrap();
+    assert_eq!(cache.held_len(), 0);
+    let state = cache.state.lock().unwrap();
+    assert_eq!((state.held_count, state.held_bytes), (0, 0));
   }
 
   #[test]
