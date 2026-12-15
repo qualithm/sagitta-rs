@@ -228,7 +228,10 @@ pub trait Store: Send + Sync {
 
   /// Store a dataset with its schema and data.
   ///
-  /// Overwrites any existing dataset at the given path.
+  /// Overwrites any existing dataset at the given path. SQL statements that
+  /// rewrite a table (ALTER TABLE, MERGE, upserts) write it with one `put`,
+  /// so an implementation must leave the existing dataset intact when the
+  /// write fails.
   ///
   /// # Errors
   ///
