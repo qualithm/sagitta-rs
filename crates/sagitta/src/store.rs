@@ -52,9 +52,15 @@ pub trait Store: Send + Sync {
   /// `CREATE TABLE`, `CREATE TABLE AS`, `ALTER TABLE` and `DROP TABLE`), and
   /// prepared statements at `CreatePreparedStatement` (planning a query, or
   /// checking an update's target table) and at each execution. Those
-  /// statements plan, read and write only through the returned store; a query
-  /// planned over a returned store does not see views registered on the
-  /// engine's context. A backend that authorizes per table returns a store that
+  /// statements plan, read and write only through the returned store, and a
+  /// refusal from listing or scanning it reaches the client with its status.
+  /// A statement planned over a returned store does not see views registered
+  /// on the engine's context, but keeps the UDFs and table functions a
+  /// [`SessionExtension`](crate::SessionExtension) registered, unchanged: a
+  /// table function that captured this store still reads it. Each such plan
+  /// lists the returned store once ([`Self::list`] and [`Self::list_schemas`]),
+  /// at `GetFlightInfo` and again at `DoGet`; returning `None` plans on the
+  /// engine's context with no listing. A backend that authorizes per table returns a store that
   /// lists only what the caller may see and refuses the rest with
   /// [`Error::PermissionDenied`]. `GetDbSchemas` lists the schemas of the
   /// tables the returned store lists plus whatever its [`Self::list_schemas`]

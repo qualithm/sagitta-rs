@@ -7564,11 +7564,16 @@ mod tests {
   /// A [`Store`] that refuses table `billing` to the caller it was scoped for, and lists only the
   /// other tables.
   /// Hides and refuses every `billing` table and the explicitly created `hidden` schema; with
-  /// `refuse_list`, refuses every listing instead.
+  /// `refuse_list`, refuses every listing instead. While `scan_refusal` holds an error, every scan
+  /// fails with it.
   struct DenyBilling {
     inner: Arc<dyn crate::Store>,
     refuse_list: bool,
+    scan_refusal: ScanRefusal,
   }
+
+  /// The error a scoped store's scans fail with, when set.
+  type ScanRefusal = Arc<std::sync::Mutex<Option<fn() -> crate::Error>>>;
 
   impl DenyBilling {
     fn check(path: &DataPath) -> crate::Result<()> {
@@ -7587,6 +7592,22 @@ mod tests {
 
   #[async_trait::async_trait]
   impl crate::Store for DenyBilling {
+    async fn scan_with_filters(
+      &self,
+      path: &DataPath,
+      projection: Option<&[usize]>,
+      filters: &[datafusion::logical_expr::Expr],
+      limit: Option<usize>,
+    ) -> crate::Result<Vec<Arc<arrow_array::RecordBatch>>> {
+      if let Some(refusal) = *self.scan_refusal.lock().unwrap() {
+        return Err(refusal());
+      }
+      Self::check(path)?;
+      self
+        .inner
+        .scan_with_filters(path, projection, filters, limit)
+        .await
+    }
     async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<Dataset>> {
       if self.refuse_list {
         return Err(crate::Error::PermissionDenied(
@@ -7683,6 +7704,7 @@ mod tests {
   struct ScopedStore {
     inner: Arc<dyn crate::Store>,
     seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    scan_refusal: ScanRefusal,
   }
 
   #[async_trait::async_trait]
@@ -7696,6 +7718,7 @@ mod tests {
         Some(principal @ ("bob" | "carol")) => Ok(Some(Arc::new(DenyBilling {
           inner: self.inner.clone(),
           refuse_list: principal == "carol",
+          scan_refusal: self.scan_refusal.clone(),
         }))),
         Some("mallory") => Err(crate::Error::PermissionDenied(
           "mallory may use no store".to_string(),
@@ -7778,6 +7801,19 @@ mod tests {
     crate::AuthToken,
     crate::AuthToken,
   ) {
+    let (service, inner, seen, bob, alice, _) = scoped_service_with_scan_refusal().await;
+    (service, inner, seen, bob, alice)
+  }
+
+  /// [`scoped_service`], plus the switch that makes bob's and carol's scans fail.
+  async fn scoped_service_with_scan_refusal() -> (
+    SagittaService,
+    Arc<dyn crate::Store>,
+    Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    crate::AuthToken,
+    crate::AuthToken,
+    ScanRefusal,
+  ) {
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     let inner: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
@@ -7795,15 +7831,17 @@ mod tests {
         .unwrap();
     }
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let scan_refusal: ScanRefusal = Arc::default();
     let store: Arc<dyn crate::Store> = Arc::new(ScopedStore {
       inner: inner.clone(),
       seen: seen.clone(),
+      scan_refusal: scan_refusal.clone(),
     });
     let users = Arc::new(TestUsers::new().store);
     let bob = users.create_token(&User::new("bob", AccessLevel::FullAccess));
     let alice = users.create_token(&User::new("alice", AccessLevel::FullAccess));
     let service = SagittaService::with_user_store(store, users).await;
-    (service, inner, seen, bob, alice)
+    (service, inner, seen, bob, alice, scan_refusal)
   }
 
   fn billing() -> DataPath {
@@ -7969,6 +8007,25 @@ mod tests {
       assert_eq!(err.code(), tonic::Code::PermissionDenied, "{query}: {err}");
     }
 
+    // A store that refuses to list refuses information_schema and every plan over it, rather
+    // than answering an empty listing.
+    let carol = InterceptContext {
+      principal: Some("carol".to_string()),
+      read_only: false,
+    };
+    for query in [tables, columns, "SELECT * FROM test.open", "SHOW TABLES"] {
+      let cmd = arrow_flight::sql::CommandStatementQuery {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let err = service
+        .get_flight_info_cmd(cmd_descriptor(cmd).cmd, &carol)
+        .await
+        .unwrap_err();
+      assert_eq!(err.code(), tonic::Code::PermissionDenied, "{query}: {err}");
+      assert_eq!(err.message(), "listing is not yours", "{query}");
+    }
+
     assert!(
       seen.lock().unwrap().iter().all(Option::is_some),
       "a query ran with no caller"
@@ -8023,6 +8080,100 @@ mod tests {
         expected,
         "{query}"
       );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_for_caller_scopes_explain_show_tables_and_describe() {
+    let (service, _, _, bob, alice) = scoped_service().await;
+    let show = sql_rows(&service, &bob, "SHOW TABLES").await.unwrap();
+    let names = string_column(&show, 2);
+    assert!(names.contains(&"open".to_string()), "{names:?}");
+    assert!(!names.contains(&"billing".to_string()), "{names:?}");
+    let show = sql_rows(&service, &alice, "SHOW TABLES").await.unwrap();
+    assert!(string_column(&show, 2).contains(&"billing".to_string()));
+
+    let describe = sql_rows(&service, &bob, "DESCRIBE test.open")
+      .await
+      .unwrap();
+    assert_eq!(string_column(&describe, 0), ["id"]);
+    let explain = sql_rows(&service, &bob, "EXPLAIN SELECT * FROM test.open")
+      .await
+      .unwrap();
+    assert!(!explain.is_empty());
+
+    for query in [
+      "DESCRIBE test.billing",
+      "EXPLAIN SELECT * FROM test.billing",
+      "EXPLAIN ANALYZE SELECT * FROM test.billing",
+    ] {
+      let (code, message) = refusal(sql_rows(&service, &bob, query).await);
+      assert_eq!(code, tonic::Code::PermissionDenied, "{query}: {message}");
+      sql_rows(&service, &alice, query).await.unwrap();
+    }
+  }
+
+  #[tokio::test]
+  async fn test_scan_refusals_keep_their_status() {
+    use arrow_flight::sql::{CommandPreparedStatementQuery, CommandStatementQuery};
+    let (service, _, _, bob, _, scan_refusal) = scoped_service_with_scan_refusal().await;
+    type Refusal = (fn() -> crate::Error, tonic::Code, &'static str);
+    let refusals: [Refusal; 3] = [
+      (
+        || crate::Error::PermissionDenied("scan is not yours".to_string()),
+        tonic::Code::PermissionDenied,
+        "scan is not yours",
+      ),
+      (
+        || crate::Error::Unavailable("scan backend is down".to_string()),
+        tonic::Code::Unavailable,
+        "scan backend is down",
+      ),
+      (
+        || crate::Error::Internal("secret backend detail".to_string()),
+        tonic::Code::Internal,
+        "",
+      ),
+    ];
+    for (refuse, code, message) in refusals {
+      // Planning succeeds; the store refuses only once the scan runs at DoGet.
+      *scan_refusal.lock().unwrap() = None;
+      let cmd = CommandStatementQuery {
+        query: "SELECT * FROM test.open".to_string(),
+        transaction_id: None,
+      };
+      let statement = service
+        .get_flight_info(token_request(cmd_descriptor(cmd), &bob))
+        .await
+        .unwrap()
+        .into_inner();
+      let handle = prepare(&service, "SELECT * FROM test.open", &bob)
+        .await
+        .unwrap();
+      let cmd = CommandPreparedStatementQuery {
+        prepared_statement_handle: handle,
+      };
+      let prepared = service
+        .get_flight_info(token_request(cmd_descriptor(cmd), &bob))
+        .await
+        .unwrap()
+        .into_inner();
+
+      *scan_refusal.lock().unwrap() = Some(refuse);
+      for info in [statement, prepared] {
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let err = service
+          .do_get(token_request(ticket, &bob))
+          .await
+          .err()
+          .expect("scan should be refused");
+        assert_eq!(err.code(), code, "{err}");
+        if code == tonic::Code::Internal {
+          assert!(!err.message().contains("secret"), "{err}");
+        } else {
+          assert_eq!(err.message(), message, "{err}");
+        }
+      }
     }
   }
 

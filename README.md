@@ -190,9 +190,13 @@ SQL `GetTables` and `GetDbSchemas` commands, and every SQL statement the engine 
 execution. So a store that lists only the caller's tables hides the rest from `ListFlights`,
 `GetTables` and `information_schema`, and a store that refuses a table refuses its `GetSchema`, its
 `SELECT` and its prepared statements. `GetDbSchemas` also lists every schema `Store::list_schemas`
-returns, so filter that too to hide explicitly created schemas. A statement planned over a returned
-store does not see views registered on the engine's own context. The default returns the shared
-store, and statements then plan on the engine's context as before.
+returns, so filter that too to hide explicitly created schemas. A refusal from listing or scanning
+the returned store reaches the client with its status. A statement planned over a returned store
+does not see views registered on the engine's own context, but keeps the UDFs and table functions a
+`SessionExtension` registered, unchanged: a table function that captured the shared store still
+reads it. Each such plan lists the returned store once (`Store::list` and `Store::list_schemas`), at
+`GetFlightInfo` and again at `DoGet`. The default returns the shared store, and statements then plan
+on the engine's context with no listing.
 
 ### Error Handling
 
