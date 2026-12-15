@@ -121,6 +121,8 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `load_shed`                             | `true`          | Refuse a call over that limit at once with `RESOURCE_EXHAUSTED` (not retried)      |
 | `[server]`   | `http2_max_pending_accept_reset_streams` | `20`            | Most client-reset streams pending accept before the connection closes (0 = 1)      |
 | `[server]`   | `http2_max_local_error_reset_streams`   | `1024`          | Most streams the server resets for errors before closing the connection (0 = 1)    |
+| `[server]`   | `max_decoding_message_size_bytes`       | `4194304`       | Largest gRPC message accepted; an over-limit data message fails `RESOURCE_EXHAUSTED` |
+| `[server]`   | `max_encoding_message_size_bytes`       | `0`             | Largest gRPC message sent (0 = no limit)                                           |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement may sit unused (0 = never expire)                |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
