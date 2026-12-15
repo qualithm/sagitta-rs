@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::sql::sqlparser::ast::{
-  AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DataType as SqlDataType,
+  AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DataType as SqlDataType, TimezoneInfo,
 };
 use futures::TryStreamExt;
 use tracing::info;
@@ -29,23 +29,41 @@ type Layout = Vec<(Field, Source)>;
 
 /// The Arrow type a column definition's SQL type names.
 fn arrow_type(data_type: &SqlDataType) -> SqlResult<DataType> {
-  let name = data_type.to_string().to_uppercase();
-  let arrow = match name.as_str() {
-    "INT" | "INTEGER" | "INT32" => DataType::Int32,
-    "BIGINT" | "INT64" => DataType::Int64,
-    "SMALLINT" | "INT16" => DataType::Int16,
-    "TINYINT" | "INT8" => DataType::Int8,
-    "FLOAT" | "FLOAT32" | "REAL" => DataType::Float32,
-    "DOUBLE" | "FLOAT64" => DataType::Float64,
-    "BOOLEAN" | "BOOL" => DataType::Boolean,
-    "VARCHAR" | "TEXT" | "STRING" | "UTF8" => DataType::Utf8,
-    "BINARY" | "BYTEA" | "BLOB" => DataType::Binary,
-    "DATE" | "DATE32" => DataType::Date32,
-    "TIMESTAMP" => DataType::Timestamp(TimeUnit::Microsecond, None),
-    _ if name.starts_with("VARCHAR") || name.starts_with("CHAR") => DataType::Utf8,
+  let arrow = match data_type {
+    SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::Int32 => {
+      DataType::Int32
+    }
+    SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => DataType::Int64,
+    SqlDataType::SmallInt(_) | SqlDataType::Int2(_) | SqlDataType::Int16 => DataType::Int16,
+    SqlDataType::TinyInt(_) => DataType::Int8,
+    SqlDataType::Float(_) | SqlDataType::Float4 | SqlDataType::Float32 | SqlDataType::Real => {
+      DataType::Float32
+    }
+    SqlDataType::Double(_)
+    | SqlDataType::DoublePrecision
+    | SqlDataType::Float8
+    | SqlDataType::Float64 => DataType::Float64,
+    SqlDataType::Boolean | SqlDataType::Bool => DataType::Boolean,
+    SqlDataType::Varchar(_)
+    | SqlDataType::CharVarying(_)
+    | SqlDataType::CharacterVarying(_)
+    | SqlDataType::Char(_)
+    | SqlDataType::Character(_)
+    | SqlDataType::Text
+    | SqlDataType::String(_) => DataType::Utf8,
+    SqlDataType::Binary(_) | SqlDataType::Bytea | SqlDataType::Blob(_) => DataType::Binary,
+    SqlDataType::Date | SqlDataType::Date32 => DataType::Date32,
+    SqlDataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+      DataType::Timestamp(TimeUnit::Microsecond, None)
+    }
+    SqlDataType::Custom(name, modifiers)
+      if modifiers.is_empty() && name.to_string().eq_ignore_ascii_case("utf8") =>
+    {
+      DataType::Utf8
+    }
     _ => {
       return Err(SqlError::SyntaxError(format!(
-        "unknown data type: {data_type}"
+        "unsupported column type: {data_type}"
       )));
     }
   };
@@ -65,14 +83,7 @@ fn add_column(
   has_rows: bool,
 ) -> SqlResult<()> {
   let name = normalize_ident(&column.name);
-  if position(layout, &name).is_some() {
-    if if_not_exists {
-      return Ok(());
-    }
-    return Err(SqlError::InvalidCommand(format!(
-      "column '{name}' already exists"
-    )));
-  }
+  let data_type = arrow_type(&column.data_type)?;
   let mut nullable = true;
   for option in &column.options {
     match option.option {
@@ -85,12 +96,20 @@ fn add_column(
       }
     }
   }
+  if position(layout, &name).is_some() {
+    if if_not_exists {
+      return Ok(());
+    }
+    return Err(SqlError::InvalidCommand(format!(
+      "column '{name}' already exists"
+    )));
+  }
   if !nullable && has_rows {
     return Err(SqlError::InvalidCommand(format!(
       "cannot add NOT NULL column '{name}' to a table with rows"
     )));
   }
-  let field = Field::new(name, arrow_type(&column.data_type)?, nullable);
+  let field = Field::new(name, data_type, nullable);
   layout.push((field, Source::Null));
   Ok(())
 }

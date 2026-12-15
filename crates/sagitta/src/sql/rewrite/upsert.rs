@@ -314,7 +314,7 @@ impl SqlEngine {
     info!(
         path = %path,
         record_count = affected_count,
-        "UPSERT executed"
+        "upsert_executed"
     );
 
     Ok((path, affected_count))

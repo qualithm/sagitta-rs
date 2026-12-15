@@ -425,7 +425,7 @@ impl SqlEngine {
     info!(
         target = %target_path,
         record_count = affected_count,
-        "MERGE executed"
+        "merge_executed"
     );
 
     Ok((target_path, affected_count))

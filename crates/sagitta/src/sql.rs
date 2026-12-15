@@ -2261,9 +2261,7 @@ impl SqlEngine {
         TableObject::TableName(name) => Some(name),
         _ => None,
       },
-      (Some(SqlStatement::Update(update)), true) => {
-        Some(update.table.relation).and_then(factor_table_name)
-      }
+      (Some(SqlStatement::Update(update)), true) => factor_table_name(update.table.relation),
       (Some(SqlStatement::Delete(delete)), true) => match delete.from {
         FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables
           .into_iter()
@@ -5129,6 +5127,10 @@ mod tests {
       ("ALTER TABLE test.m DROP COLUMN gone", false),
       ("ALTER TABLE test.m DROP COLUMN id, DROP COLUMN v", false),
       ("ALTER TABLE test.m ADD COLUMN z WHATEVER", false),
+      (
+        "ALTER TABLE test.m ADD COLUMN z TIMESTAMP WITH TIME ZONE",
+        false,
+      ),
     ] {
       let result = try_update(&engine, query).await;
       if unsupported {
@@ -5163,7 +5165,8 @@ mod tests {
       "ALTER TABLE test.m ADD COLUMN a INT, ADD COLUMN b BIGINT, ADD COLUMN c SMALLINT, \
        ADD COLUMN d TINYINT, ADD COLUMN e FLOAT, ADD COLUMN f DOUBLE, ADD COLUMN g BOOLEAN, \
        ADD COLUMN h TEXT, ADD COLUMN i BYTEA, ADD COLUMN j DATE, ADD COLUMN k TIMESTAMP, \
-       ADD COLUMN l VARCHAR(20), ADD COLUMN n INTEGER NOT NULL",
+       ADD COLUMN l VARCHAR(20), ADD COLUMN n INTEGER NOT NULL, \
+       ADD COLUMN o UTF8, ADD COLUMN p DOUBLE PRECISION, ADD COLUMN q INT8",
     )
     .await;
 
@@ -5191,6 +5194,9 @@ mod tests {
         DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
         DataType::Utf8,
         DataType::Int32,
+        DataType::Utf8,
+        DataType::Float64,
+        DataType::Int64,
       ]
     );
     assert!(!schema.field_with_name("n").unwrap().is_nullable());
