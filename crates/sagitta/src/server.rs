@@ -258,25 +258,61 @@ impl Sagitta {
     self
   }
 
-  /// Build and start the server, blocking until shutdown.
+  /// Build and start the server, serving until SIGINT, or SIGTERM on unix.
+  ///
+  /// Shutdown drains as [`Self::serve_with_shutdown`] describes.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the signal handlers cannot be installed, the configuration is invalid,
+  /// TLS configuration fails, or the server cannot bind.
+  pub async fn serve(self) -> anyhow::Result<()> {
+    let signal = shutdown_signal()?;
+    self.serve_with_shutdown(signal).await
+  }
+
+  /// Build and start the server, serving until `signal` completes.
+  ///
+  /// Once `signal` completes the server accepts no new connections and waits for in-flight calls
+  /// to finish, for at most `server.shutdown_timeout_secs`. It returns as soon as they finish, or
+  /// at the timeout without waiting for the rest, which keep running until the runtime shuts down.
   ///
   /// # Errors
   ///
   /// Returns an error if the configuration is invalid, TLS configuration fails, or the server
   /// cannot bind.
-  pub async fn serve(self) -> anyhow::Result<()> {
-    let shutdown_timeout = Duration::from_secs(self.config.server.shutdown_timeout_secs);
-    let shutdown_signal = async {
-      tokio::signal::ctrl_c()
-        .await
-        .expect("failed to install signal handler");
-      info!("shutdown signal received, draining connections...");
+  pub async fn serve_with_shutdown(
+    self,
+    signal: impl Future<Output = ()> + Send,
+  ) -> anyhow::Result<()> {
+    self.drain(None, signal).await
+  }
+
+  /// [`Self::run`] until `signal` completes, then let the drain run for at most the shutdown
+  /// timeout.
+  async fn drain(
+    self,
+    listener: Option<TcpListener>,
+    signal: impl Future<Output = ()>,
+  ) -> anyhow::Result<()> {
+    let shutdown_timeout_secs = self.config.server.shutdown_timeout_secs;
+    let (fired_tx, fired_rx) = tokio::sync::oneshot::channel();
+    let signal = async move {
+      signal.await;
+      info!(shutdown_timeout_secs, "shutdown_signal_received");
+      let _ = fired_tx.send(());
     };
-
-    self.run(None, shutdown_signal).await?;
-
-    tokio::time::sleep(shutdown_timeout).await;
-    info!("shutdown complete");
+    let deadline = async move {
+      match fired_rx.await {
+        Ok(()) => tokio::time::sleep(Duration::from_secs(shutdown_timeout_secs)).await,
+        Err(_) => std::future::pending().await,
+      }
+    };
+    tokio::select! {
+      result = self.run(listener, signal) => result?,
+      () = deadline => warn!(shutdown_timeout_secs, "shutdown_drain_timed_out"),
+    }
+    info!("shutdown_complete");
     Ok(())
   }
 
@@ -391,6 +427,35 @@ impl Sagitta {
       .serve_with_incoming_shutdown(incoming, shutdown)
       .await?;
     Ok(())
+  }
+}
+
+/// A future that completes on SIGINT or SIGTERM. The SIGTERM handler is installed before this
+/// returns, so a SIGTERM sent after it is never lost.
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+  use tokio::signal::unix::{SignalKind, signal};
+
+  let mut terminate = signal(SignalKind::terminate())?;
+  Ok(async move {
+    tokio::select! {
+      () = interrupt() => {}
+      _ = terminate.recv() => {}
+    }
+  })
+}
+
+/// A future that completes on Ctrl-C.
+#[cfg(not(unix))]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+  Ok(interrupt())
+}
+
+/// Complete on SIGINT; never complete if its handler cannot be installed.
+async fn interrupt() {
+  if let Err(error) = tokio::signal::ctrl_c().await {
+    warn!(error = %error, "interrupt_handler_unavailable");
+    std::future::pending::<()>().await;
   }
 }
 
@@ -2502,6 +2567,166 @@ mod tests {
         .await
         .unwrap();
     }
+  }
+
+  /// A builder serving `held` to an admin whose token it returns, with `shutdown_timeout_secs`.
+  fn held_builder(held: Arc<HeldAction>, shutdown_timeout_secs: u64) -> (Sagitta, AuthToken) {
+    let password = crate::auth::random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let users = Arc::new(users);
+    let token = users.create_token(&users.authenticate("admin", &password).unwrap());
+    let mut config = Config::default();
+    config.server.shutdown_timeout_secs = shutdown_timeout_secs;
+    let builder = Sagitta::builder()
+      .config(config)
+      .user_store(users)
+      .action(held);
+    (builder, token)
+  }
+
+  /// `serve_with_shutdown` returns soon after its signal completes, without waiting out the
+  /// shutdown timeout, on the plain and the connection-limited listener.
+  #[tokio::test]
+  async fn test_serve_with_shutdown_returns_after_signal() {
+    for max_connections in [0, 4] {
+      let mut config = Config::default();
+      config.server.max_connections = max_connections;
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let addr = listener.local_addr().unwrap();
+      let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+      let server = tokio::spawn(
+        Sagitta::builder()
+          .config(config)
+          .drain(Some(listener), async {
+            let _ = stopped.await;
+          }),
+      );
+      let mut client = flight_client(addr).await;
+      healthcheck(&mut client).await;
+      stop.send(()).unwrap();
+      tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("serve outlived its drain")
+        .unwrap()
+        .unwrap();
+    }
+
+    let config = Config {
+      listen_addr: "127.0.0.1:0".to_string(),
+      ..Config::default()
+    };
+    tokio::time::timeout(
+      Duration::from_secs(10),
+      Sagitta::builder()
+        .config(config)
+        .serve_with_shutdown(async {}),
+    )
+    .await
+    .expect("serve_with_shutdown waited out the shutdown timeout")
+    .unwrap();
+  }
+
+  /// A call in flight when the signal fires finishes before `serve_with_shutdown` returns.
+  #[tokio::test]
+  async fn test_in_flight_call_completes_during_drain() {
+    let held = HeldAction::new();
+    let (builder, token) = held_builder(held.clone(), 30);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(builder.drain(Some(listener), async {
+      let _ = stopped.await;
+    }));
+    let client = flight_client(addr).await;
+    let call = tokio::spawn(call_held(client, token));
+    held.wait_entered(1).await;
+
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+      !server.is_finished(),
+      "serve returned with a call in flight"
+    );
+
+    held.release.add_permits(1);
+    assert_eq!(call.await.unwrap(), tonic::Code::Ok);
+    tokio::time::timeout(Duration::from_secs(10), server)
+      .await
+      .expect("serve outlived its drain")
+      .unwrap()
+      .unwrap();
+  }
+
+  /// A drain that outlasts `shutdown_timeout_secs` is cut off at the timeout.
+  #[tokio::test]
+  async fn test_slow_drain_is_cut_off_at_the_timeout() {
+    let held = HeldAction::new();
+    let (builder, token) = held_builder(held.clone(), 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(builder.drain(Some(listener), async {
+      let _ = stopped.await;
+    }));
+    let client = flight_client(addr).await;
+    let _call = tokio::spawn(call_held(client, token));
+    held.wait_entered(1).await;
+
+    let fired = Instant::now();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+      .await
+      .expect("serve ignored the shutdown timeout")
+      .unwrap()
+      .unwrap();
+    assert!(
+      fired.elapsed() >= Duration::from_millis(900),
+      "{:?}",
+      fired.elapsed()
+    );
+  }
+
+  /// Send SIGTERM to this process.
+  #[cfg(unix)]
+  fn send_sigterm() {
+    let status = std::process::Command::new("kill")
+      .args(["-TERM", &std::process::id().to_string()])
+      .status()
+      .unwrap();
+    assert!(status.success());
+  }
+
+  /// The default shutdown signal completes on SIGTERM.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn test_shutdown_signal_completes_on_sigterm() {
+    let signal = shutdown_signal().unwrap();
+    send_sigterm();
+    tokio::time::timeout(Duration::from_secs(10), signal)
+      .await
+      .expect("SIGTERM did not complete the shutdown signal");
+  }
+
+  /// `serve` shuts down on SIGTERM.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn test_serve_shuts_down_on_sigterm() {
+    // Install the SIGTERM handler before any signal is sent, so none can end the test process.
+    drop(shutdown_signal().unwrap());
+    let config = Config {
+      listen_addr: "127.0.0.1:0".to_string(),
+      ..Config::default()
+    };
+    let server = tokio::spawn(Sagitta::builder().config(config).serve());
+    // serve installs its own handler once polled; repeat until a SIGTERM lands after that.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !server.is_finished() {
+      assert!(Instant::now() < deadline, "serve ignored SIGTERM");
+      send_sigterm();
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    server.await.unwrap().unwrap();
   }
 
   /// Installing the test users logs a warning.
