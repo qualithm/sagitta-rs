@@ -250,7 +250,7 @@ mod tests {
       ],
     )
     .unwrap();
-    let rows = parameter_rows(&[batch.clone()]).unwrap();
+    let rows = parameter_rows(std::slice::from_ref(&batch)).unwrap();
     assert_eq!(
       rows,
       vec![
@@ -264,7 +264,7 @@ mod tests {
         ],
       ]
     );
-    check_columns(&[batch.clone()], 2).unwrap();
+    check_columns(std::slice::from_ref(&batch), 2).unwrap();
     let err = check_columns(&[batch], 1).unwrap_err();
     assert_eq!(
       err.to_string(),

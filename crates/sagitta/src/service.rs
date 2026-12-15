@@ -5005,13 +5005,17 @@ mod tests {
     };
     messages[0].flight_descriptor =
       Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
-    service
+    // The seed decodes to three rows, which a prepared query refuses only once
+    // they are decoded.
+    let err = service
       .do_put_inner(
         futures::stream::iter(messages.into_iter().map(Ok)).boxed(),
         &InterceptContext::default(),
       )
       .await
-      .unwrap();
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("one parameter row"), "{err}");
   }
 
   #[test]
@@ -6628,7 +6632,7 @@ mod tests {
     use arrow_flight::sql::ProstMessageExt;
 
     let (service, admin, bob, _) = service_with_principals(HandleLimits::default()).await;
-    let statement = prepare(&service, "SELECT 1 AS p", &admin).await.unwrap();
+    let statement = prepare(&service, "SELECT ? AS p", &admin).await.unwrap();
 
     // Closing another principal's statement succeeds and changes nothing.
     run_action(
@@ -6773,29 +6777,33 @@ mod tests {
       .unwrap();
     assert!(do_get_prepared(&service, &query, &bob).await.unwrap() > 0);
 
-    // DoPut(CommandPreparedStatementUpdate) is refused, with and without
-    // bound parameters.
+    // DoPut(CommandPreparedStatementUpdate) without its parameter is refused
+    // before it runs; with the binding a bind returned, the interceptor refuses it.
     let delete = prepare(&service, "DELETE FROM test.\"table\" WHERE id = ?", &bob)
       .await
       .unwrap();
-    let update = || -> bytes::Bytes {
+    let update = |handle: &bytes::Bytes| -> bytes::Bytes {
       CommandPreparedStatementUpdate {
-        prepared_statement_handle: delete.clone(),
+        prepared_statement_handle: handle.clone(),
       }
       .as_any()
       .encode_to_vec()
       .into()
     };
     let err = service
-      .do_put_cmd(update(), &caller("bob"))
+      .do_put_cmd(update(&delete), &caller("bob"))
       .await
       .unwrap_err();
-    assert!(err.message().contains("delete refused"), "{err}");
-    bind_parameter(&service, &delete, &caller("bob"))
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    let bound = bind_parameter(&service, &delete, &caller("bob"))
       .await
       .unwrap();
+    let binding = DoPutPreparedStatementResult::decode(bound.app_metadata.as_ref())
+      .unwrap()
+      .prepared_statement_handle
+      .unwrap();
     let err = service
-      .do_put_cmd(update(), &caller("bob"))
+      .do_put_cmd(update(&binding), &caller("bob"))
       .await
       .unwrap_err();
     assert!(err.message().contains("delete refused"), "{err}");
@@ -6803,7 +6811,7 @@ mod tests {
     // Every prepared path saw the authenticated caller.
     assert_eq!(
       recorder.seen.lock().unwrap().clone(),
-      vec![caller("bob"); 5]
+      vec![caller("bob"); 4]
     );
   }
 
