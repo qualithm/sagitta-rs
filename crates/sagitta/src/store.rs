@@ -8,7 +8,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use crate::interceptor::InterceptContext;
 use crate::{DataPath, Error, Result};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
@@ -622,8 +622,14 @@ pub fn project_stream(
 }
 
 /// `batch` in `schema`'s columns, matched by name: each column cast to the
-/// dataset type, refusing an overflow or any lossy cast, and a nullable column
-/// the batch lacks filled with nulls.
+/// dataset type, and a nullable column the batch lacks filled with nulls.
+///
+/// A cast must keep every value. A type pair that always does (string to
+/// string, integer widening, smaller numbers to a wider float, a `Null`
+/// column) casts outright, and a string column is parsed. Any other pair is
+/// kept only when every value casts back to itself, so `1.5` for an integer
+/// column, an overflowing integer, or a precision-losing float is refused
+/// while `2.0` for an integer column is stored as `2`.
 ///
 /// Every framework write path calls this before `put`, `append_batches` or
 /// `ingest`, so a stored batch always reads back with the dataset schema.
@@ -631,8 +637,8 @@ pub fn project_stream(
 /// # Errors
 ///
 /// Returns [`Error::InvalidRequest`] for a column the schema lacks, a missing
-/// non-nullable column, a value that does not cast, or a null in a
-/// non-nullable column.
+/// non-nullable column, a value that does not cast or would lose data, or a
+/// null in a non-nullable column.
 pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
   let source = batch.schema();
   if let Some(unknown) = source
@@ -645,10 +651,6 @@ pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
       unknown.name()
     )));
   }
-  let options = CastOptions {
-    safe: false,
-    ..CastOptions::default()
-  };
   let columns = schema
     .fields()
     .iter()
@@ -662,7 +664,7 @@ pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
           field.name()
         )));
       };
-      let column: ArrayRef = cast_with_options(batch.column(index), field.data_type(), &options)
+      let column = conform_column(batch.column(index), field.data_type())
         .map_err(|e| Error::InvalidRequest(format!("column {}: {e}", field.name())))?;
       if !field.is_nullable() && column.null_count() > 0 {
         return Err(Error::InvalidRequest(format!(
@@ -676,6 +678,61 @@ pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
   let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
   RecordBatch::try_new_with_options(schema.clone(), columns, &options)
     .map_err(|e| Error::InvalidRequest(e.to_string()))
+}
+
+/// `column` cast to `to`, refusing a value that does not fit or would lose
+/// data.
+fn conform_column(column: &ArrayRef, to: &DataType) -> std::result::Result<ArrayRef, String> {
+  let from = column.data_type();
+  if from == to {
+    return Ok(column.clone());
+  }
+  let options = CastOptions {
+    safe: false,
+    ..CastOptions::default()
+  };
+  let cast = cast_with_options(column, to, &options).map_err(|e| e.to_string())?;
+  if lossless_cast(from, to) || is_string(from) {
+    return Ok(cast);
+  }
+  let lossy = || format!("cannot cast {from} to {to} without losing data");
+  let back = cast_with_options(&cast, from, &options).map_err(|_| lossy())?;
+  if back.as_ref() != column.as_ref() {
+    return Err(lossy());
+  }
+  Ok(cast)
+}
+
+fn is_string(t: &DataType) -> bool {
+  matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+/// Whether casting `from` to `to` keeps every value of any column, given that
+/// an integer cast refuses a value that overflows.
+fn lossless_cast(from: &DataType, to: &DataType) -> bool {
+  match (from, to) {
+    (from, to) if from == to => true,
+    (DataType::Null, _) => true,
+    (DataType::Dictionary(_, values), to) => is_string(values) && is_string(to),
+    (from, to) if is_string(from) && is_string(to) => true,
+    (from, to) if from.is_integer() && to.is_integer() => true,
+    (
+      DataType::Int8
+      | DataType::Int16
+      | DataType::Int32
+      | DataType::UInt8
+      | DataType::UInt16
+      | DataType::UInt32
+      | DataType::Float16
+      | DataType::Float32,
+      DataType::Float64,
+    )
+    | (
+      DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16 | DataType::Float16,
+      DataType::Float32,
+    ) => true,
+    _ => false,
+  }
 }
 
 /// Per-table write locks for the whole process, by table path. An entry
@@ -710,7 +767,7 @@ mod tests {
 
   use super::*;
   use crate::MemoryStore;
-  use arrow_array::Int64Array;
+  use arrow_array::{Float64Array, Int64Array};
   use arrow_schema::{DataType, Field, Schema};
 
   fn test_path() -> DataPath {
@@ -948,21 +1005,183 @@ mod tests {
   #[test]
   fn test_conform_batch_refuses_what_does_not_fit() {
     let notes: ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["a"]));
+    let fraction: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
     let cases = [
-      batch_of(vec![("note", notes)]),
-      batch_of(vec![
-        ("id", int64(vec![Some(1)])),
-        ("extra", int64(vec![Some(1)])),
-      ]),
-      batch_of(vec![("id", int64(vec![Some(i64::MAX)]))]),
-      batch_of(vec![("id", int64(vec![None]))]),
+      (
+        batch_of(vec![("note", notes)]),
+        "missing non-nullable column id",
+      ),
+      (
+        batch_of(vec![
+          ("id", int64(vec![Some(1)])),
+          ("extra", int64(vec![Some(1)])),
+        ]),
+        "column extra is not in the dataset schema",
+      ),
+      (
+        batch_of(vec![("id", int64(vec![None]))]),
+        "column id is non-nullable but has nulls",
+      ),
+      (
+        batch_of(vec![("id", fraction)]),
+        "column id: cannot cast Float64 to Int32 without losing data",
+      ),
     ];
-    for batch in cases {
+    for (batch, message) in cases {
       let result = conform_batch(&batch, &conform_target());
       assert!(
-        matches!(result, Err(Error::InvalidRequest(_))),
+        matches!(&result, Err(Error::InvalidRequest(m)) if m == message),
         "{batch:?}: {result:?}"
       );
+    }
+
+    // An integer that overflows the column type fails the value cast.
+    let batch = batch_of(vec![("id", int64(vec![Some(i64::MAX)]))]);
+    let result = conform_batch(&batch, &conform_target());
+    assert!(
+      matches!(
+        &result,
+        Err(Error::InvalidRequest(m))
+          if m.starts_with("column id: ") && m.contains(&i64::MAX.to_string())
+      ),
+      "{result:?}"
+    );
+  }
+
+  #[test]
+  fn test_conform_batch_checks_values_of_a_cast_that_may_lose_data() {
+    let target = Arc::new(Schema::new(vec![
+      Field::new("i", DataType::Int64, true),
+      Field::new("f", DataType::Float32, true),
+      Field::new("d", DataType::Float64, true),
+    ]));
+    let floats = |v: f64| Arc::new(Float64Array::from(vec![v])) as ArrayRef;
+
+    // Whole floats and exactly representable integers are kept.
+    let batch = batch_of(vec![
+      ("i", floats(2.0)),
+      ("f", floats(0.5)),
+      ("d", int64(vec![Some(100)])),
+    ]);
+    let conformed = conform_batch(&batch, &target).unwrap();
+    assert_eq!(
+      conformed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0),
+      2
+    );
+    assert_eq!(
+      conformed
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0)
+        .to_bits(),
+      100.0_f64.to_bits()
+    );
+
+    let cases = [
+      (
+        batch_of(vec![("i", floats(1.5))]),
+        "column i: cannot cast Float64 to Int64 without losing data",
+      ),
+      (
+        batch_of(vec![("f", floats(0.1))]),
+        "column f: cannot cast Float64 to Float32 without losing data",
+      ),
+      (
+        batch_of(vec![("d", int64(vec![Some((1 << 53) + 1)]))]),
+        "column d: cannot cast Int64 to Float64 without losing data",
+      ),
+    ];
+    for (batch, message) in cases {
+      let result = conform_batch(&batch, &target);
+      assert!(
+        matches!(&result, Err(Error::InvalidRequest(m)) if m == message),
+        "{batch:?}: {result:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_conform_batch_keeps_lossless_casts() {
+    let target = Arc::new(Schema::new(vec![
+      Field::new("wide", DataType::Int64, true),
+      Field::new("float", DataType::Float64, true),
+      Field::new("small", DataType::Float32, true),
+      Field::new("text", DataType::LargeUtf8, true),
+      Field::new("empty", DataType::Int32, true),
+    ]));
+    let batch = batch_of(vec![
+      (
+        "wide",
+        Arc::new(arrow_array::Int16Array::from(vec![-3])) as ArrayRef,
+      ),
+      (
+        "float",
+        Arc::new(arrow_array::Float32Array::from(vec![0.25])) as ArrayRef,
+      ),
+      (
+        "small",
+        Arc::new(arrow_array::UInt8Array::from(vec![200])) as ArrayRef,
+      ),
+      (
+        "text",
+        Arc::new(arrow_array::StringArray::from(vec!["héllo"])) as ArrayRef,
+      ),
+      (
+        "empty",
+        Arc::new(arrow_array::NullArray::new(1)) as ArrayRef,
+      ),
+    ]);
+    let conformed = conform_batch(&batch, &target).unwrap();
+    assert_eq!(conformed.schema(), target);
+    let column = |i: usize| conformed.column(i).as_any();
+    assert_eq!(column(0).downcast_ref::<Int64Array>().unwrap().value(0), -3);
+    assert_eq!(
+      column(1)
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0)
+        .to_bits(),
+      0.25_f64.to_bits()
+    );
+    assert_eq!(
+      column(2)
+        .downcast_ref::<arrow_array::Float32Array>()
+        .unwrap()
+        .value(0)
+        .to_bits(),
+      200.0_f32.to_bits()
+    );
+    assert_eq!(
+      column(3)
+        .downcast_ref::<arrow_array::LargeStringArray>()
+        .unwrap()
+        .value(0),
+      "héllo"
+    );
+    assert_eq!(conformed.column(4).null_count(), 1);
+  }
+
+  #[test]
+  fn test_lossless_cast_refuses_narrowing_floats_and_cross_kind_pairs() {
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    assert!(lossless_cast(&dictionary, &DataType::Utf8));
+    assert!(!lossless_cast(&dictionary, &DataType::Int64));
+    for (from, to) in [
+      (DataType::Float64, DataType::Float32),
+      (DataType::Float32, DataType::Int64),
+      (DataType::Int64, DataType::Float64),
+      (DataType::Int32, DataType::Float32),
+      (DataType::Utf8, DataType::Int64),
+      (DataType::Int64, DataType::Utf8),
+    ] {
+      assert!(!lossless_cast(&from, &to), "{from} -> {to}");
     }
   }
 
@@ -990,7 +1209,29 @@ mod tests {
       .ingest(&test_path(), missing.schema(), vec![missing], Bytes::new())
       .await;
     assert!(
-      matches!(result, Err(Error::InvalidRequest(_))),
+      matches!(&result, Err(Error::InvalidRequest(m)) if m == "missing non-nullable column val"),
+      "{result:?}"
+    );
+
+    // A fraction for an integer column is refused, not truncated.
+    let fractional = batch_of(vec![
+      ("id", Arc::new(Float64Array::from(vec![1.5])) as ArrayRef),
+      ("val", int64(vec![Some(1)])),
+    ]);
+    let result = store
+      .ingest(
+        &test_path(),
+        fractional.schema(),
+        vec![fractional],
+        Bytes::new(),
+      )
+      .await;
+    assert!(
+      matches!(
+        &result,
+        Err(Error::InvalidRequest(m))
+          if m == "column id: cannot cast Float64 to Int64 without losing data"
+      ),
       "{result:?}"
     );
 
