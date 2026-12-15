@@ -28,8 +28,9 @@ pub struct QueryInterception {
 /// embedder can attribute a statement or write to the authenticated caller.
 /// Per-table authorization belongs in [`Store::for_caller`](crate::Store::for_caller):
 /// `ListFlights`, `GetFlightInfo`, `PollFlightInfo`, `GetSchema`, `DoGet` with a
-/// path ticket, `DoExchange` store mode and every SQL update statement read and
-/// write through the store it returns, and `DoPut` with a path descriptor
+/// path ticket, `DoExchange` store mode, `GetTables`, `GetDbSchemas` and every
+/// SQL statement the engine plans (queries, updates and prepared statements)
+/// read and write through the store it returns, and `DoPut` with a path descriptor
 /// through `ingest_with_context`. An interceptor sees only the statement text.
 /// The struct is `#[non_exhaustive]`: construct it with
 /// [`InterceptContext::default`] and set the fields you need, so new fields can

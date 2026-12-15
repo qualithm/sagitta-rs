@@ -35,26 +35,66 @@ impl StoreCatalog {
   /// - `["catalog", "schema", "table"]` → `catalog.schema.table`
   ///
   /// A path of four or more segments has no SQL table and is left out.
+  /// A store that fails to list its tables or schemas yields a catalog
+  /// missing them; [`Self::try_new`] returns the error instead.
   pub async fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
+    let datasets = store.list(None).await.unwrap_or_default();
+    let explicit_schemas = store.list_schemas().await.unwrap_or_default();
+    Self::from_listings(
+      store,
+      catalog_name,
+      default_schema,
+      datasets,
+      explicit_schemas,
+    )
+  }
+
+  /// Like [`Self::new`], but returns the store's error when it fails to list
+  /// its tables or schemas.
+  ///
+  /// # Errors
+  ///
+  /// Returns the error [`Store::list`] or [`Store::list_schemas`] returns.
+  pub async fn try_new(
+    store: Arc<dyn Store>,
+    catalog_name: &str,
+    default_schema: &str,
+  ) -> crate::Result<Self> {
+    let datasets = store.list(None).await?;
+    let explicit_schemas = store.list_schemas().await?;
+    Ok(Self::from_listings(
+      store,
+      catalog_name,
+      default_schema,
+      datasets,
+      explicit_schemas,
+    ))
+  }
+
+  fn from_listings(
+    store: Arc<dyn Store>,
+    catalog_name: &str,
+    default_schema: &str,
+    datasets: Vec<crate::Dataset>,
+    explicit_schemas: Vec<String>,
+  ) -> Self {
     let mut catalog_schemas: HashMap<String, HashMap<String, Vec<(String, DataPath)>>> =
       HashMap::new();
 
     // Group tables by catalog and schema
-    if let Ok(datasets) = store.list(None).await {
-      for dataset in datasets {
-        let Some((cat, schema, table)) =
-          Self::path_to_catalog_schema_table(&dataset.path, catalog_name, default_schema)
-        else {
-          continue;
-        };
+    for dataset in datasets {
+      let Some((cat, schema, table)) =
+        Self::path_to_catalog_schema_table(&dataset.path, catalog_name, default_schema)
+      else {
+        continue;
+      };
 
-        catalog_schemas
-          .entry(cat)
-          .or_default()
-          .entry(schema)
-          .or_default()
-          .push((table, dataset.path));
-      }
+      catalog_schemas
+        .entry(cat)
+        .or_default()
+        .entry(schema)
+        .or_default()
+        .push((table, dataset.path));
     }
 
     // Build schema providers for the default catalog
@@ -85,11 +125,9 @@ impl StoreCatalog {
       .or_insert_with(|| empty_schema(default_schema));
 
     // Include explicitly created schemas from the store
-    if let Ok(explicit_schemas) = store.list_schemas().await {
-      for schema_name in explicit_schemas {
-        let provider = empty_schema(&schema_name);
-        schemas.entry(schema_name).or_insert(provider);
-      }
+    for schema_name in explicit_schemas {
+      let provider = empty_schema(&schema_name);
+      schemas.entry(schema_name).or_insert(provider);
     }
 
     Self {
