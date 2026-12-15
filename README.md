@@ -108,7 +108,9 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[logging]`  | `level`                                 | `info`          | Log level (trace/debug/info/warn/error)                                            |
 | `[logging]`  | `format`                                | `pretty`        | Log format (`pretty` or `json`)                                                    |
 | `[server]`   | `shutdown_timeout_secs`                 | `30`            | Graceful shutdown timeout                                                          |
-| `[server]`   | `tcp_keepalive_secs`                    | `60`            | TCP keepalive interval (0 to disable)                                              |
+| `[server]`   | `tcp_keepalive_secs`                    | `60`            | Idle seconds before TCP keepalive probes start (0 to disable)                      |
+| `[server]`   | `http2_keepalive_interval_secs`         | `30`            | Seconds between HTTP/2 PINGs to each client (0 to disable)                         |
+| `[server]`   | `http2_keepalive_timeout_secs`          | `10`            | Seconds to wait for a PING answer before closing the connection                    |
 | `[server]`   | `max_connections`                       | `0`             | Max concurrent connections (0 = unlimited); under TLS, counted from accept         |
 | `[server]`   | `max_connection_age_secs`               | `300`           | Seconds before GOAWAY makes a client reconnect (0 to disable)                      |
 | `[server]`   | `max_decompressed_message_bytes`        | `268435456`     | Most one compressed Arrow IPC message may decompress to                            |
