@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::{InMemoryUserStore, UserStore};
+use crate::{InMemoryUserStore, InterceptionLimits, UserStore};
 use crate::{MemoryStore, Store};
 use arrow_flight::flight_service_server::FlightServiceServer;
 use futures::stream::FuturesUnordered;
@@ -188,6 +188,7 @@ pub struct Sagitta {
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
   anonymous_handshake: bool,
+  interception_limits: InterceptionLimits,
 }
 
 impl Sagitta {
@@ -202,6 +203,7 @@ impl Sagitta {
       interceptor: None,
       session_extension: None,
       anonymous_handshake: false,
+      interception_limits: InterceptionLimits::default(),
     }
   }
 
@@ -248,6 +250,13 @@ impl Sagitta {
   /// [`SessionContext`](datafusion::prelude::SessionContext).
   pub fn session_extension(mut self, extension: SharedSessionExtension) -> Self {
     self.session_extension = Some(extension);
+    self
+  }
+
+  /// Set the limits on interceptor results held between `GetFlightInfo` and `DoGet`.
+  /// See [`InterceptionLimits`].
+  pub fn interception_limits(mut self, limits: InterceptionLimits) -> Self {
+    self.interception_limits = limits;
     self
   }
 
@@ -365,6 +374,7 @@ impl Sagitta {
       .build()
       .await
       .with_handle_limits(config.sessions.handle_limits())
+      .with_interception_limits(self.interception_limits)
       .with_anonymous_handshake(self.anonymous_handshake)
       .with_max_concurrent_authentications(config.server.max_concurrent_authentications)
       .with_demo_rpcs(config.enable_demo_rpcs);
@@ -1111,6 +1121,21 @@ mod tests {
 
     let sagitta = Sagitta::builder().interceptor(Arc::new(NoopInterceptor));
     assert!(sagitta.interceptor.is_some());
+  }
+
+  #[test]
+  fn test_builder_sets_interception_limits() {
+    assert_eq!(
+      Sagitta::builder().interception_limits,
+      InterceptionLimits::default()
+    );
+    let limits = InterceptionLimits {
+      held_ttl: Duration::from_secs(5),
+      max_held: 3,
+      max_held_bytes: 1024,
+    };
+    let sagitta = Sagitta::builder().interception_limits(limits);
+    assert_eq!(sagitta.interception_limits, limits);
   }
 
   #[test]

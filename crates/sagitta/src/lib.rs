@@ -47,6 +47,10 @@ pub use sql::{
   DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL, HandleLimits,
   SqlError, SqlResult, read_only_sql_options, restricted_session_state,
 };
+pub use statement_cache::{
+  DEFAULT_INTERCEPTION_HELD_TTL, DEFAULT_INTERCEPTION_MAX_HELD,
+  DEFAULT_INTERCEPTION_MAX_HELD_BYTES, InterceptionLimits,
+};
 pub use store::{Dataset, ScanRequest, Store, conform_batch, project_stream, store_for_caller};
 /// The DER certificate type [`UserStore::user_for_certificate`] takes, re-exported so
 /// implementors need no matching `tonic` dependency.

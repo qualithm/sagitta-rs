@@ -32,7 +32,6 @@ use datafusion::logical_expr::{
   CreateCatalogSchema, CreateView, DdlStatement, DmlStatement, DropCatalogSchema, DropTable,
   DropView, LogicalPlan, WriteOp,
 };
-use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
@@ -49,7 +48,7 @@ use crate::catalog::StoreCatalog;
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
-use crate::statement_cache::StatementCache;
+use crate::statement_cache::{InterceptionLimits, StatementCache, StatementCacheLimits};
 use crate::statement_log::{statement_fingerprint, statement_kind};
 
 mod params;
@@ -680,6 +679,22 @@ impl SqlEngine {
     self.interceptor = Some(interceptor);
   }
 
+  /// Set the limits on interceptor results held between `GetFlightInfo` and
+  /// `DoGet`. Forgets every statement awaiting its `DoGet`, so set them before
+  /// serving.
+  pub fn set_interception_limits(&mut self, limits: InterceptionLimits) {
+    self.statements = StatementCache::new(StatementCacheLimits {
+      interception: limits,
+      ..StatementCacheLimits::default()
+    });
+  }
+
+  /// The limits on held interceptor results.
+  #[cfg(test)]
+  pub(crate) fn interception_limits(&self) -> InterceptionLimits {
+    self.statements.interception_limits()
+  }
+
   /// Set the per-principal limits on open prepared statements.
   pub fn set_handle_limits(&mut self, limits: HandleLimits) {
     *self.handles.limits.write().unwrap() = limits;
@@ -849,13 +864,14 @@ impl SqlEngine {
       statement_fingerprint, "statement_query_started"
     );
 
-    // A registered interceptor may claim the query. It produces the whole
-    // result now, so hold it for this caller's DoGet rather than running the
-    // query again; a result too large to hold is produced again at DoGet.
+    // A registered interceptor may claim the query. Hold its result for this
+    // caller's DoGet rather than running the query again: built rows when they
+    // fit the interception limits, or a stream unpolled until DoGet.
     if let Some(interceptor) = &self.interceptor
       && let Some(interception) = interceptor.intercept_query_with_context(ctx, query).await?
     {
-      let schema = interception.schema.clone();
+      let schema = interception.schema();
+      let total_records = interception.total_records();
       let handle = self.statements.insert(ctx, query, Some(interception))?;
       info!(
         statement_kind,
@@ -866,7 +882,7 @@ impl SqlEngine {
       return Ok(QueryResult {
         handle,
         schema,
-        total_records: -1,
+        total_records,
       });
     }
 
@@ -958,16 +974,15 @@ impl SqlEngine {
       None => self.intercept_query(ctx, &query).await?,
     };
     if let Some(interception) = interception {
-      let QueryInterception { schema, batches } = interception;
-      let stream = MemoryStream::try_new(batches, schema.clone(), None)
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+      let schema = interception.schema();
+      let stream = opened(interception.into_stream()?).await?;
       info!(
         statement_kind,
         statement_fingerprint,
         duration_ms = started.elapsed().as_millis(),
         "query_data_intercepted"
       );
-      return Ok((schema, QueryDataStream::new(Box::pin(stream))));
+      return Ok((schema, QueryDataStream::new(stream)));
     }
 
     // Execute the query using DataFusion
@@ -1943,7 +1958,7 @@ impl SqlEngine {
           } else {
             None
           };
-          (interception.schema, plan)
+          (interception.schema(), plan)
         }
         None => {
           let df = self.plan_client_query(ctx, query).await?;
@@ -2183,7 +2198,8 @@ impl SqlEngine {
       .intercept_prepared_query(ctx, &prepared.query, &prepared.params)
       .await?
     {
-      let schema = interception.schema.clone();
+      let schema = interception.schema();
+      let total_records = interception.total_records();
       // A full cache only means DoGet produces the result again.
       let held = self
         .statements
@@ -2205,7 +2221,7 @@ impl SqlEngine {
       return Ok(QueryResult {
         handle,
         schema,
-        total_records: -1,
+        total_records,
       });
     }
 
@@ -2298,14 +2314,13 @@ impl SqlEngine {
       }
     };
     if let Some(interception) = interception {
-      let QueryInterception { schema, batches } = interception;
-      let stream = MemoryStream::try_new(batches, schema.clone(), None)
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+      let schema = interception.schema();
+      let stream = opened(interception.into_stream()?).await?;
       info!(
           handle = %String::from_utf8_lossy(handle),
           "prepared_statement_data_intercepted"
       );
-      return Ok((schema, QueryDataStream::new(Box::pin(stream))));
+      return Ok((schema, QueryDataStream::new(stream)));
     }
 
     let df = self
@@ -2627,7 +2642,6 @@ mod tests {
   use super::*;
   use crate::MemoryStore;
   use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
-  use crate::statement_cache::StatementCacheLimits;
   use arrow_array::{Int64Array, RecordBatch};
   use arrow_flight::sql::CommandStatementQuery;
   use arrow_schema::{DataType, Field, Schema};
@@ -2931,7 +2945,7 @@ mod tests {
           vec![Arc::new(Int64Array::from(vec![42, 43]))],
         )
         .unwrap();
-        return Ok(Some(QueryInterception {
+        return Ok(Some(QueryInterception::Batches {
           schema,
           batches: vec![batch],
         }));
@@ -3064,7 +3078,8 @@ mod tests {
     };
 
     let result = engine.execute_statement_query(&cmd).await.unwrap();
-    assert_eq!(result.total_records, -1);
+    // The interceptor built the rows, so their count is known.
+    assert_eq!(result.total_records, 2);
     assert_eq!(result.schema.fields().len(), 1);
     assert_eq!(result.schema.field(0).name(), "n");
   }
@@ -3141,11 +3156,164 @@ mod tests {
         vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
       )
       .unwrap();
-      Ok(Some(QueryInterception {
+      Ok(Some(QueryInterception::Batches {
         schema,
         batches: vec![batch],
       }))
     }
+  }
+
+  /// Interceptor that claims every query with a lazy stream of two batches,
+  /// the second held back until `release` fires. Counts its calls and the
+  /// batches its streams produce.
+  #[derive(Default)]
+  struct StreamingInterceptor {
+    calls: std::sync::atomic::AtomicUsize,
+    pulled: Arc<std::sync::atomic::AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+  }
+
+  impl StreamingInterceptor {
+    fn calls(&self) -> usize {
+      self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn pulled(&self) -> usize {
+      self.pulled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl crate::interceptor::StatementInterceptor for StreamingInterceptor {
+    async fn intercept_update(&self, _sql: &str) -> SqlResult<Option<i64>> {
+      Ok(None)
+    }
+
+    async fn intercept_query(&self, _sql: &str) -> SqlResult<Option<QueryInterception>> {
+      self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      let schema = MarkerInterceptor::intercepted_schema();
+      let (pulled, release, batch_schema) =
+        (self.pulled.clone(), self.release.clone(), schema.clone());
+      let batches = futures::stream::unfold(0_i64, move |n| {
+        let (pulled, release, schema) = (pulled.clone(), release.clone(), batch_schema.clone());
+        async move {
+          if n == 2 {
+            return None;
+          }
+          if n == 1 {
+            release.notified().await;
+          }
+          pulled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+          let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![n; 1000]))]).unwrap();
+          Some((Ok::<_, datafusion::error::DataFusionError>(batch), n + 1))
+        }
+      });
+      Ok(Some(QueryInterception::Stream(Box::pin(
+        RecordBatchStreamAdapter::new(schema, batches),
+      ))))
+    }
+  }
+
+  #[tokio::test]
+  async fn test_streaming_interception_runs_once_and_streams_at_do_get() {
+    use futures::{StreamExt, TryStreamExt};
+
+    let mut engine = create_test_engine().await;
+    let interceptor = Arc::new(StreamingInterceptor::default());
+    engine.set_interceptor(interceptor.clone());
+    // A byte limit below one batch: a stream holds no rows, so it is still held.
+    engine.set_interception_limits(InterceptionLimits {
+      max_held_bytes: 1,
+      ..InterceptionLimits::default()
+    });
+    let alice = as_user("alice");
+
+    let cmd = CommandStatementQuery {
+      query: "SELECT * FROM big".to_string(),
+      transaction_id: None,
+    };
+    let result = engine
+      .execute_statement_query_with_context(&cmd, &alice)
+      .await
+      .unwrap();
+    assert_eq!(result.total_records, -1);
+    assert_eq!(result.schema, MarkerInterceptor::intercepted_schema());
+    assert_eq!(interceptor.pulled(), 0, "GetFlightInfo pulled a batch");
+
+    let ticket = TicketStatementQuery {
+      statement_handle: result.handle,
+    };
+    let (_, mut stream) = engine
+      .get_statement_query_data_stream_with_context(&ticket, &alice)
+      .await
+      .unwrap();
+    // The first batch arrives while the second is still held back.
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.num_rows(), 1000);
+    assert_eq!(interceptor.pulled(), 1);
+
+    interceptor.release.notify_one();
+    let rest: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(interceptor.pulled(), 2);
+    assert_eq!(interceptor.calls(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_interception_limits_decide_what_is_held() {
+    let defaults = InterceptionLimits::default();
+    for (limits, executions) in [
+      (defaults, 1),
+      (
+        InterceptionLimits {
+          held_ttl: Duration::ZERO,
+          ..defaults
+        },
+        2,
+      ),
+      (
+        InterceptionLimits {
+          max_held: 0,
+          ..defaults
+        },
+        2,
+      ),
+      (
+        InterceptionLimits {
+          max_held_bytes: 0,
+          ..defaults
+        },
+        2,
+      ),
+    ] {
+      let mut engine = create_test_engine().await;
+      let interceptor = Arc::new(CountingInterceptor::default());
+      engine.set_interceptor(interceptor.clone());
+      engine.set_interception_limits(limits);
+      let alice = as_user("alice");
+      let sql = "LATEST readings";
+      assert_eq!(
+        info_then_get(&engine, sql, &alice, &alice).await.unwrap(),
+        3
+      );
+      assert_eq!(interceptor.executions_of(sql), executions, "{limits:?}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_batch_interception_reports_its_row_count() {
+    let mut engine = create_test_engine().await;
+    engine.set_interceptor(Arc::new(CountingInterceptor::default()));
+    let cmd = CommandStatementQuery {
+      query: "LATEST readings".to_string(),
+      transaction_id: None,
+    };
+    let result = engine
+      .execute_statement_query_with_context(&cmd, &as_user("alice"))
+      .await
+      .unwrap();
+    assert_eq!(result.total_records, 3);
   }
 
   /// Parse a handle as its prefix and 128-bit random part.
@@ -3504,9 +3672,9 @@ mod tests {
     let interceptor = Arc::new(CountingInterceptor::default());
     engine.set_interceptor(interceptor.clone());
     // A cache that holds nothing: DoGet must produce the result itself.
-    engine.statements = StatementCache::new(StatementCacheLimits {
+    engine.set_interception_limits(InterceptionLimits {
       max_held_bytes: 0,
-      ..StatementCacheLimits::default()
+      ..InterceptionLimits::default()
     });
     let sql = "LATEST readings";
 
@@ -3607,7 +3775,7 @@ mod tests {
         return Ok(None);
       }
       let batch = Self::filtered();
-      Ok(Some(QueryInterception {
+      Ok(Some(QueryInterception::Batches {
         schema: batch.schema(),
         batches: vec![batch],
       }))
