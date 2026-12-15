@@ -433,12 +433,21 @@ impl Admission {
 /// The message a shed call fails with.
 const SHED_MESSAGE: &str = "too many active requests on this connection";
 
-/// `service` as the Flight gRPC service, under `server`'s per-connection request limit.
+/// `service` as the Flight gRPC service, under `server`'s message size limits and per-connection
+/// request limit.
 fn flight_service(
   service: SagittaService,
   server: &ServerConfig,
 ) -> Admitted<FlightServiceServer<SagittaService>> {
-  Admitted::new(FlightServiceServer::new(service), Admission::new(server))
+  let bytes = |limit: u64| usize::try_from(limit).unwrap_or(usize::MAX);
+  let encoding = match server.max_encoding_message_size_bytes {
+    0 => usize::MAX,
+    limit => bytes(limit),
+  };
+  let service = FlightServiceServer::new(service)
+    .max_decoding_message_size(bytes(server.max_decoding_message_size_bytes))
+    .max_encoding_message_size(encoding);
+  Admitted::new(service, Admission::new(server))
 }
 
 /// A service that admits at most `concurrency_limit_per_connection` calls per connection whose
@@ -1301,6 +1310,152 @@ mod tests {
       }
       Err(status) => status.code(),
     }
+  }
+
+  /// Serve `server`'s transport on an ephemeral port; returns a client and a token for it.
+  async fn serve_authorized(
+    server: &ServerConfig,
+  ) -> (
+    arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+    AuthToken,
+  ) {
+    let password = crate::auth::random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let users = Arc::new(users);
+    let token = users.create_token(&users.authenticate("admin", &password).unwrap());
+    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+      .user_store(users)
+      .build()
+      .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = transport(server).add_service(flight_service(service, server));
+    tokio::spawn(
+      router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    (flight_client(addr).await, token)
+  }
+
+  /// DoPut one record batch whose single FlightData message carries `bytes` bytes of data to a
+  /// server with `server`'s limits.
+  async fn put_one_message(server: &ServerConfig, bytes: usize) -> Result<(), tonic::Status> {
+    use arrow_flight::FlightDescriptor;
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::TryStreamExt;
+
+    let (mut client, token) = serve_authorized(server).await;
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Binary, false)]));
+    let value = vec![7u8; bytes];
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::BinaryArray::from_vec(vec![
+        value.as_slice(),
+      ]))],
+    )
+    .unwrap();
+    let data: Vec<_> = FlightDataEncoderBuilder::new()
+      .with_max_flight_data_size(usize::MAX)
+      .with_schema(schema)
+      .with_flight_descriptor(Some(FlightDescriptor::new_path(vec![
+        "limits".to_string(),
+        "t".to_string(),
+      ])))
+      .build(futures::stream::once(async move { Ok(batch) }))
+      .try_collect()
+      .await
+      .unwrap();
+    let mut request = tonic::Request::new(futures::stream::iter(data));
+    request
+      .metadata_mut()
+      .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let mut response = client.do_put(request).await?.into_inner();
+    while response.message().await?.is_some() {}
+    Ok(())
+  }
+
+  /// A DoPut message over tonic's default 4 MiB limit is accepted under a raised decoding limit.
+  #[tokio::test]
+  async fn test_message_under_a_raised_decoding_limit_is_accepted() {
+    let server = ServerConfig {
+      max_decoding_message_size_bytes: 16 * 1024 * 1024,
+      ..ServerConfig::default()
+    };
+    put_one_message(&server, 5 * 1024 * 1024).await.unwrap();
+  }
+
+  /// A DoPut message over the decoding limit fails with RESOURCE_EXHAUSTED naming the limit.
+  #[tokio::test]
+  async fn test_message_over_the_decoding_limit_is_resource_exhausted() {
+    let server = ServerConfig {
+      max_decoding_message_size_bytes: 1024 * 1024,
+      ..ServerConfig::default()
+    };
+    let status = put_one_message(&server, 2 * 1024 * 1024).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    assert!(status.message().contains("1048576"), "{status}");
+  }
+
+  /// An over-limit first DoExchange message fails with RESOURCE_EXHAUSTED naming the limit.
+  #[tokio::test]
+  async fn test_exchange_message_over_the_decoding_limit_is_resource_exhausted() {
+    let server = ServerConfig {
+      max_decoding_message_size_bytes: 1024 * 1024,
+      ..ServerConfig::default()
+    };
+    let (mut client, token) = serve_authorized(&server).await;
+    let first = arrow_flight::FlightData {
+      flight_descriptor: Some(arrow_flight::FlightDescriptor::new_path(vec![
+        "limits".to_string(),
+      ])),
+      data_body: bytes::Bytes::from(vec![7u8; 2 * 1024 * 1024]),
+      ..arrow_flight::FlightData::default()
+    };
+    let mut request = tonic::Request::new(futures::stream::iter([first]));
+    request
+      .metadata_mut()
+      .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let status = match client.do_exchange(request).await {
+      Ok(response) => {
+        let mut stream = response.into_inner();
+        loop {
+          match stream.message().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the exchange succeeded"),
+            Err(status) => break status,
+          }
+        }
+      }
+      Err(status) => status,
+    };
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    assert!(status.message().contains("1048576"), "{status}");
+  }
+
+  /// A response message over the encoding limit fails the call; with no limit it is sent.
+  #[tokio::test]
+  async fn test_response_over_the_encoding_limit_fails() {
+    async fn list_actions(server: &ServerConfig) -> Result<usize, tonic::Status> {
+      let (mut client, token) = serve_authorized(server).await;
+      let mut request = tonic::Request::new(arrow_flight::Empty {});
+      request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+      let mut stream = client.list_actions(request).await?.into_inner();
+      let mut count = 0;
+      while stream.message().await?.is_some() {
+        count += 1;
+      }
+      Ok(count)
+    }
+
+    assert!(list_actions(&ServerConfig::default()).await.unwrap() > 0);
+    let server = ServerConfig {
+      max_encoding_message_size_bytes: 8,
+      ..ServerConfig::default()
+    };
+    assert!(list_actions(&server).await.is_err());
   }
 
   /// Over one connection, a call past the per-connection request limit fails at once with
