@@ -183,10 +183,12 @@ returns.
 
 ### Per-caller stores
 
-`Store::for_caller` returns the store a caller reads through. Path RPCs and the Flight SQL metadata
-commands use it, so a store that lists only the caller's tables hides the rest from `ListFlights`,
-`GetTables` and `GetDbSchemas`, and a store that refuses a table refuses its `GetSchema`. The
-default returns the shared store.
+`Store::for_caller` returns the store a caller reads through. Path RPCs, SQL update statements and
+the Flight SQL `GetTables` and `GetDbSchemas` commands use it, so a store that lists only the
+caller's tables hides the rest from `ListFlights` and `GetTables`, and a store that refuses a table
+refuses its `GetSchema`. `GetDbSchemas` also lists every schema `Store::list_schemas` returns, so
+filter that too to hide explicitly created schemas. SQL queries do not use it yet. The default
+returns the shared store.
 
 ### Error Handling
 
