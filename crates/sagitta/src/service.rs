@@ -16,8 +16,8 @@ use arrow_flight::{
   flight_service_server::FlightService as FlightServiceTrait,
   sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, Any, Command,
-    CommandPreparedStatementQuery, DoPutPreparedStatementResult, DoPutUpdateResult,
-    TicketStatementQuery,
+    CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
+    DoPutUpdateResult, TicketStatementQuery,
   },
 };
 use arrow_ipc::writer::IpcWriteOptions;
@@ -1155,6 +1155,12 @@ impl SagittaService {
           .do_put_prepared_statement_parameters(prepared_cmd, first, stream, ctx)
           .await
       }
+      Command::CommandPreparedStatementUpdate(prepared_cmd) => {
+        require_write(ctx)?;
+        self
+          .do_put_prepared_statement_update(prepared_cmd, first, stream, ctx)
+          .await
+      }
       _ => {
         require_write(ctx)?;
         self.do_put_cmd(cmd, ctx).await
@@ -1180,37 +1186,93 @@ impl SagittaService {
     debug!(handle = %String::from_utf8_lossy(handle), "binding parameters via DoPut");
     self.sql_engine.check_prepared_statement(handle, ctx)?;
 
-    // Check if stream has data (parameter values)
-    // First message may contain schema/data or just the descriptor
-    let has_data = !first.data_header.is_empty() || !first.data_body.is_empty();
+    let batches = self.decode_parameters(first, stream).await?;
 
-    if has_data {
-      // Decode the parameter data from the stream
-      let (_, batches) = self
-        .decode_flight_stream(first, stream, "parameter data")
-        .await?;
-      let batches: Vec<_> = batches.into_iter().map(Arc::new).collect();
+    // Each binding gets its own handle, which the client executes with.
+    let bound = if batches.is_empty() {
+      handle.clone()
+    } else {
+      let batches = batches.into_iter().map(Arc::new).collect();
+      self
+        .sql_engine
+        .bind_parameters_with_context(handle, batches, ctx)?
+    };
 
-      if !batches.is_empty() {
-        // Bind parameters to the prepared statement
-        self
-          .sql_engine
-          .bind_parameters_with_context(handle, batches, ctx)?;
-      }
-    }
-
-    // Return DoPutPreparedStatementResult with the handle
     let result = DoPutPreparedStatementResult {
-      prepared_statement_handle: Some(handle.clone()),
+      prepared_statement_handle: Some(bound.clone()),
     };
     let app_metadata = result.encode_to_vec().into();
 
     info!(
-        handle = %String::from_utf8_lossy(handle),
+        handle = %String::from_utf8_lossy(&bound),
         "parameters bound to prepared statement"
     );
 
     Ok(PutResult { app_metadata })
+  }
+
+  /// Run a prepared update once per parameter row the client streams with
+  /// it, or, with none, with the binding its handle names.
+  #[allow(clippy::result_large_err)]
+  async fn do_put_prepared_statement_update<S>(
+    &self,
+    cmd: CommandPreparedStatementUpdate,
+    first: FlightData,
+    stream: S,
+    ctx: &InterceptContext,
+  ) -> Result<PutResult, Status>
+  where
+    S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
+  {
+    let handle = cmd.prepared_statement_handle.clone();
+    debug!(handle = %String::from_utf8_lossy(&handle), "CommandPreparedStatementUpdate");
+    self.sql_engine.check_prepared_statement(&handle, ctx)?;
+
+    // Decoded in full before anything runs, so a malformed stream writes nothing.
+    let batches = self.decode_parameters(first, stream).await?;
+    let result = self
+      .sql_engine
+      .execute_prepared_statement_update_with_parameters(&cmd, &batches, ctx)
+      .await?;
+
+    let update_result = DoPutUpdateResult {
+      record_count: result.record_count,
+    };
+    info!(
+        handle = %String::from_utf8_lossy(&handle),
+        record_count = result.record_count,
+        "prepared_statement_update_completed"
+    );
+    Ok(PutResult {
+      app_metadata: update_result.encode_to_vec().into(),
+    })
+  }
+
+  /// Decode the parameter batches a prepared-statement `DoPut` carries, if
+  /// any: in the first message with the descriptor, or in the messages after.
+  #[allow(clippy::result_large_err)]
+  async fn decode_parameters<S>(
+    &self,
+    first: FlightData,
+    mut rest: S,
+  ) -> Result<Vec<arrow_array::RecordBatch>, Status>
+  where
+    S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
+  {
+    let first = if !first.data_header.is_empty() || !first.data_body.is_empty() {
+      first
+    } else {
+      match rest.next().await {
+        None => return Ok(Vec::new()),
+        Some(message) => {
+          message.map_err(|e| stream_read_status("failed to read parameter data", &e))?
+        }
+      }
+    };
+    let (_, batches) = self
+      .decode_flight_stream(first, rest, "parameter data")
+      .await?;
+    Ok(batches)
   }
 
   /// Handle Flight SQL commands via CMD descriptor.
@@ -1450,7 +1512,11 @@ impl SagittaService {
       .with_schema(schema)
       .build(stream)
       .map(|result| {
-        result.map_err(|e| crate::error::internal_status(format!("encoding error: {e}")))
+        result.map_err(|e| match e {
+          // A query stream's error already carries the status the caller sees.
+          FlightError::Tonic(status) => *status,
+          other => crate::error::internal_status(format!("encoding error: {other}")),
+        })
       });
 
     Ok(Box::pin(flight_stream))
@@ -4497,6 +4563,247 @@ mod tests {
     );
   }
 
+  /// Prepared inserts over a real Flight SQL client apply every parameter row,
+  /// whether bound first (as arrow-rs does) or streamed with the update (as
+  /// JDBC, ADBC and the JS client do), and interleaved query bindings each
+  /// return their own rows.
+  #[tokio::test]
+  async fn prepared_statements_bind_per_execution_over_a_real_client() {
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use arrow_flight::sql::{CommandPreparedStatementUpdate, ProstMessageExt};
+    use arrow_schema::{DataType, Field, Schema};
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Channel, Server};
+
+    let users = InMemoryUserStore::new();
+    let writer = users
+      .create_token(&User::new("writer", AccessLevel::FullAccess))
+      .as_str()
+      .to_string();
+    let service = SagittaService::with_user_store(
+      Arc::new(crate::MemoryStore::with_test_fixtures()),
+      Arc::new(users),
+    )
+    .await;
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = incoming.local_addr().unwrap();
+    let server = tokio::spawn(
+      Server::builder()
+        .add_service(FlightServiceServer::new(service))
+        .serve_with_incoming(incoming),
+    );
+    let channel = Channel::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel);
+    client.set_token(writer);
+
+    let rows = |ids: &[i64], values: &[i64]| {
+      let schema = Arc::new(Schema::new(vec![
+        Field::new("$1", DataType::Int64, false),
+        Field::new("$2", DataType::Int64, false),
+      ]));
+      RecordBatch::try_new(
+        schema,
+        vec![
+          Arc::new(Int64Array::from(ids.to_vec())),
+          Arc::new(Int64Array::from(values.to_vec())),
+        ],
+      )
+      .unwrap()
+    };
+    let one = |id: i64| {
+      let schema = Arc::new(Schema::new(vec![Field::new("$1", DataType::Int64, false)]));
+      RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![id]))]).unwrap()
+    };
+
+    let mut insert = client
+      .prepare(
+        "INSERT INTO test.integers (id, value) VALUES (?, ?)".to_string(),
+        None,
+      )
+      .await
+      .unwrap();
+    assert_eq!(insert.parameter_schema().unwrap().fields().len(), 2);
+
+    // arrow-rs binds, then runs the update on the handle the bind returned.
+    insert.set_parameters(rows(&[1000], &[1])).unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+    insert.set_parameters(rows(&[1001], &[2])).unwrap();
+    assert_eq!(insert.execute_update().await.unwrap(), 1);
+
+    // Rows streamed with the update itself, across two batches.
+    let create = client
+      .do_action(arrow_flight::Action {
+        r#type: "CreatePreparedStatement".to_string(),
+        body: ActionCreatePreparedStatementRequest {
+          query: "INSERT INTO test.integers (id, value) VALUES (?, ?)".to_string(),
+          transaction_id: None,
+        }
+        .as_any()
+        .encode_to_vec()
+        .into(),
+      })
+      .await
+      .unwrap()
+      .try_collect::<Vec<_>>()
+      .await
+      .unwrap();
+    let created: arrow_flight::sql::ActionCreatePreparedStatementResult =
+      Any::decode(create[0].body.as_ref())
+        .unwrap()
+        .unpack()
+        .unwrap()
+        .unwrap();
+    let cmd = CommandPreparedStatementUpdate {
+      prepared_statement_handle: created.prepared_statement_handle,
+    };
+    let descriptor = FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
+    let flight_data: Vec<FlightData> = FlightDataEncoderBuilder::new()
+      .with_flight_descriptor(Some(descriptor))
+      .build(futures::stream::iter(vec![
+        Ok(rows(&[1002, 1003], &[3, 4])),
+        Ok(rows(&[1004], &[5])),
+      ]))
+      .try_collect()
+      .await
+      .unwrap();
+    let put = client
+      .do_put(futures::stream::iter(flight_data))
+      .await
+      .unwrap()
+      .message()
+      .await
+      .unwrap()
+      .unwrap();
+    let result = DoPutUpdateResult::decode(put.app_metadata.as_ref()).unwrap();
+    assert_eq!(result.record_count, 3);
+
+    // Every row landed with its own values.
+    let mut select = client
+      .prepare(
+        "SELECT id, value FROM test.integers WHERE id >= ? ORDER BY id".to_string(),
+        None,
+      )
+      .await
+      .unwrap();
+    select.set_parameters(one(1000)).unwrap();
+    let info = select.execute().await.unwrap();
+    let batches: Vec<_> = client
+      .do_get(info.endpoint[0].ticket.clone().unwrap())
+      .await
+      .unwrap()
+      .try_collect()
+      .await
+      .unwrap();
+    let pairs: Vec<(i64, i64)> = batches
+      .iter()
+      .flat_map(|batch| {
+        let ids = batch
+          .column(0)
+          .as_any()
+          .downcast_ref::<Int64Array>()
+          .unwrap();
+        let values = batch
+          .column(1)
+          .as_any()
+          .downcast_ref::<Int64Array>()
+          .unwrap();
+        ids
+          .values()
+          .iter()
+          .copied()
+          .zip(values.values().iter().copied())
+          .collect::<Vec<_>>()
+      })
+      .collect();
+    assert_eq!(
+      pairs,
+      vec![(1000, 1), (1001, 2), (1002, 3), (1003, 4), (1004, 5)]
+    );
+
+    // Two bindings executed before either is fetched each return their own rows.
+    let mut by_id = client
+      .prepare(
+        "SELECT id FROM test.integers WHERE id = ?".to_string(),
+        None,
+      )
+      .await
+      .unwrap();
+    by_id.set_parameters(one(1)).unwrap();
+    let first = by_id.execute().await.unwrap();
+    by_id.set_parameters(one(2)).unwrap();
+    let second = by_id.execute().await.unwrap();
+    for (info, expected) in [(second, 2), (first, 1)] {
+      let batches: Vec<_> = client
+        .do_get(info.endpoint[0].ticket.clone().unwrap())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+      let ids = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+      assert_eq!(ids.values().to_vec(), vec![expected]);
+    }
+
+    // Closing with the handle a bind returned closes the statement.
+    by_id.close().await.unwrap();
+    insert.close().await.unwrap();
+
+    server.abort();
+  }
+
+  #[tokio::test]
+  async fn test_prepared_update_refuses_a_malformed_parameter_stream() {
+    use crate::MemoryStore;
+    use arrow_flight::sql::{CommandPreparedStatementUpdate, ProstMessageExt};
+
+    let service = SagittaService::builder(Arc::new(MemoryStore::with_test_fixtures()))
+      .build()
+      .await;
+    let prepared = service
+      .sql_engine
+      .create_prepared_statement(&ActionCreatePreparedStatementRequest {
+        query: "DELETE FROM test.integers WHERE id = ?".to_string(),
+        transaction_id: None,
+      })
+      .await
+      .unwrap();
+    let command = CommandPreparedStatementUpdate {
+      prepared_statement_handle: prepared.handle,
+    };
+    let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+    let err = service
+      .do_put_inner(panicking_stream(descriptor), &InterceptContext::default())
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(
+      err.message().contains("failed to decode parameter data"),
+      "{err}"
+    );
+
+    // Nothing ran: every fixture row is still there.
+    let count = service
+      .sql_engine
+      .session_ctx()
+      .sql("SELECT * FROM test.integers")
+      .await
+      .unwrap()
+      .count()
+      .await
+      .unwrap();
+    assert_eq!(count, 100);
+  }
+
   #[tokio::test]
   async fn test_prepared_statement_parameters_refuse_a_panicking_decode() {
     use crate::MemoryStore;
@@ -4702,13 +5009,17 @@ mod tests {
     };
     messages[0].flight_descriptor =
       Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()));
-    service
+    // The seed decodes to three rows, which a prepared query refuses only once
+    // they are decoded.
+    let err = service
       .do_put_inner(
         futures::stream::iter(messages.into_iter().map(Ok)).boxed(),
         &InterceptContext::default(),
       )
       .await
-      .unwrap();
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("one parameter row"), "{err}");
   }
 
   #[test]
@@ -6325,7 +6636,7 @@ mod tests {
     use arrow_flight::sql::ProstMessageExt;
 
     let (service, admin, bob, _) = service_with_principals(HandleLimits::default()).await;
-    let statement = prepare(&service, "SELECT 1 AS p", &admin).await.unwrap();
+    let statement = prepare(&service, "SELECT ? AS p", &admin).await.unwrap();
 
     // Closing another principal's statement succeeds and changes nothing.
     run_action(
@@ -6470,29 +6781,33 @@ mod tests {
       .unwrap();
     assert!(do_get_prepared(&service, &query, &bob).await.unwrap() > 0);
 
-    // DoPut(CommandPreparedStatementUpdate) is refused, with and without
-    // bound parameters.
+    // DoPut(CommandPreparedStatementUpdate) without its parameter is refused
+    // before it runs; with the binding a bind returned, the interceptor refuses it.
     let delete = prepare(&service, "DELETE FROM test.\"table\" WHERE id = ?", &bob)
       .await
       .unwrap();
-    let update = || -> bytes::Bytes {
+    let update = |handle: &bytes::Bytes| -> bytes::Bytes {
       CommandPreparedStatementUpdate {
-        prepared_statement_handle: delete.clone(),
+        prepared_statement_handle: handle.clone(),
       }
       .as_any()
       .encode_to_vec()
       .into()
     };
     let err = service
-      .do_put_cmd(update(), &caller("bob"))
+      .do_put_cmd(update(&delete), &caller("bob"))
       .await
       .unwrap_err();
-    assert!(err.message().contains("delete refused"), "{err}");
-    bind_parameter(&service, &delete, &caller("bob"))
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    let bound = bind_parameter(&service, &delete, &caller("bob"))
       .await
       .unwrap();
+    let binding = DoPutPreparedStatementResult::decode(bound.app_metadata.as_ref())
+      .unwrap()
+      .prepared_statement_handle
+      .unwrap();
     let err = service
-      .do_put_cmd(update(), &caller("bob"))
+      .do_put_cmd(update(&binding), &caller("bob"))
       .await
       .unwrap_err();
     assert!(err.message().contains("delete refused"), "{err}");
@@ -6500,7 +6815,7 @@ mod tests {
     // Every prepared path saw the authenticated caller.
     assert_eq!(
       recorder.seen.lock().unwrap().clone(),
-      vec![caller("bob"); 5]
+      vec![caller("bob"); 4]
     );
   }
 
@@ -7601,21 +7916,16 @@ mod tests {
 
   #[async_trait::async_trait]
   impl crate::Store for DenyBilling {
-    async fn scan_with_filters(
+    async fn scan_stream(
       &self,
       path: &DataPath,
-      projection: Option<&[usize]>,
-      filters: &[datafusion::logical_expr::Expr],
-      limit: Option<usize>,
-    ) -> crate::Result<Vec<Arc<arrow_array::RecordBatch>>> {
+      req: &crate::ScanRequest<'_>,
+    ) -> crate::Result<datafusion::execution::SendableRecordBatchStream> {
       if let Some(refusal) = *self.scan_refusal.lock().unwrap() {
         return Err(refusal());
       }
       Self::check(path)?;
-      self
-        .inner
-        .scan_with_filters(path, projection, filters, limit)
-        .await
+      self.inner.scan_stream(path, req).await
     }
     async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<Dataset>> {
       if self.refuse_list {

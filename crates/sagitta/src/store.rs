@@ -8,13 +8,42 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use crate::interceptor::InterceptContext;
 use crate::{DataPath, Error, Result};
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::Expr;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
+
+/// What a scan reads: the columns, the predicates offered for pruning, and a
+/// row limit.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct ScanRequest<'a> {
+  /// The column indices to return, in this order; `None` returns every
+  /// column. An empty projection asks for row counts only: batches with no
+  /// columns and the scanned number of rows.
+  pub projection: Option<&'a [usize]>,
+  /// Predicates DataFusion offered for pushdown. Pushdown is inexact: the
+  /// engine re-applies every filter, so a store may honour any subset.
+  pub filters: &'a [Expr],
+  /// The most rows the caller needs; a store may return more.
+  pub limit: Option<usize>,
+}
+
+impl<'a> ScanRequest<'a> {
+  /// A request for `projection` of the rows `filters` may match, up to
+  /// `limit` rows.
+  pub fn new(projection: Option<&'a [usize]>, filters: &'a [Expr], limit: Option<usize>) -> Self {
+    Self {
+      projection,
+      filters,
+      limit,
+    }
+  }
+}
 
 /// Metadata about a stored dataset.
 #[derive(Debug, Clone)]
@@ -125,12 +154,12 @@ pub trait Store: Send + Sync {
   /// # Errors
   ///
   /// Returns `Error::NotFound` if the dataset does not exist.
+  #[deprecated(since = "0.18.0", note = "implement and call `scan_stream`")]
   async fn scan(
     &self,
     path: &DataPath,
     projection: Option<&[usize]>,
   ) -> Result<Vec<Arc<RecordBatch>>> {
-    let schema = self.get_schema(path).await?;
     let stream = self.get_batches(path).await?;
     let batches: Vec<RecordBatch> = stream
       .try_collect()
@@ -139,22 +168,15 @@ pub trait Store: Send + Sync {
 
     match projection {
       None => Ok(batches.into_iter().map(Arc::new).collect()),
-      Some(proj) => {
-        let projected_schema = Arc::new(
-          schema
+      Some(proj) => batches
+        .into_iter()
+        .map(|batch| {
+          batch
             .project(proj)
-            .map_err(|e| Error::Arrow(Box::new(e)))?,
-        );
-        batches
-          .into_iter()
-          .map(|batch| {
-            let columns: Vec<_> = proj.iter().map(|&i| batch.column(i).clone()).collect();
-            RecordBatch::try_new(projected_schema.clone(), columns)
-              .map(Arc::new)
-              .map_err(|e| Error::Arrow(Box::new(e)))
-          })
-          .collect()
-      }
+            .map(Arc::new)
+            .map_err(|e| Error::Arrow(Box::new(e)))
+        })
+        .collect(),
     }
   }
 
@@ -171,6 +193,8 @@ pub trait Store: Send + Sync {
   /// # Errors
   ///
   /// Returns `Error::NotFound` if the dataset does not exist.
+  #[deprecated(since = "0.18.0", note = "implement and call `scan_stream`")]
+  #[allow(deprecated)]
   async fn scan_with_limit(
     &self,
     path: &DataPath,
@@ -219,6 +243,8 @@ pub trait Store: Send + Sync {
   /// # Errors
   ///
   /// Returns `Error::NotFound` if the dataset does not exist.
+  #[deprecated(since = "0.18.0", note = "implement and call `scan_stream`")]
+  #[allow(deprecated)]
   async fn scan_with_filters(
     &self,
     path: &DataPath,
@@ -228,6 +254,55 @@ pub trait Store: Send + Sync {
   ) -> Result<Vec<Arc<RecordBatch>>> {
     let _ = filters;
     self.scan_with_limit(path, projection, limit).await
+  }
+
+  /// Scan a dataset as a stream, reading only what `req` asks for.
+  ///
+  /// The SQL engine calls this when a query executes, never while it plans,
+  /// and stops polling once it has the rows it needs, so a backend that reads
+  /// lazily as the stream is polled holds only the batches in flight. Batches
+  /// carry `req.projection`'s columns; for an empty projection they carry no
+  /// columns, only row counts. `req.filters` and `req.limit` are hints, as on
+  /// [`Self::scan_with_filters`].
+  ///
+  /// The default implementation calls [`Self::scan_with_filters`], so it
+  /// reads the whole result before the first batch; for an empty projection
+  /// it reads the first column and keeps only the row counts. Backends that
+  /// can read lazily should override this method; [`project_stream`] narrows
+  /// a full-width stream.
+  ///
+  /// # Errors
+  ///
+  /// Returns `Error::NotFound` if the dataset does not exist, or the error
+  /// the scan fails with.
+  #[allow(deprecated)]
+  async fn scan_stream(
+    &self,
+    path: &DataPath,
+    req: &ScanRequest<'_>,
+  ) -> Result<SendableRecordBatchStream> {
+    let schema = self.get_schema(path).await?;
+    let counts_only = req.projection.is_some_and(<[usize]>::is_empty);
+    let first_column = [0];
+    let projection = if counts_only && !schema.fields().is_empty() {
+      Some(&first_column[..])
+    } else {
+      req.projection
+    };
+    let batches = self
+      .scan_with_filters(path, projection, req.filters, req.limit)
+      .await?;
+    let read_schema = match projection {
+      Some(projection) => Arc::new(schema.project(projection)?),
+      None => schema,
+    };
+    let batches = futures::stream::iter(batches.into_iter().map(|b| Ok(Arc::unwrap_or_clone(b))));
+    let stream: SendableRecordBatchStream =
+      Box::pin(RecordBatchStreamAdapter::new(read_schema, batches));
+    if counts_only {
+      return project_stream(stream, &ScanRequest::new(Some(&[]), &[], None));
+    }
+    Ok(stream)
   }
 
   /// Store a dataset with its schema and data.
@@ -501,9 +576,60 @@ pub async fn store_for_caller(
   )
 }
 
+/// `batches` narrowed to `req`'s projection and cut off after `req.limit`
+/// rows, lazily: each batch is read only when the returned stream is polled,
+/// and the input is not polled again once the limit is met. `req.filters` is
+/// ignored.
+///
+/// # Errors
+///
+/// Returns an error if the projection names a column `batches` lacks.
+pub fn project_stream(
+  batches: SendableRecordBatchStream,
+  req: &ScanRequest<'_>,
+) -> Result<SendableRecordBatchStream> {
+  let schema = batches.schema();
+  let projection = req.projection.map(<[usize]>::to_vec);
+  let out_schema = match &projection {
+    Some(projection) => Arc::new(schema.project(projection)?),
+    None => schema,
+  };
+  let projected = batches.map(move |batch| match &projection {
+    Some(projection) => batch.and_then(|b| b.project(projection).map_err(Into::into)),
+    None => batch,
+  });
+  let Some(limit) = req.limit else {
+    return Ok(Box::pin(RecordBatchStreamAdapter::new(
+      out_schema, projected,
+    )));
+  };
+  let limited = futures::stream::unfold(
+    (Box::pin(projected), limit),
+    |(mut input, remaining)| async move {
+      if remaining == 0 {
+        return None;
+      }
+      match input.next().await? {
+        Ok(batch) => {
+          let rows = batch.num_rows().min(remaining);
+          Some((Ok(batch.slice(0, rows)), (input, remaining - rows)))
+        }
+        Err(e) => Some((Err(e), (input, 0))),
+      }
+    },
+  );
+  Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, limited)))
+}
+
 /// `batch` in `schema`'s columns, matched by name: each column cast to the
-/// dataset type, refusing an overflow or any lossy cast, and a nullable column
-/// the batch lacks filled with nulls.
+/// dataset type, and a nullable column the batch lacks filled with nulls.
+///
+/// A cast must keep every value. A type pair that always does (string to
+/// string, integer widening, smaller numbers to a wider float, a `Null`
+/// column) casts outright, and a string column is parsed. Any other pair is
+/// kept only when every value casts back to itself, so `1.5` for an integer
+/// column, an overflowing integer, or a precision-losing float is refused
+/// while `2.0` for an integer column is stored as `2`.
 ///
 /// Every framework write path calls this before `put`, `append_batches` or
 /// `ingest`, so a stored batch always reads back with the dataset schema.
@@ -511,8 +637,8 @@ pub async fn store_for_caller(
 /// # Errors
 ///
 /// Returns [`Error::InvalidRequest`] for a column the schema lacks, a missing
-/// non-nullable column, a value that does not cast, or a null in a
-/// non-nullable column.
+/// non-nullable column, a value that does not cast or would lose data, or a
+/// null in a non-nullable column.
 pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
   let source = batch.schema();
   if let Some(unknown) = source
@@ -525,10 +651,6 @@ pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
       unknown.name()
     )));
   }
-  let options = CastOptions {
-    safe: false,
-    ..CastOptions::default()
-  };
   let columns = schema
     .fields()
     .iter()
@@ -542,7 +664,7 @@ pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
           field.name()
         )));
       };
-      let column: ArrayRef = cast_with_options(batch.column(index), field.data_type(), &options)
+      let column = conform_column(batch.column(index), field.data_type())
         .map_err(|e| Error::InvalidRequest(format!("column {}: {e}", field.name())))?;
       if !field.is_nullable() && column.null_count() > 0 {
         return Err(Error::InvalidRequest(format!(
@@ -556,6 +678,61 @@ pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBa
   let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
   RecordBatch::try_new_with_options(schema.clone(), columns, &options)
     .map_err(|e| Error::InvalidRequest(e.to_string()))
+}
+
+/// `column` cast to `to`, refusing a value that does not fit or would lose
+/// data.
+fn conform_column(column: &ArrayRef, to: &DataType) -> std::result::Result<ArrayRef, String> {
+  let from = column.data_type();
+  if from == to {
+    return Ok(column.clone());
+  }
+  let options = CastOptions {
+    safe: false,
+    ..CastOptions::default()
+  };
+  let cast = cast_with_options(column, to, &options).map_err(|e| e.to_string())?;
+  if lossless_cast(from, to) || is_string(from) {
+    return Ok(cast);
+  }
+  let lossy = || format!("cannot cast {from} to {to} without losing data");
+  let back = cast_with_options(&cast, from, &options).map_err(|_| lossy())?;
+  if back.as_ref() != column.as_ref() {
+    return Err(lossy());
+  }
+  Ok(cast)
+}
+
+fn is_string(t: &DataType) -> bool {
+  matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+/// Whether casting `from` to `to` keeps every value of any column, given that
+/// an integer cast refuses a value that overflows.
+fn lossless_cast(from: &DataType, to: &DataType) -> bool {
+  match (from, to) {
+    (from, to) if from == to => true,
+    (DataType::Null, _) => true,
+    (DataType::Dictionary(_, values), to) => is_string(values) && is_string(to),
+    (from, to) if is_string(from) && is_string(to) => true,
+    (from, to) if from.is_integer() && to.is_integer() => true,
+    (
+      DataType::Int8
+      | DataType::Int16
+      | DataType::Int32
+      | DataType::UInt8
+      | DataType::UInt16
+      | DataType::UInt32
+      | DataType::Float16
+      | DataType::Float32,
+      DataType::Float64,
+    )
+    | (
+      DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16 | DataType::Float16,
+      DataType::Float32,
+    ) => true,
+    _ => false,
+  }
 }
 
 /// Per-table write locks for the whole process, by table path. An entry
@@ -584,14 +761,113 @@ pub(crate) async fn lock_table(path: &DataPath) -> OwnedMutexGuard<()> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
   use super::*;
   use crate::MemoryStore;
-  use arrow_array::Int64Array;
+  use arrow_array::{Float64Array, Int64Array};
   use arrow_schema::{DataType, Field, Schema};
 
   fn test_path() -> DataPath {
     DataPath::from(vec!["test", "tbl"])
+  }
+
+  async fn collect_stream(stream: SendableRecordBatchStream) -> Vec<RecordBatch> {
+    stream.try_collect().await.unwrap()
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_projects_and_limits() {
+    let store = make_store_with_data().await;
+    let req = ScanRequest::new(Some(&[1]), &[], Some(2));
+    let stream = store.scan_stream(&test_path(), &req).await.unwrap();
+    assert_eq!(stream.schema().field(0).name(), "val");
+    let batches = collect_stream(stream).await;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert_eq!(batches[0].num_columns(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_empty_projection_counts_rows() {
+    let store = make_store_with_data().await;
+    let req = ScanRequest::new(Some(&[]), &[], None);
+    let stream = store.scan_stream(&test_path(), &req).await.unwrap();
+    assert!(stream.schema().fields().is_empty());
+    let batches = collect_stream(stream).await;
+    assert!(batches.iter().all(|b| b.num_columns() == 0));
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_whole_table() {
+    let store = make_store_with_data().await;
+    let stream = store
+      .scan_stream(&test_path(), &ScanRequest::default())
+      .await
+      .unwrap();
+    let batches = collect_stream(stream).await;
+    assert_eq!(batches[0].num_columns(), 2);
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_stream_not_found() {
+    let store = MemoryStore::new();
+    let result = store
+      .scan_stream(&test_path(), &ScanRequest::default())
+      .await;
+    assert!(matches!(result, Err(Error::NotFound(_))));
+  }
+
+  #[tokio::test]
+  async fn test_project_stream_stops_polling_at_the_limit() {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let counter = pulled.clone();
+    let batch_schema = schema.clone();
+    let batches = futures::stream::iter(0..4).map(move |i| {
+      counter.fetch_add(1, Ordering::SeqCst);
+      RecordBatch::try_new(
+        batch_schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![i, i, i]))],
+      )
+      .map_err(datafusion::error::DataFusionError::from)
+    });
+    let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+    let stream = project_stream(input, &ScanRequest::new(None, &[], Some(4))).unwrap();
+    let batches = collect_stream(stream).await;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    assert_eq!(pulled.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test]
+  async fn test_project_stream_refuses_an_unknown_column() {
+    let store = make_store_with_data().await;
+    let input = store.get_batches(&test_path()).await.unwrap();
+    let result = project_stream(input, &ScanRequest::new(Some(&[7]), &[], None));
+    assert!(result.is_err());
+  }
+
+  #[tokio::test]
+  async fn test_project_stream_passes_errors_through() {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let batches = futures::stream::iter([Err(datafusion::error::DataFusionError::Execution(
+      "boom".to_string(),
+    ))]);
+    let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+    let mut stream = project_stream(input, &ScanRequest::new(Some(&[0]), &[], Some(1))).unwrap();
+    assert!(stream.next().await.unwrap().is_err());
+    assert!(stream.next().await.is_none());
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_with_empty_projection_keeps_row_counts() {
+    let store = make_store_with_data().await;
+    let batches = store.scan(&test_path(), Some(&[])).await.unwrap();
+    assert_eq!(batches[0].num_columns(), 0);
+    assert_eq!(batches[0].num_rows(), 5);
   }
 
   async fn make_store_with_data() -> Arc<MemoryStore> {
@@ -729,21 +1005,183 @@ mod tests {
   #[test]
   fn test_conform_batch_refuses_what_does_not_fit() {
     let notes: ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["a"]));
+    let fraction: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
     let cases = [
-      batch_of(vec![("note", notes)]),
-      batch_of(vec![
-        ("id", int64(vec![Some(1)])),
-        ("extra", int64(vec![Some(1)])),
-      ]),
-      batch_of(vec![("id", int64(vec![Some(i64::MAX)]))]),
-      batch_of(vec![("id", int64(vec![None]))]),
+      (
+        batch_of(vec![("note", notes)]),
+        "missing non-nullable column id",
+      ),
+      (
+        batch_of(vec![
+          ("id", int64(vec![Some(1)])),
+          ("extra", int64(vec![Some(1)])),
+        ]),
+        "column extra is not in the dataset schema",
+      ),
+      (
+        batch_of(vec![("id", int64(vec![None]))]),
+        "column id is non-nullable but has nulls",
+      ),
+      (
+        batch_of(vec![("id", fraction)]),
+        "column id: cannot cast Float64 to Int32 without losing data",
+      ),
     ];
-    for batch in cases {
+    for (batch, message) in cases {
       let result = conform_batch(&batch, &conform_target());
       assert!(
-        matches!(result, Err(Error::InvalidRequest(_))),
+        matches!(&result, Err(Error::InvalidRequest(m)) if m == message),
         "{batch:?}: {result:?}"
       );
+    }
+
+    // An integer that overflows the column type fails the value cast.
+    let batch = batch_of(vec![("id", int64(vec![Some(i64::MAX)]))]);
+    let result = conform_batch(&batch, &conform_target());
+    assert!(
+      matches!(
+        &result,
+        Err(Error::InvalidRequest(m))
+          if m.starts_with("column id: ") && m.contains(&i64::MAX.to_string())
+      ),
+      "{result:?}"
+    );
+  }
+
+  #[test]
+  fn test_conform_batch_checks_values_of_a_cast_that_may_lose_data() {
+    let target = Arc::new(Schema::new(vec![
+      Field::new("i", DataType::Int64, true),
+      Field::new("f", DataType::Float32, true),
+      Field::new("d", DataType::Float64, true),
+    ]));
+    let floats = |v: f64| Arc::new(Float64Array::from(vec![v])) as ArrayRef;
+
+    // Whole floats and exactly representable integers are kept.
+    let batch = batch_of(vec![
+      ("i", floats(2.0)),
+      ("f", floats(0.5)),
+      ("d", int64(vec![Some(100)])),
+    ]);
+    let conformed = conform_batch(&batch, &target).unwrap();
+    assert_eq!(
+      conformed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0),
+      2
+    );
+    assert_eq!(
+      conformed
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0)
+        .to_bits(),
+      100.0_f64.to_bits()
+    );
+
+    let cases = [
+      (
+        batch_of(vec![("i", floats(1.5))]),
+        "column i: cannot cast Float64 to Int64 without losing data",
+      ),
+      (
+        batch_of(vec![("f", floats(0.1))]),
+        "column f: cannot cast Float64 to Float32 without losing data",
+      ),
+      (
+        batch_of(vec![("d", int64(vec![Some((1 << 53) + 1)]))]),
+        "column d: cannot cast Int64 to Float64 without losing data",
+      ),
+    ];
+    for (batch, message) in cases {
+      let result = conform_batch(&batch, &target);
+      assert!(
+        matches!(&result, Err(Error::InvalidRequest(m)) if m == message),
+        "{batch:?}: {result:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_conform_batch_keeps_lossless_casts() {
+    let target = Arc::new(Schema::new(vec![
+      Field::new("wide", DataType::Int64, true),
+      Field::new("float", DataType::Float64, true),
+      Field::new("small", DataType::Float32, true),
+      Field::new("text", DataType::LargeUtf8, true),
+      Field::new("empty", DataType::Int32, true),
+    ]));
+    let batch = batch_of(vec![
+      (
+        "wide",
+        Arc::new(arrow_array::Int16Array::from(vec![-3])) as ArrayRef,
+      ),
+      (
+        "float",
+        Arc::new(arrow_array::Float32Array::from(vec![0.25])) as ArrayRef,
+      ),
+      (
+        "small",
+        Arc::new(arrow_array::UInt8Array::from(vec![200])) as ArrayRef,
+      ),
+      (
+        "text",
+        Arc::new(arrow_array::StringArray::from(vec!["héllo"])) as ArrayRef,
+      ),
+      (
+        "empty",
+        Arc::new(arrow_array::NullArray::new(1)) as ArrayRef,
+      ),
+    ]);
+    let conformed = conform_batch(&batch, &target).unwrap();
+    assert_eq!(conformed.schema(), target);
+    let column = |i: usize| conformed.column(i).as_any();
+    assert_eq!(column(0).downcast_ref::<Int64Array>().unwrap().value(0), -3);
+    assert_eq!(
+      column(1)
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0)
+        .to_bits(),
+      0.25_f64.to_bits()
+    );
+    assert_eq!(
+      column(2)
+        .downcast_ref::<arrow_array::Float32Array>()
+        .unwrap()
+        .value(0)
+        .to_bits(),
+      200.0_f32.to_bits()
+    );
+    assert_eq!(
+      column(3)
+        .downcast_ref::<arrow_array::LargeStringArray>()
+        .unwrap()
+        .value(0),
+      "héllo"
+    );
+    assert_eq!(conformed.column(4).null_count(), 1);
+  }
+
+  #[test]
+  fn test_lossless_cast_refuses_narrowing_floats_and_cross_kind_pairs() {
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    assert!(lossless_cast(&dictionary, &DataType::Utf8));
+    assert!(!lossless_cast(&dictionary, &DataType::Int64));
+    for (from, to) in [
+      (DataType::Float64, DataType::Float32),
+      (DataType::Float32, DataType::Int64),
+      (DataType::Int64, DataType::Float64),
+      (DataType::Int32, DataType::Float32),
+      (DataType::Utf8, DataType::Int64),
+      (DataType::Int64, DataType::Utf8),
+    ] {
+      assert!(!lossless_cast(&from, &to), "{from} -> {to}");
     }
   }
 
@@ -771,7 +1209,29 @@ mod tests {
       .ingest(&test_path(), missing.schema(), vec![missing], Bytes::new())
       .await;
     assert!(
-      matches!(result, Err(Error::InvalidRequest(_))),
+      matches!(&result, Err(Error::InvalidRequest(m)) if m == "missing non-nullable column val"),
+      "{result:?}"
+    );
+
+    // A fraction for an integer column is refused, not truncated.
+    let fractional = batch_of(vec![
+      ("id", Arc::new(Float64Array::from(vec![1.5])) as ArrayRef),
+      ("val", int64(vec![Some(1)])),
+    ]);
+    let result = store
+      .ingest(
+        &test_path(),
+        fractional.schema(),
+        vec![fractional],
+        Bytes::new(),
+      )
+      .await;
+    assert!(
+      matches!(
+        &result,
+        Err(Error::InvalidRequest(m))
+          if m == "column id: cannot cast Float64 to Int64 without losing data"
+      ),
       "{result:?}"
     );
 

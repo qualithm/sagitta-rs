@@ -1,6 +1,6 @@
 //! Flight SQL command handling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::catalog::MemoryCatalogProviderList;
-use datafusion::common::TableReference;
+use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::SessionStateBuilder;
@@ -33,6 +33,7 @@ use datafusion::logical_expr::{
   DropView, LogicalPlan, WriteOp,
 };
 use datafusion::physical_plan::memory::MemoryStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
   FromTable, Ident, ObjectName, OnInsert, Statement as SqlStatement, TableFactor as SqlTableFactor,
@@ -51,6 +52,7 @@ use crate::provider::StoreTableProvider;
 use crate::statement_cache::StatementCache;
 use crate::statement_log::{statement_fingerprint, statement_kind};
 
+mod params;
 mod rewrite;
 
 /// Column an UPDATE projects to record whether a row matched its predicate.
@@ -166,6 +168,22 @@ fn planning_error(e: datafusion::error::DataFusionError) -> SqlError {
 /// status, and anything else is internal.
 fn execution_error(e: datafusion::error::DataFusionError) -> SqlError {
   store_refusal(&e).unwrap_or_else(|| SqlError::QueryExecution(e.to_string()))
+}
+
+/// `stream` with its first batch already read, so a scan that fails as it opens fails the call
+/// with its status rather than the stream.
+async fn opened(mut stream: SendableRecordBatchStream) -> SqlResult<SendableRecordBatchStream> {
+  let schema = stream.schema();
+  let first = match futures::StreamExt::next(&mut stream).await {
+    None => {
+      let empty = futures::stream::empty();
+      return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, empty)));
+    }
+    Some(Ok(batch)) => batch,
+    Some(Err(e)) => return Err(execution_error(e)),
+  };
+  let rest = futures::StreamExt::chain(futures::stream::iter([Ok(first)]), stream);
+  Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rest)))
 }
 
 /// A store error looking up `table`: a refusal or an unreachable store keeps its status, anything
@@ -354,8 +372,10 @@ impl Stream for QueryDataStream {
     match Pin::new(&mut self.inner).poll_next(cx) {
       Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
       Poll::Ready(Some(Err(e))) => {
-        // Convert DataFusionError to FlightError
-        Poll::Ready(Some(Err(FlightError::ExternalError(Box::new(e)))))
+        // A store refusal raised mid-stream keeps its status, as one raised before the
+        // first batch does; anything else is internal.
+        let status = tonic::Status::from(execution_error(e));
+        Poll::Ready(Some(Err(FlightError::Tonic(Box::new(status)))))
       }
       Poll::Ready(None) => Poll::Ready(None),
       Poll::Pending => Poll::Pending,
@@ -377,28 +397,135 @@ pub struct CreatePreparedStatementResult {
 /// Stored prepared statement.
 #[derive(Debug, Clone)]
 struct PreparedStatement {
-  /// Original SQL query.
+  /// The statement, its placeholders numbered `$1`, `$2`, ….
   query: String,
   /// Whether this is a query (SELECT) or update (INSERT/UPDATE/DELETE).
   is_query: bool,
   /// Result schema for queries.
   #[allow(dead_code)]
   dataset_schema: Option<SchemaRef>,
-  /// Parameter schema (returned to clients, not validated internally yet).
-  #[allow(dead_code)]
-  parameter_schema: Option<SchemaRef>,
-  /// Bound parameter values.
-  bound_parameters: Option<Vec<Arc<RecordBatch>>>,
+  /// How many parameters the statement takes.
+  parameter_count: usize,
+  /// The parameter values bound through `DoPut`, each under its own handle.
+  bindings: Bindings,
   /// Principal that created the statement; only it can use the handle.
   owner: Option<String>,
-  /// Handle of the interceptor result held at `GetFlightInfo` for `DoGet`.
-  held_interception: Option<Bytes>,
+  /// Interceptor results held at `GetFlightInfo` for `DoGet`, by the handle
+  /// (statement or binding) they were produced for.
+  held: HashMap<Bytes, Bytes>,
   /// When the statement was last used, for idle expiry.
   last_used: Instant,
 }
 
+impl PreparedStatement {
+  /// The binding `handle` names: its own for a binding handle, else the
+  /// statement's latest, if any.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::PreparedStatementNotFound`] for a binding handle
+  /// whose binding was dropped.
+  fn binding_for(&self, handle: &Bytes) -> SqlResult<Option<Arc<Binding>>> {
+    if !is_binding_handle(handle) {
+      return Ok(self.bindings.latest.clone());
+    }
+    self
+      .bindings
+      .by_handle
+      .get(handle)
+      .cloned()
+      .map(Some)
+      .ok_or_else(|| {
+        SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
+      })
+  }
+}
+
+/// One set of parameter values bound to a prepared statement.
+#[derive(Debug)]
+struct Binding {
+  /// The handle naming this binding.
+  handle: Bytes,
+  /// The bound rows, one value per parameter each.
+  rows: Vec<Vec<ScalarValue>>,
+}
+
+/// The bindings a prepared statement holds, oldest first.
+#[derive(Debug, Clone, Default)]
+struct Bindings {
+  latest: Option<Arc<Binding>>,
+  by_handle: HashMap<Bytes, Arc<Binding>>,
+  order: VecDeque<Bytes>,
+}
+
+impl Bindings {
+  /// Keep `binding` as the latest, dropping the oldest past
+  /// [`MAX_BINDINGS_PER_STATEMENT`]. Returns the dropped binding's handle.
+  fn insert(&mut self, binding: Arc<Binding>) -> Option<Bytes> {
+    let dropped = if self.order.len() >= MAX_BINDINGS_PER_STATEMENT {
+      self.order.pop_front()
+    } else {
+      None
+    };
+    if let Some(handle) = &dropped {
+      self.by_handle.remove(handle);
+    }
+    self.order.push_back(binding.handle.clone());
+    self
+      .by_handle
+      .insert(binding.handle.clone(), binding.clone());
+    self.latest = Some(binding);
+    dropped
+  }
+}
+
 /// Prefix of a prepared statement handle.
 const PREPARED_STATEMENT_PREFIX: &str = "ps_";
+
+/// Separates a statement handle from the binding id in a binding handle.
+const BINDING_SEPARATOR: u8 = b'#';
+
+/// Most bindings one prepared statement keeps; binding more drops the oldest.
+const MAX_BINDINGS_PER_STATEMENT: usize = 64;
+
+/// The statement handle a statement or binding handle belongs to.
+fn statement_handle(handle: &Bytes) -> Bytes {
+  match handle.iter().position(|b| *b == BINDING_SEPARATOR) {
+    Some(end) => handle.slice(..end),
+    None => handle.clone(),
+  }
+}
+
+/// Whether `handle` names a binding rather than a statement.
+fn is_binding_handle(handle: &Bytes) -> bool {
+  handle.contains(&BINDING_SEPARATOR)
+}
+
+/// Mint an unguessable handle for a new binding of `statement`.
+fn binding_handle(statement: &Bytes) -> Bytes {
+  let mut handle = statement.to_vec();
+  handle.push(BINDING_SEPARATOR);
+  handle.extend_from_slice(format!("{:032x}", rand::random::<u128>()).as_bytes());
+  Bytes::from(handle)
+}
+
+/// A binding error from DataFusion as the caller's error.
+fn binding_error(e: datafusion::error::DataFusionError) -> SqlError {
+  SqlError::InvalidCommand(format!("cannot bind parameters: {e}"))
+}
+
+/// A prepared query resolved for one `GetFlightInfo` or `DoGet`.
+struct PreparedQuery {
+  /// The statement, its placeholders numbered.
+  query: String,
+  /// The bound value of each placeholder, in order.
+  params: Vec<ScalarValue>,
+  /// Identifies the statement and binding, so a held result is only reused
+  /// for the binding it was produced from.
+  key: String,
+  /// The interceptor result held for this handle, if it was taken.
+  held: Option<Bytes>,
+}
 
 /// Default most prepared statements one principal may hold open.
 pub const DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL: usize = 128;
@@ -788,7 +915,8 @@ impl SqlEngine {
   /// Get a streaming data source for a statement query ticket.
   ///
   /// Executes the query using DataFusion and returns a stream of record batches.
-  /// This avoids loading all data into memory at once for large result sets.
+  /// Table scans read lazily as the stream is polled, so a query holds only the batches in
+  /// flight plus what its operators buffer, such as a sort or a join's build side.
   pub async fn get_statement_query_data_stream(
     &self,
     ticket: &TicketStatementQuery,
@@ -848,7 +976,7 @@ impl SqlEngine {
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = df.execute_stream().await.map_err(execution_error)?;
+    let stream = opened(df.execute_stream().await.map_err(execution_error)?).await?;
 
     info!(
       statement_kind,
@@ -941,13 +1069,44 @@ impl SqlEngine {
     store: &Arc<dyn Store>,
     query: &str,
   ) -> SqlResult<(DataPath, i64)> {
+    self.execute_update(store, query, &[]).await
+  }
+
+  /// Execute an update statement with `params` bound to its `$N`
+  /// placeholders in the logical plan, never written into the SQL text.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::UnsupportedCommand`] for parameters on a statement
+  /// that is rewritten rather than planned (ALTER TABLE, MERGE, INSERT ... ON
+  /// CONFLICT), and [`SqlError::InvalidCommand`] when they do not bind.
+  async fn execute_update(
+    &self,
+    store: &Arc<dyn Store>,
+    query: &str,
+    params: &[ScalarValue],
+  ) -> SqlResult<(DataPath, i64)> {
     // DataFusion plans none of ALTER TABLE, MERGE and INSERT ... ON CONFLICT,
     // so they are picked out of the parsed statement and rewritten. Anything
     // else, a statement that does not parse included, goes to DataFusion.
     if let Ok(mut statements) = SqlParser::parse_sql(&PostgreSqlDialect {}, query)
       && statements.len() == 1
     {
-      match statements.pop() {
+      let statement = statements.pop();
+      let rewritten = match &statement {
+        Some(SqlStatement::AlterTable(_) | SqlStatement::Merge(_)) => true,
+        Some(SqlStatement::Insert(insert)) => {
+          matches!(insert.on, Some(OnInsert::OnConflict(_)))
+        }
+        _ => false,
+      };
+      if rewritten && !params.is_empty() {
+        return Err(SqlError::UnsupportedCommand(
+          "parameters are not supported on ALTER TABLE, MERGE or INSERT ... ON CONFLICT"
+            .to_string(),
+        ));
+      }
+      match statement {
         Some(SqlStatement::AlterTable(alter)) => {
           return self.execute_alter_table(store, alter).await;
         }
@@ -969,6 +1128,13 @@ impl SqlEngine {
       .create_logical_plan(query)
       .await
       .map_err(planning_error)?;
+    let plan = if params.is_empty() {
+      plan
+    } else {
+      plan
+        .with_param_values(params.to_vec())
+        .map_err(binding_error)?
+    };
 
     // Extract table reference and operation from the plan
     match &plan {
@@ -1127,7 +1293,7 @@ impl SqlEngine {
               .map_err(|e| table_error(e, path.to_string()))?;
             let old_count = info.total_records as i64;
 
-            let Some(predicate) = Self::dml_filter(input)? else {
+            if Self::dml_filter(input)?.is_none() {
               // DELETE without WHERE: remove all rows
               store.truncate(&path).await.map_err(store_error)?;
 
@@ -1138,17 +1304,12 @@ impl SqlEngine {
               );
 
               return Ok((path, old_count));
-            };
+            }
 
-            // DELETE with WHERE: keep only non-matching rows.
-            let condition = Self::filter_expr_to_sql(&predicate)?;
-            let qualified = self.qualified_table_sql(&path)?;
-
-            // A row whose predicate is NULL does not match, so it survives.
-            let surviving_query =
-              format!("SELECT * FROM {qualified} WHERE ({condition}) IS NOT TRUE");
+            // DELETE with WHERE: keep only non-matching rows. The plan is
+            // filtered directly, so no literal is written back into SQL text.
             let sdf = ctx
-              .sql_with_options(&surviving_query, read_only_sql_options())
+              .execute_logical_plan(Self::delete_survivors_plan(input)?)
               .await
               .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
             let surviving_batches = sdf
@@ -1534,13 +1695,25 @@ impl SqlEngine {
     }
   }
 
-  /// Serialise a DataFusion `Expr` to a SQL string using DataFusion's `Unparser`.
-  fn filter_expr_to_sql(expr: &datafusion::logical_expr::Expr) -> SqlResult<String> {
-    use datafusion::sql::unparser::Unparser;
-    Unparser::default()
-      .expr_to_sql(expr)
-      .map(|sql| sql.to_string())
-      .map_err(|e| SqlError::Internal(format!("failed to serialise filter condition: {e}")))
+  /// The rows a DELETE input of the shape [`Self::dml_filter`] accepts keeps:
+  /// its filter's input, filtered on `predicate IS NOT TRUE`, so a row whose
+  /// predicate is NULL does not match and survives.
+  fn delete_survivors_plan(plan: &LogicalPlan) -> SqlResult<LogicalPlan> {
+    use datafusion::logical_expr::LogicalPlanBuilder;
+
+    let mut node = plan;
+    while let LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) = node {
+      node = node.inputs()[0];
+    }
+    let LogicalPlan::Filter(filter) = node else {
+      return Err(SqlError::UnsupportedCommand(
+        "unsupported DELETE input".to_string(),
+      ));
+    };
+    LogicalPlanBuilder::from(filter.input.as_ref().clone())
+      .filter(filter.predicate.clone().is_not_true())
+      .and_then(|b| b.build())
+      .map_err(|e| SqlError::QueryExecution(e.to_string()))
   }
 
   /// Rewrite an UPDATE input of the form `Projection(set, Filter(cond, scan))`
@@ -1681,7 +1854,8 @@ impl SqlEngine {
     result
   }
 
-  /// Run `f` on the caller's live prepared statement `handle`, marking it used.
+  /// Run `f` on the caller's live prepared statement that `handle` (a
+  /// statement or binding handle) belongs to, marking it used.
   ///
   /// A statement another principal created, or one that has expired, is
   /// reported as not found, so a caller cannot probe for handles.
@@ -1694,7 +1868,7 @@ impl SqlEngine {
     let now = Instant::now();
     let mut statements = self.handles.prepared_statements.write().unwrap();
     let stmt = statements
-      .get_mut(handle)
+      .get_mut(&statement_handle(handle))
       .filter(|s| s.owner == ctx.principal && !self.handles.limits().is_idle(s.last_used, now))
       .ok_or_else(|| {
         SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
@@ -1739,14 +1913,20 @@ impl SqlEngine {
     ctx: &InterceptContext,
   ) -> SqlResult<CreatePreparedStatementResult> {
     refuse_transaction(request.transaction_id.as_ref())?;
-    let query = &request.query;
     let started = Instant::now();
-    let statement_fingerprint = statement_fingerprint(query);
-    let statement_kind = statement_kind(query);
+    let statement_fingerprint = statement_fingerprint(&request.query);
+    let statement_kind = statement_kind(&request.query);
     debug!(
       statement_kind,
       statement_fingerprint, "prepared_statement_create_started"
     );
+
+    // Placeholders are numbered once, here; values are bound into the plan.
+    let params::NumberedStatement {
+      sql: query,
+      parameter_count,
+    } = params::number_placeholders(&request.query)?;
+    let query = &query;
 
     let query_lower = query.trim().to_lowercase();
     let is_query = query_lower.starts_with("select");
@@ -1754,32 +1934,46 @@ impl SqlEngine {
     // Validate the query and determine schema. A registered interceptor sees
     // the query first, as the creating caller, and may refuse or claim it.
     let (dataset_schema, parameter_schema) = if is_query {
-      let schema = match self.intercept_query(ctx, query).await? {
-        Some(interception) => interception.schema,
-        None => self
-          .plan_client_query(ctx, query)
-          .await?
-          .schema()
-          .inner()
-          .clone(),
+      let (schema, plan) = match self.intercept_query(ctx, query).await? {
+        Some(interception) => {
+          // The interceptor answers the query; DataFusion only types its
+          // parameters, where it can plan it.
+          let plan = if parameter_count > 0 {
+            self.plan_client_query(ctx, query).await.ok()
+          } else {
+            None
+          };
+          (interception.schema, plan)
+        }
+        None => {
+          let df = self.plan_client_query(ctx, query).await?;
+          (df.schema().inner().clone(), Some(df))
+        }
       };
-      let params = self.extract_parameter_schema(query);
-      (Some(schema), params)
+      let param_schema =
+        params::parameter_schema(plan.as_ref().map(|df| df.logical_plan()), parameter_count);
+      (Some(schema), Some(param_schema))
     } else if query_lower.starts_with("insert")
       || query_lower.starts_with("update")
       || query_lower.starts_with("delete")
     {
       // For DML statements, validate the table exists in the caller's store
       let path = self.parse_dml_table_name(query)?;
-      store_for_caller(&self.store, ctx)
+      let store = store_for_caller(&self.store, ctx)
         .await
-        .map_err(store_error)?
+        .map_err(store_error)?;
+      store
         .get_schema(&path)
         .await
         .map_err(|e| table_error(e, path.to_string()))?;
 
-      let params = self.extract_parameter_schema(query);
-      (None, params)
+      // Statements DataFusion cannot plan (an upsert) keep untyped parameters.
+      let plan = match self.statement_context(&store).await {
+        Ok(session) => session.state().create_logical_plan(query).await.ok(),
+        Err(_) => None,
+      };
+      let param_schema = params::parameter_schema(plan.as_ref(), parameter_count);
+      (None, Some(param_schema))
     } else {
       return Err(SqlError::SyntaxError(
         "only SELECT, INSERT, UPDATE, DELETE statements are supported".to_string(),
@@ -1792,10 +1986,10 @@ impl SqlEngine {
       query: query.clone(),
       is_query,
       dataset_schema: dataset_schema.clone(),
-      parameter_schema: parameter_schema.clone(),
-      bound_parameters: None,
+      parameter_count,
+      bindings: Bindings::default(),
       owner: ctx.principal.clone(),
-      held_interception: None,
+      held: HashMap::new(),
       last_used: now,
     };
 
@@ -1844,6 +2038,7 @@ impl SqlEngine {
 
   /// Close the caller's prepared statement.
   ///
+  /// A binding handle closes the statement it belongs to, with every binding.
   /// Closing a handle the caller does not hold (unknown, expired or another
   /// principal's) succeeds and changes nothing, so every case looks the same.
   ///
@@ -1858,13 +2053,23 @@ impl SqlEngine {
     let handle = &request.prepared_statement_handle;
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_close_started");
 
-    let mut statements = self.handles.prepared_statements.write().unwrap();
-    if statements
-      .get(handle)
-      .is_some_and(|s| s.owner == ctx.principal)
-    {
-      statements.remove(handle);
-      info!(handle = %String::from_utf8_lossy(handle), "prepared_statement_closed");
+    let statement = statement_handle(handle);
+    let closed = {
+      let mut statements = self.handles.prepared_statements.write().unwrap();
+      if statements
+        .get(&statement)
+        .is_some_and(|s| s.owner == ctx.principal)
+      {
+        statements.remove(&statement)
+      } else {
+        None
+      }
+    };
+    if let Some(closed) = closed {
+      for held in closed.held.values() {
+        self.statements.discard(held);
+      }
+      info!(handle = %String::from_utf8_lossy(&statement), "prepared_statement_closed");
     }
     Ok(())
   }
@@ -1872,38 +2077,66 @@ impl SqlEngine {
   /// Bind parameters to a prepared statement.
   ///
   /// Clients send parameter values via DoPut with CommandPreparedStatementQuery.
-  /// The parameters are stored and used when the statement is executed.
+  /// Returns the handle that names this binding.
+  ///
+  /// # Errors
+  ///
+  /// As for [`bind_parameters_with_context`](Self::bind_parameters_with_context).
   pub fn bind_parameters(
     &self,
     handle: &Bytes,
     parameters: Vec<Arc<RecordBatch>>,
-  ) -> SqlResult<()> {
+  ) -> SqlResult<Bytes> {
     self.bind_parameters_with_context(handle, parameters, &InterceptContext::default())
   }
 
   /// Bind parameters to the caller's prepared statement.
   ///
+  /// Each call keeps an immutable copy of the values under a new binding
+  /// handle, which it returns: a query or update run with that handle uses
+  /// these values, whatever is bound later. A query run with the statement
+  /// handle uses the latest binding. A statement keeps a bounded number of
+  /// bindings, dropping the oldest, and frees them all when it closes.
+  ///
   /// # Errors
   ///
   /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
-  /// statement with that handle.
+  /// statement with that handle, and [`SqlError::InvalidCommand`] when a batch
+  /// does not have one column per parameter, a value cannot be read, or a
+  /// query is given more than one row.
   pub fn bind_parameters_with_context(
     &self,
     handle: &Bytes,
     parameters: Vec<Arc<RecordBatch>>,
     ctx: &InterceptContext,
-  ) -> SqlResult<()> {
+  ) -> SqlResult<Bytes> {
     debug!(
         handle = %String::from_utf8_lossy(handle),
         batch_count = parameters.len(),
         "prepared_statement_bind_started"
     );
 
-    let total_rows: usize = parameters.iter().map(|b| b.num_rows()).sum();
-    self.with_prepared_statement(handle, ctx, |stmt| {
-      stmt.bound_parameters = Some(parameters);
-      Ok(())
+    let rows = params::parameter_rows(&parameters)?;
+    let total_rows = rows.len();
+    let (binding, dropped) = self.with_prepared_statement(handle, ctx, |stmt| {
+      params::check_columns(&parameters, stmt.parameter_count)?;
+      if stmt.is_query && rows.len() > 1 {
+        return Err(SqlError::InvalidCommand(format!(
+          "a prepared query takes one parameter row, got {}",
+          rows.len()
+        )));
+      }
+      let binding = binding_handle(&statement_handle(handle));
+      let dropped = stmt.bindings.insert(Arc::new(Binding {
+        handle: binding.clone(),
+        rows,
+      }));
+      let dropped = dropped.and_then(|dropped| stmt.held.remove(&dropped));
+      Ok((binding, dropped))
     })?;
+    if let Some(dropped) = dropped {
+      self.statements.discard(&dropped);
+    }
 
     info!(
         handle = %String::from_utf8_lossy(handle),
@@ -1911,14 +2144,7 @@ impl SqlEngine {
         "prepared_statement_parameters_bound"
     );
 
-    Ok(())
-  }
-
-  /// Get the bound parameters for a prepared statement.
-  pub fn get_bound_parameters(&self, handle: &Bytes) -> SqlResult<Option<Vec<Arc<RecordBatch>>>> {
-    self.with_prepared_statement(handle, &InterceptContext::default(), |stmt| {
-      Ok(stmt.bound_parameters.clone())
-    })
+    Ok(binding)
   }
 
   /// Execute a prepared statement query.
@@ -1933,12 +2159,14 @@ impl SqlEngine {
       .await
   }
 
-  /// Execute the caller's prepared statement query.
+  /// Execute the caller's prepared statement query, with the binding its
+  /// handle names, so the schema and any binding error are reported here.
   ///
   /// # Errors
   ///
   /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
-  /// statement with that handle.
+  /// statement with that handle, and [`SqlError::InvalidCommand`] when the
+  /// bound values do not fit the statement.
   pub async fn execute_prepared_statement_query_with_context(
     &self,
     cmd: &CommandPreparedStatementQuery,
@@ -1947,16 +2175,25 @@ impl SqlEngine {
     let handle = cmd.prepared_statement_handle.clone();
     debug!(handle = %String::from_utf8_lossy(&handle), "prepared_statement_query_started");
 
-    let (query, _) = self.prepared_query(&handle, ctx, false)?;
+    let prepared = self.prepared_query(&handle, ctx, false)?;
 
     // A registered interceptor sees the query as the redeeming caller. A
     // claimed result is held for this caller's DoGet, as on the statement path.
-    if let Some(interception) = self.intercept_query(ctx, &query).await? {
+    if let Some(interception) = self
+      .intercept_prepared_query(ctx, &prepared.query, &prepared.params)
+      .await?
+    {
       let schema = interception.schema.clone();
       // A full cache only means DoGet produces the result again.
-      let held = self.statements.insert(ctx, &query, Some(interception)).ok();
+      let held = self
+        .statements
+        .insert(ctx, &prepared.key, Some(interception))
+        .ok();
       let replaced = self.with_prepared_statement(&handle, ctx, |stmt| {
-        Ok(std::mem::replace(&mut stmt.held_interception, held))
+        Ok(match held {
+          Some(held) => stmt.held.insert(handle.clone(), held),
+          None => stmt.held.remove(&handle),
+        })
       })?;
       if let Some(replaced) = replaced {
         self.statements.discard(&replaced);
@@ -1972,9 +2209,14 @@ impl SqlEngine {
       });
     }
 
-    // Use DataFusion to get the schema
-    let df = self.plan_client_query(ctx, &query).await?;
-
+    let df = self
+      .bound_query(ctx, &prepared.query, &prepared.params)
+      .await?;
+    if !prepared.params.is_empty() {
+      // Type-check the bound plan now, without reading any rows, so a value
+      // that does not fit fails here rather than at DoGet.
+      df.clone().into_optimized_plan().map_err(binding_error)?;
+    }
     let schema = df.schema().inner().clone();
 
     info!(
@@ -1983,7 +2225,7 @@ impl SqlEngine {
     );
 
     Ok(QueryResult {
-      handle: handle.clone(),
+      handle,
       schema,
       total_records: -1,
     })
@@ -2013,7 +2255,8 @@ impl SqlEngine {
   /// Get a streaming data source for a prepared statement query.
   ///
   /// Executes the query using DataFusion and returns a stream of record batches.
-  /// This avoids loading all data into memory at once for large result sets.
+  /// Table scans read lazily as the stream is polled, so a query holds only the batches in
+  /// flight plus what its operators buffer, such as a sort or a join's build side.
   pub async fn get_prepared_statement_data_stream(
     &self,
     handle: &Bytes,
@@ -2023,7 +2266,8 @@ impl SqlEngine {
       .await
   }
 
-  /// Get a streaming data source for the caller's prepared statement query.
+  /// Get a streaming data source for the caller's prepared statement query,
+  /// with the binding its handle names.
   ///
   /// # Errors
   ///
@@ -2036,17 +2280,22 @@ impl SqlEngine {
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_stream_requested");
 
-    let (query, held) = self.prepared_query(handle, ctx, true)?;
+    let prepared = self.prepared_query(handle, ctx, true)?;
 
     // Stream the result the interceptor produced for this caller at
-    // GetFlightInfo, if it is still held and the bound query is unchanged.
+    // GetFlightInfo, if it is still held and was produced from this binding.
     // Otherwise the interceptor runs again for the redeeming caller.
-    let held = held
+    let held = prepared
+      .held
       .and_then(|held| self.statements.remove(&held, ctx))
-      .and_then(|(held_query, held)| (held_query == query).then_some(held).flatten());
+      .and_then(|(held_key, held)| (held_key == prepared.key).then_some(held).flatten());
     let interception = match held {
       Some(held) => Some(held),
-      None => self.intercept_query(ctx, &query).await?,
+      None => {
+        self
+          .intercept_prepared_query(ctx, &prepared.query, &prepared.params)
+          .await?
+      }
     };
     if let Some(interception) = interception {
       let QueryInterception { schema, batches } = interception;
@@ -2059,13 +2308,14 @@ impl SqlEngine {
       return Ok((schema, QueryDataStream::new(Box::pin(stream))));
     }
 
-    // Execute using DataFusion
-    let df = self.plan_client_query(ctx, &query).await?;
+    let df = self
+      .bound_query(ctx, &prepared.query, &prepared.params)
+      .await?;
 
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = df.execute_stream().await.map_err(execution_error)?;
+    let stream = opened(df.execute_stream().await.map_err(execution_error)?).await?;
 
     info!(
         handle = %String::from_utf8_lossy(handle),
@@ -2085,55 +2335,102 @@ impl SqlEngine {
       .await
   }
 
-  /// Execute the caller's prepared statement update.
+  /// Execute the caller's prepared statement update with no parameter rows of
+  /// its own: with the binding a binding handle names, else as it is.
   ///
   /// # Errors
   ///
-  /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
-  /// statement with that handle.
+  /// As for
+  /// [`execute_prepared_statement_update_with_parameters`](Self::execute_prepared_statement_update_with_parameters).
   pub async fn execute_prepared_statement_update_with_context(
     &self,
     cmd: &CommandPreparedStatementUpdate,
     ctx: &InterceptContext,
   ) -> SqlResult<UpdateResult> {
+    self
+      .execute_prepared_statement_update_with_parameters(cmd, &[], ctx)
+      .await
+  }
+
+  /// Execute the caller's prepared statement update once per parameter row,
+  /// returning the summed record count.
+  ///
+  /// The rows are `parameters`, the batches streamed with the update. With
+  /// none, they are the binding a binding handle names; a statement handle's
+  /// latest binding is never used. With neither, the statement runs once as it
+  /// is. Rows run in order and the engine has no transactions, so a row that
+  /// fails stops the rest and leaves earlier rows applied.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
+  /// statement with that handle, and [`SqlError::InvalidCommand`] when it is a
+  /// query or its rows do not have one value per parameter.
+  pub async fn execute_prepared_statement_update_with_parameters(
+    &self,
+    cmd: &CommandPreparedStatementUpdate,
+    parameters: &[RecordBatch],
+    ctx: &InterceptContext,
+  ) -> SqlResult<UpdateResult> {
     let handle = &cmd.prepared_statement_handle;
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_update_started");
 
-    let (query, bound) = self.with_prepared_statement(handle, ctx, |stmt| {
+    let (query, parameter_count, binding) = self.with_prepared_statement(handle, ctx, |stmt| {
       if stmt.is_query {
         return Err(SqlError::InvalidCommand(
           "prepared statement is a query, not an update".to_string(),
         ));
       }
-      Ok((stmt.query.clone(), stmt.bound_parameters.clone()))
+      let binding = if is_binding_handle(handle) {
+        stmt.binding_for(handle)?
+      } else {
+        None
+      };
+      Ok((stmt.query.clone(), stmt.parameter_count, binding))
     })?;
 
-    let query = Self::bind_query(query, bound.as_deref())?;
-
-    // Give a registered interceptor first refusal on the bound statement, as
-    // the redeeming caller, exactly as on the statement update path.
-    if let Some(interceptor) = &self.interceptor
-      && let Some(record_count) = interceptor
-        .intercept_update_with_context(ctx, &query)
-        .await?
-    {
-      info!(
-          handle = %String::from_utf8_lossy(handle),
-          record_count,
-          "prepared_statement_update_intercepted"
-      );
-      return Ok(UpdateResult { record_count });
+    let rows = if !parameters.is_empty() {
+      params::check_columns(parameters, parameter_count)?;
+      params::parameter_rows(parameters)?
+    } else if let Some(binding) = binding {
+      binding.rows.clone()
+    } else {
+      vec![Vec::new()]
+    };
+    if let Some(row) = rows.iter().find(|row| row.len() != parameter_count) {
+      return Err(params::parameter_count_error(parameter_count, row.len()));
     }
 
-    // Execute the stored update via DataFusion
-    let store = store_for_caller(&self.store, ctx)
-      .await
-      .map_err(store_error)?;
-    let (path, record_count) = self.parse_and_execute_update_async(&store, &query).await?;
+    let mut caller_store: Option<Arc<dyn Store>> = None;
+    let mut record_count = 0;
+    for row in &rows {
+      // Give a registered interceptor first refusal on each row, as the
+      // redeeming caller, exactly as on the statement update path.
+      if let Some(interceptor) = &self.interceptor
+        && let Some(count) = interceptor
+          .intercept_prepared_update_with_context(ctx, &query, row)
+          .await?
+      {
+        record_count += count;
+        continue;
+      }
+      if caller_store.is_none() {
+        caller_store = Some(
+          store_for_caller(&self.store, ctx)
+            .await
+            .map_err(store_error)?,
+        );
+      }
+      let Some(store) = &caller_store else {
+        unreachable!("the caller's store was just resolved");
+      };
+      let (_, count) = self.execute_update(store, &query, row).await?;
+      record_count += count;
+    }
 
     info!(
         handle = %String::from_utf8_lossy(handle),
-        path = %path,
+        row_count = rows.len(),
         record_count,
         "prepared_statement_update_executed"
     );
@@ -2153,127 +2450,78 @@ impl SqlEngine {
     }
   }
 
-  /// The caller's prepared query `handle` with its bound parameters
-  /// substituted, and (when `take_held` is set) the handle of the interceptor
-  /// result held for it at `GetFlightInfo`, which is taken.
+  /// Consult a registered interceptor for a prepared `query` bound to
+  /// `params`, as the caller in `ctx`.
+  async fn intercept_prepared_query(
+    &self,
+    ctx: &InterceptContext,
+    query: &str,
+    params: &[ScalarValue],
+  ) -> SqlResult<Option<QueryInterception>> {
+    match &self.interceptor {
+      Some(interceptor) => {
+        interceptor
+          .intercept_prepared_query_with_context(ctx, query, params)
+          .await
+      }
+      None => Ok(None),
+    }
+  }
+
+  /// Plan the caller's `query` with `params` bound to its placeholders.
+  async fn bound_query(
+    &self,
+    ctx: &InterceptContext,
+    query: &str,
+    params: &[ScalarValue],
+  ) -> SqlResult<DataFrame> {
+    let df = self.plan_client_query(ctx, query).await?;
+    if params.is_empty() {
+      return Ok(df);
+    }
+    df.with_param_values(params.to_vec()).map_err(binding_error)
+  }
+
+  /// The caller's prepared query `handle` with the values of the binding it
+  /// names, and (when `take_held` is set) the handle of the interceptor result
+  /// held for it at `GetFlightInfo`, which is taken.
   fn prepared_query(
     &self,
     handle: &Bytes,
     ctx: &InterceptContext,
     take_held: bool,
-  ) -> SqlResult<(String, Option<Bytes>)> {
-    let (query, bound, held) = self.with_prepared_statement(handle, ctx, |stmt| {
-      if !stmt.is_query {
-        return Err(SqlError::InvalidCommand(
-          "prepared statement is not a query".to_string(),
-        ));
-      }
-      let held = if take_held {
-        stmt.held_interception.take()
-      } else {
-        None
-      };
-      Ok((stmt.query.clone(), stmt.bound_parameters.clone(), held))
-    })?;
-    Ok((Self::bind_query(query, bound.as_deref())?, held))
-  }
-
-  /// Substitute `bound` parameters into `query`, if any are bound.
-  fn bind_query(query: String, bound: Option<&[Arc<RecordBatch>]>) -> SqlResult<String> {
-    match bound {
-      Some(params) => Self::substitute_parameters(&query, params),
-      None => Ok(query),
-    }
-  }
-
-  /// Extract parameter schema from a query.
-  ///
-  /// For now, returns an empty schema - parameter binding is a future enhancement.
-  fn extract_parameter_schema(&self, _query: &str) -> Option<SchemaRef> {
-    // In a full implementation, we'd parse ? placeholders and infer types
-    // For now, return an empty schema indicating no parameters
-    Some(Arc::new(Schema::new(Vec::<Field>::new())))
-  }
-
-  /// Substitute bound parameters into a query string.
-  ///
-  /// Replaces `?` placeholders in order with SQL literal representations of the
-  /// values taken from the first row of the first parameter batch. Returns the
-  /// original query unchanged when no parameters are bound.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if scalar value serialisation fails or if there are fewer
-  /// bound values than `?` placeholders in the query.
-  fn substitute_parameters(query: &str, params: &[Arc<RecordBatch>]) -> SqlResult<String> {
-    use datafusion::common::ScalarValue;
-    use datafusion::logical_expr::Expr as DfExpr;
-    use datafusion::sql::unparser::Unparser;
-
-    if params.is_empty() {
-      return Ok(query.to_string());
-    }
-
-    let batch = &params[0];
-    if batch.num_rows() == 0 {
-      return Ok(query.to_string());
-    }
-
-    // Extract one scalar per column from the first row.
-    let unparser = Unparser::default();
-    let mut literals: Vec<String> = Vec::with_capacity(batch.num_columns());
-    for col_idx in 0..batch.num_columns() {
-      let scalar = ScalarValue::try_from_array(batch.column(col_idx), 0)
-        .map_err(|e| SqlError::Internal(format!("failed to extract parameter {col_idx}: {e}")))?;
-      let sql_expr = unparser
-        .expr_to_sql(&DfExpr::Literal(scalar, None))
-        .map_err(|e| SqlError::Internal(format!("failed to serialise parameter {col_idx}: {e}")))?;
-      literals.push(sql_expr.to_string());
-    }
-
-    // Replace each `?` placeholder (outside string literals) with the next value.
-    let mut result = String::with_capacity(query.len());
-    let mut param_idx = 0usize;
-    let chars: Vec<char> = query.chars().collect();
-    let mut i = 0;
-    let mut in_string = false;
-    let mut string_char = '"';
-
-    while i < chars.len() {
-      let c = chars[i];
-      match c {
-        '\'' | '"' if !in_string => {
-          in_string = true;
-          string_char = c;
-          result.push(c);
+  ) -> SqlResult<PreparedQuery> {
+    let (query, parameter_count, binding, held) =
+      self.with_prepared_statement(handle, ctx, |stmt| {
+        if !stmt.is_query {
+          return Err(SqlError::InvalidCommand(
+            "prepared statement is not a query".to_string(),
+          ));
         }
-        c if in_string && c == string_char => {
-          // Handle escaped quotes ('' or "")
-          if i + 1 < chars.len() && chars[i + 1] == string_char {
-            result.push(c);
-            result.push(c);
-            i += 2;
-            continue;
-          }
-          in_string = false;
-          result.push(c);
-        }
-        '?' if !in_string => {
-          let literal = literals.get(param_idx).ok_or_else(|| {
-            SqlError::InvalidCommand(format!(
-              "not enough bound parameters: placeholder {} has no value",
-              param_idx + 1
-            ))
-          })?;
-          result.push_str(literal);
-          param_idx += 1;
-        }
-        _ => result.push(c),
-      }
-      i += 1;
+        let binding = stmt.binding_for(handle)?;
+        let held = if take_held {
+          stmt.held.remove(handle)
+        } else {
+          None
+        };
+        Ok((stmt.query.clone(), stmt.parameter_count, binding, held))
+      })?;
+    let (params, key) = match binding {
+      Some(binding) => (
+        binding.rows.first().cloned().unwrap_or_default(),
+        format!("{query}\u{0}{}", String::from_utf8_lossy(&binding.handle)),
+      ),
+      None => (Vec::new(), query.clone()),
+    };
+    if params.len() != parameter_count {
+      return Err(params::parameter_count_error(parameter_count, params.len()));
     }
-
-    Ok(result)
+    Ok(PreparedQuery {
+      query,
+      params,
+      key,
+      held,
+    })
   }
 
   /// The table a single INSERT, UPDATE or DELETE writes to, taken from the
@@ -2383,6 +2631,7 @@ mod tests {
   use arrow_array::{Int64Array, RecordBatch};
   use arrow_flight::sql::CommandStatementQuery;
   use arrow_schema::{DataType, Field, Schema};
+  use datafusion::arrow::datatypes::i256;
 
   async fn create_test_store() -> Arc<dyn Store> {
     let store = Arc::new(MemoryStore::new());
@@ -3546,16 +3795,16 @@ mod tests {
       .unwrap();
     assert!(refused(prepared_update(&engine, &plain, &alice).await));
 
-    // With bound parameters, checked after substitution.
+    // With bound parameters, checked with the numbered statement.
     let bound = prepare_as(&engine, "DELETE FROM test.\"table\" WHERE id = ?", &alice)
       .await
       .unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Int64, false)]));
     let params = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![2]))]).unwrap();
-    engine
+    let binding = engine
       .bind_parameters_with_context(&bound, vec![Arc::new(params)], &alice)
       .unwrap();
-    assert!(refused(prepared_update(&engine, &bound, &alice).await));
+    assert!(refused(prepared_update(&engine, &binding, &alice).await));
 
     let rows = |engine: &SqlEngine| {
       let engine = engine.session_ctx();
@@ -5786,44 +6035,624 @@ mod tests {
     ));
   }
 
+  /// A parameter batch with one nullable column per array, named `$1`, `$2`, ….
+  fn param_batch(columns: Vec<arrow_array::ArrayRef>) -> RecordBatch {
+    let fields: Vec<Field> = columns
+      .iter()
+      .enumerate()
+      .map(|(i, column)| Field::new(format!("${}", i + 1), column.data_type().clone(), true))
+      .collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+  }
+
+  fn ints(values: &[i64]) -> arrow_array::ArrayRef {
+    Arc::new(Int64Array::from(values.to_vec()))
+  }
+
+  /// The first column of `batches`, as Int64 values.
+  fn first_column(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+      .iter()
+      .flat_map(|batch| {
+        batch
+          .column(0)
+          .as_any()
+          .downcast_ref::<Int64Array>()
+          .unwrap()
+          .values()
+          .to_vec()
+      })
+      .collect()
+  }
+
+  async fn prepare(engine: &SqlEngine, sql: &str) -> Bytes {
+    prepare_as(engine, sql, &InterceptContext::default())
+      .await
+      .unwrap()
+  }
+
+  fn bind(engine: &SqlEngine, handle: &Bytes, batch: RecordBatch) -> SqlResult<Bytes> {
+    engine.bind_parameters(handle, vec![Arc::new(batch)])
+  }
+
+  async fn get(engine: &SqlEngine, handle: &Bytes) -> SqlResult<Vec<RecordBatch>> {
+    prepared_get(engine, handle, &InterceptContext::default()).await
+  }
+
+  async fn update_with(
+    engine: &SqlEngine,
+    handle: &Bytes,
+    parameters: &[RecordBatch],
+  ) -> SqlResult<i64> {
+    let cmd = CommandPreparedStatementUpdate {
+      prepared_statement_handle: handle.clone(),
+    };
+    engine
+      .execute_prepared_statement_update_with_parameters(
+        &cmd,
+        parameters,
+        &InterceptContext::default(),
+      )
+      .await
+      .map(|result| result.record_count)
+  }
+
+  const SELECT_BY_ID: &str = "SELECT id FROM test.\"table\" WHERE id = ?";
+
   #[tokio::test]
-  async fn test_bind_parameters() {
-    use arrow_array::Int64Array;
-    use arrow_schema::{DataType, Field, Schema};
+  async fn test_each_bind_returns_its_own_handle() {
+    let engine = create_test_engine().await;
+    let handle = prepare(&engine, SELECT_BY_ID).await;
+
+    let first = bind(&engine, &handle, param_batch(vec![ints(&[1])])).unwrap();
+    // A client that adopted the returned handle binds through it.
+    let second = bind(&engine, &first, param_batch(vec![ints(&[2])])).unwrap();
+    assert_ne!(first, second);
+    for binding in [&first, &second] {
+      assert!(binding.starts_with(&handle));
+      assert_eq!(binding.iter().filter(|b| **b == b'#').count(), 1);
+    }
+
+    assert_eq!(first_column(&get(&engine, &first).await.unwrap()), vec![1]);
+    assert_eq!(first_column(&get(&engine, &second).await.unwrap()), vec![2]);
+    // The statement handle keeps the latest binding.
+    assert_eq!(first_column(&get(&engine, &handle).await.unwrap()), vec![2]);
+  }
+
+  #[tokio::test]
+  async fn test_interleaved_bindings_return_their_own_rows() {
+    let engine = create_test_engine().await;
+    let ctx = InterceptContext::default();
+    let handle = prepare(&engine, SELECT_BY_ID).await;
+
+    for reverse in [false, true] {
+      let a = bind(&engine, &handle, param_batch(vec![ints(&[1])])).unwrap();
+      prepared_info(&engine, &a, &ctx).await.unwrap();
+      let b = bind(&engine, &handle, param_batch(vec![ints(&[3])])).unwrap();
+      prepared_info(&engine, &b, &ctx).await.unwrap();
+
+      let order = if reverse { [&b, &a] } else { [&a, &b] };
+      let mut fetched = Vec::new();
+      for binding in order {
+        fetched.push((
+          binding.clone(),
+          first_column(&get(&engine, binding).await.unwrap()),
+        ));
+      }
+      for (binding, rows) in fetched {
+        let expected = if binding == a { vec![1] } else { vec![3] };
+        assert_eq!(rows, expected, "reverse={reverse}");
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn test_binding_errors_surface_before_do_get() {
+    use arrow_array::types::Int64Type;
 
     let engine = create_test_engine().await;
+    let ctx = InterceptContext::default();
+    let handle = prepare(&engine, SELECT_BY_ID).await;
 
-    // Create a prepared statement
-    let create_request = ActionCreatePreparedStatementRequest {
-      query: "SELECT * FROM test.\"table\"".to_string(),
-      transaction_id: None,
-    };
-    let create_result = engine
-      .create_prepared_statement(&create_request)
+    // A value count that does not match is refused at the bind.
+    let err = bind(&engine, &handle, param_batch(vec![ints(&[1]), ints(&[2])])).unwrap_err();
+    assert!(matches!(err, SqlError::InvalidCommand(_)), "{err}");
+
+    // A value whose type cannot compare fails at GetFlightInfo.
+    let list =
+      arrow_array::ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1)])]);
+    let binding = bind(&engine, &handle, param_batch(vec![Arc::new(list)])).unwrap();
+    assert!(prepared_info(&engine, &binding, &ctx).await.is_err());
+
+    // A prepared query takes one row.
+    let err = bind(&engine, &handle, param_batch(vec![ints(&[1, 2])])).unwrap_err();
+    assert!(err.to_string().contains("one parameter row"), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_flight_info_schema_matches_the_stream() {
+    use futures::TryStreamExt;
+
+    let engine = create_test_engine().await;
+    let ctx = InterceptContext::default();
+    let handle = prepare(&engine, "SELECT ? AS v").await;
+    let binding = bind(&engine, &handle, param_batch(vec![ints(&[7])])).unwrap();
+
+    let info = prepared_info(&engine, &binding, &ctx).await.unwrap();
+    let (schema, stream) = engine
+      .get_prepared_statement_data_stream_with_context(&binding, &ctx)
       .await
       .unwrap();
-    let handle = create_result.handle;
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert_eq!(info.schema.field(0).data_type(), &DataType::Int64);
+    assert_eq!(info.schema, schema);
+    assert_eq!(batches[0].schema(), schema);
+    assert_eq!(first_column(&batches), vec![7]);
+  }
 
-    // Create parameter batch
-    let param_schema = Arc::new(Schema::new(vec![Field::new(
-      "param1",
-      DataType::Int64,
-      false,
+  #[tokio::test]
+  async fn test_bindings_are_bounded_and_freed_on_close() {
+    let engine = create_test_engine().await;
+    let ctx = InterceptContext::default();
+    let handle = prepare(&engine, SELECT_BY_ID).await;
+
+    let first = bind(&engine, &handle, param_batch(vec![ints(&[1])])).unwrap();
+    let mut latest = first.clone();
+    for _ in 0..MAX_BINDINGS_PER_STATEMENT {
+      latest = bind(&engine, &handle, param_batch(vec![ints(&[2])])).unwrap();
+    }
+    let err = prepared_info(&engine, &first, &ctx).await.unwrap_err();
+    assert!(
+      matches!(err, SqlError::PreparedStatementNotFound(_)),
+      "{err}"
+    );
+    prepared_info(&engine, &latest, &ctx).await.unwrap();
+
+    // Closing through a binding handle closes the statement and its bindings.
+    let close = ActionClosePreparedStatementRequest {
+      prepared_statement_handle: latest.clone(),
+    };
+    engine.close_prepared_statement(&close).unwrap();
+    for gone in [&handle, &latest] {
+      let err = prepared_info(&engine, gone, &ctx).await.unwrap_err();
+      assert!(
+        matches!(err, SqlError::PreparedStatementNotFound(_)),
+        "{err}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_numbered_placeholders_and_comments() {
+    let engine = create_test_engine().await;
+
+    let handle = prepare(
+      &engine,
+      "SELECT id FROM test.\"table\" WHERE value = $1 AND id = $2",
+    )
+    .await;
+    let binding = bind(&engine, &handle, param_batch(vec![ints(&[20]), ints(&[2])])).unwrap();
+    assert_eq!(
+      first_column(&get(&engine, &binding).await.unwrap()),
+      vec![2]
+    );
+
+    let handle = prepare(
+      &engine,
+      "SELECT id FROM test.\"table\" -- which one?\nWHERE id = ? /* ? */",
+    )
+    .await;
+    let binding = bind(&engine, &handle, param_batch(vec![ints(&[3])])).unwrap();
+    assert_eq!(
+      first_column(&get(&engine, &binding).await.unwrap()),
+      vec![3]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_parameter_schema_lists_the_planned_types() {
+    let engine = create_test_engine().await;
+    for sql in [
+      "SELECT * FROM test.\"table\" WHERE id = ? AND value > ?",
+      "INSERT INTO test.\"table\" (id, value) VALUES (?, ?)",
+    ] {
+      let request = ActionCreatePreparedStatementRequest {
+        query: sql.to_string(),
+        transaction_id: None,
+      };
+      let result = engine.create_prepared_statement(&request).await.unwrap();
+      let schema = result.parameter_schema.unwrap();
+      let types: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
+      assert_eq!(types, vec![DataType::Int64, DataType::Int64], "{sql}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_parameters_keep_their_type_and_value() {
+    use arrow_array::{
+      Date64Array, Float32Array, Float64Array, Int32Array, TimestampMicrosecondArray,
+      TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+    };
+
+    let engine = create_test_engine().await;
+    let handle = prepare(&engine, "SELECT ? AS ts, ? AS f, ? AS d, ? AS n, ? AS x").await;
+
+    let zone = "+05:30";
+    let timestamps: Vec<arrow_array::ArrayRef> = vec![
+      Arc::new(TimestampSecondArray::from(vec![1_700_000_000]).with_timezone(zone)),
+      Arc::new(TimestampMillisecondArray::from(vec![1_700_000_000_123]).with_timezone(zone)),
+      Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456]).with_timezone(zone)),
+      Arc::new(TimestampNanosecondArray::from(vec![1_700_000_000_123_456_789]).with_timezone(zone)),
+    ];
+    for timestamp in timestamps {
+      let inputs: Vec<arrow_array::ArrayRef> = vec![
+        timestamp,
+        Arc::new(Float32Array::from(vec![1.1f32])),
+        Arc::new(Date64Array::from(vec![1_700_000_000_000])),
+        Arc::new(Float64Array::from(vec![f64::NAN])),
+        Arc::new(Int32Array::from(vec![None::<i32>])),
+      ];
+      let binding = bind(&engine, &handle, param_batch(inputs.clone())).unwrap();
+      let batches = get(&engine, &binding).await.unwrap();
+      let batch = &batches[0];
+      for (i, input) in inputs.iter().enumerate() {
+        let output = batch.column(i);
+        assert_eq!(output.data_type(), input.data_type(), "column {i}");
+        if i == 3 {
+          let nan = output.as_any().downcast_ref::<Float64Array>().unwrap();
+          assert!(nan.value(0).is_nan());
+        } else {
+          assert_eq!(output.to_data(), input.to_data(), "column {i}");
+        }
+      }
+    }
+  }
+
+  /// A store with a Decimal128(38, 2) and a Decimal256(76, 10) table, two rows
+  /// each that Float64 cannot tell apart.
+  async fn decimal_engine() -> (Arc<dyn Store>, SqlEngine, [i128; 2], [i256; 2]) {
+    use arrow_array::{Decimal128Array, Decimal256Array};
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let small = [
+      1_234_567_890_123_456_701_i128,
+      1_234_567_890_123_456_702_i128,
+    ];
+    let schema = Arc::new(Schema::new(vec![Field::new(
+      "amount",
+      DataType::Decimal128(38, 2),
+      true,
     )]));
-    let param_batch =
-      RecordBatch::try_new(param_schema, vec![Arc::new(Int64Array::from(vec![42]))]).unwrap();
-
-    // Bind parameters
-    engine
-      .bind_parameters(&handle, vec![Arc::new(param_batch)])
+    let column = Decimal128Array::from(small.to_vec())
+      .with_precision_and_scale(38, 2)
+      .unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap();
+    store
+      .put(DataPath::from(vec!["test", "small"]), schema, vec![batch])
+      .await
       .unwrap();
 
-    // Verify parameters are bound
-    let bound = engine.get_bound_parameters(&handle).unwrap();
-    assert!(bound.is_some());
-    let batches = bound.unwrap();
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].num_rows(), 1);
+    let large = [
+      i256::from_string("123456789012345678901234567890123456789012345678901234567890").unwrap(),
+      i256::from_string("123456789012345678901234567890123456789012345678901234567891").unwrap(),
+    ];
+    let schema = Arc::new(Schema::new(vec![Field::new(
+      "amount",
+      DataType::Decimal256(76, 10),
+      true,
+    )]));
+    let column = Decimal256Array::from(large.to_vec())
+      .with_precision_and_scale(76, 10)
+      .unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap();
+    store
+      .put(DataPath::from(vec!["test", "large"]), schema, vec![batch])
+      .await
+      .unwrap();
+
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    (store, engine, small, large)
+  }
+
+  #[tokio::test]
+  async fn test_decimal_parameters_round_trip_exactly() {
+    use arrow_array::{Decimal128Array, Decimal256Array};
+
+    let (_, engine, small, large) = decimal_engine().await;
+    let small_value = |v: i128| -> arrow_array::ArrayRef {
+      Arc::new(
+        Decimal128Array::from(vec![v])
+          .with_precision_and_scale(38, 2)
+          .unwrap(),
+      )
+    };
+    let large_value = |v: i256| -> arrow_array::ArrayRef {
+      Arc::new(
+        Decimal256Array::from(vec![v])
+          .with_precision_and_scale(76, 10)
+          .unwrap(),
+      )
+    };
+
+    // A filter matches exactly one of two rows Float64 would merge.
+    let filter = prepare(&engine, "SELECT amount FROM test.small WHERE amount = ?").await;
+    let binding = bind(&engine, &filter, param_batch(vec![small_value(small[0])])).unwrap();
+    let rows = get(&engine, &binding).await.unwrap();
+    let column = rows[0]
+      .column(0)
+      .as_any()
+      .downcast_ref::<Decimal128Array>()
+      .unwrap();
+    assert_eq!(column.values().to_vec(), vec![small[0]]);
+
+    let filter = prepare(&engine, "SELECT amount FROM test.large WHERE amount = ?").await;
+    let binding = bind(&engine, &filter, param_batch(vec![large_value(large[1])])).unwrap();
+    let rows = get(&engine, &binding).await.unwrap();
+    let column = rows[0]
+      .column(0)
+      .as_any()
+      .downcast_ref::<Decimal256Array>()
+      .unwrap();
+    assert_eq!(column.values().to_vec(), vec![large[1]]);
+
+    // An insert stores the exact value sent.
+    let inserted = small[1] + 1;
+    let insert = prepare(&engine, "INSERT INTO test.small (amount) VALUES (?)").await;
+    assert_eq!(
+      update_with(
+        &engine,
+        &insert,
+        &[param_batch(vec![small_value(inserted)])]
+      )
+      .await
+      .unwrap(),
+      1
+    );
+    let check = prepare(&engine, "SELECT amount FROM test.small WHERE amount = ?").await;
+    let binding = bind(&engine, &check, param_batch(vec![small_value(inserted)])).unwrap();
+    let rows = get(&engine, &binding).await.unwrap();
+    let column = rows[0]
+      .column(0)
+      .as_any()
+      .downcast_ref::<Decimal128Array>()
+      .unwrap();
+    assert_eq!(column.values().to_vec(), vec![inserted]);
+
+    let inserted = large[1].wrapping_add(i256::ONE);
+    let insert = prepare(&engine, "INSERT INTO test.large (amount) VALUES (?)").await;
+    assert_eq!(
+      update_with(
+        &engine,
+        &insert,
+        &[param_batch(vec![large_value(inserted)])]
+      )
+      .await
+      .unwrap(),
+      1
+    );
+    let check = prepare(&engine, "SELECT amount FROM test.large WHERE amount = ?").await;
+    let binding = bind(&engine, &check, param_batch(vec![large_value(inserted)])).unwrap();
+    let rows = get(&engine, &binding).await.unwrap();
+    let column = rows[0]
+      .column(0)
+      .as_any()
+      .downcast_ref::<Decimal256Array>()
+      .unwrap();
+    assert_eq!(column.values().to_vec(), vec![inserted]);
+  }
+
+  const INSERT_ROW: &str = "INSERT INTO test.\"table\" (id, value) VALUES (?, ?)";
+
+  #[tokio::test]
+  async fn test_prepared_insert_applies_every_streamed_row() {
+    let engine = create_test_engine().await;
+    let handle = prepare(&engine, INSERT_ROW).await;
+
+    // Three rows across two batches, all applied and counted.
+    let count = update_with(
+      &engine,
+      &handle,
+      &[
+        param_batch(vec![ints(&[4, 5]), ints(&[40, 50])]),
+        param_batch(vec![ints(&[6]), ints(&[60])]),
+      ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 3);
+
+    // A second execution uses its own values.
+    let count = update_with(
+      &engine,
+      &handle,
+      &[param_batch(vec![ints(&[7]), ints(&[70])])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+      table_rows(&engine).await,
+      vec![
+        (1, 10),
+        (2, 20),
+        (3, 30),
+        (4, 40),
+        (5, 50),
+        (6, 60),
+        (7, 70)
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_prepared_update_uses_only_the_binding_its_handle_names() {
+    let engine = create_test_engine().await;
+    let handle = prepare(&engine, INSERT_ROW).await;
+
+    // Bound through the query DoPut, as arrow-rs does, then run on the
+    // returned handle with no rows of its own.
+    let binding = bind(&engine, &handle, param_batch(vec![ints(&[4]), ints(&[40])])).unwrap();
+    assert_eq!(update_with(&engine, &binding, &[]).await.unwrap(), 1);
+
+    // The statement handle never falls back to the latest binding.
+    let err = update_with(&engine, &handle, &[]).await.unwrap_err();
+    assert!(matches!(err, SqlError::InvalidCommand(_)), "{err}");
+
+    // Streamed rows win over the binding the handle names.
+    let count = update_with(
+      &engine,
+      &binding,
+      &[param_batch(vec![ints(&[5]), ints(&[50])])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+      table_rows(&engine).await,
+      vec![(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]
+    );
+
+    // Rows with the wrong number of values write nothing.
+    let err = update_with(&engine, &handle, &[param_batch(vec![ints(&[6])])])
+      .await
+      .unwrap_err();
+    assert!(matches!(err, SqlError::InvalidCommand(_)), "{err}");
+    assert_eq!(table_rows(&engine).await.len(), 5);
+  }
+
+  #[tokio::test]
+  async fn test_prepared_update_and_delete_bind_per_row() {
+    let engine = create_test_engine().await;
+
+    let update = prepare(&engine, "UPDATE test.\"table\" SET value = ? WHERE id = ?").await;
+    let count = update_with(
+      &engine,
+      &update,
+      &[param_batch(vec![ints(&[11, 33]), ints(&[1, 3])])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+
+    let delete = prepare(&engine, "DELETE FROM test.\"table\" WHERE id = ?").await;
+    let count = update_with(&engine, &delete, &[param_batch(vec![ints(&[2, 9])])])
+      .await
+      .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(table_rows(&engine).await, vec![(1, 11), (3, 33)]);
+  }
+
+  #[tokio::test]
+  async fn test_prepared_upsert_refuses_parameters() {
+    let engine = create_test_engine().await;
+    let handle = prepare(
+      &engine,
+      "INSERT INTO test.\"table\" (id, value) VALUES (?, ?) ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+    let err = update_with(
+      &engine,
+      &handle,
+      &[param_batch(vec![ints(&[1]), ints(&[1])])],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SqlError::UnsupportedCommand(_)), "{err}");
+  }
+
+  /// Records the statements and values each prepared hook receives.
+  #[derive(Default)]
+  struct ParameterRecorder {
+    seen: std::sync::Mutex<Vec<(String, Vec<ScalarValue>)>>,
+  }
+
+  #[async_trait::async_trait]
+  impl crate::interceptor::StatementInterceptor for ParameterRecorder {
+    async fn intercept_update(&self, _sql: &str) -> SqlResult<Option<i64>> {
+      Ok(None)
+    }
+
+    async fn intercept_query(&self, _sql: &str) -> SqlResult<Option<QueryInterception>> {
+      Ok(None)
+    }
+
+    async fn intercept_prepared_query_with_context(
+      &self,
+      _ctx: &InterceptContext,
+      sql: &str,
+      parameters: &[ScalarValue],
+    ) -> SqlResult<Option<QueryInterception>> {
+      self
+        .seen
+        .lock()
+        .unwrap()
+        .push((sql.to_string(), parameters.to_vec()));
+      Ok(None)
+    }
+
+    async fn intercept_prepared_update_with_context(
+      &self,
+      _ctx: &InterceptContext,
+      sql: &str,
+      parameters: &[ScalarValue],
+    ) -> SqlResult<Option<i64>> {
+      self
+        .seen
+        .lock()
+        .unwrap()
+        .push((sql.to_string(), parameters.to_vec()));
+      Ok(Some(1))
+    }
+  }
+
+  #[tokio::test]
+  async fn test_interceptor_gets_numbered_statement_and_values() {
+    let mut engine = create_test_engine().await;
+    let recorder = Arc::new(ParameterRecorder::default());
+    engine.set_interceptor(recorder.clone());
+
+    let query = prepare(&engine, SELECT_BY_ID).await;
+    let binding = bind(&engine, &query, param_batch(vec![ints(&[2])])).unwrap();
+    assert_eq!(
+      first_column(&get(&engine, &binding).await.unwrap()),
+      vec![2]
+    );
+
+    // The interceptor claims each update row, so nothing is written.
+    let update = prepare(&engine, INSERT_ROW).await;
+    let count = update_with(
+      &engine,
+      &update,
+      &[param_batch(vec![ints(&[8, 9]), ints(&[80, 90])])],
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
+
+    let seen = recorder.seen.lock().unwrap().clone();
+    let numbered_insert = "INSERT INTO test.\"table\" (id, value) VALUES ($1, $2)";
+    assert_eq!(
+      seen,
+      vec![
+        (
+          "SELECT id FROM test.\"table\" WHERE id = $1".to_string(),
+          vec![ScalarValue::Int64(Some(2))]
+        ),
+        (
+          numbered_insert.to_string(),
+          vec![ScalarValue::Int64(Some(8)), ScalarValue::Int64(Some(80))]
+        ),
+        (
+          numbered_insert.to_string(),
+          vec![ScalarValue::Int64(Some(9)), ScalarValue::Int64(Some(90))]
+        ),
+      ]
+    );
   }
 
   #[tokio::test]
@@ -5835,25 +6664,6 @@ mod tests {
       result,
       Err(SqlError::PreparedStatementNotFound(_))
     ));
-  }
-
-  #[tokio::test]
-  async fn test_get_bound_parameters_none_initially() {
-    let engine = create_test_engine().await;
-
-    // Create a prepared statement
-    let create_request = ActionCreatePreparedStatementRequest {
-      query: "SELECT * FROM test.\"table\"".to_string(),
-      transaction_id: None,
-    };
-    let create_result = engine
-      .create_prepared_statement(&create_request)
-      .await
-      .unwrap();
-
-    // Initially no parameters bound
-    let bound = engine.get_bound_parameters(&create_result.handle).unwrap();
-    assert!(bound.is_none());
   }
 
   #[tokio::test]
@@ -7964,5 +8774,60 @@ mod tests {
       let status: Status = err.into();
       assert_eq!(status.code(), expected_code);
     }
+  }
+
+  fn refusal_stream(first: bool) -> SendableRecordBatchStream {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch =
+      RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+    let refusal = datafusion::error::DataFusionError::External(Box::new(
+      crate::Error::PermissionDenied("scan is not yours".to_string()),
+    ));
+    let items = if first {
+      vec![Err(refusal)]
+    } else {
+      vec![Ok(batch), Err(refusal)]
+    };
+    Box::pin(RecordBatchStreamAdapter::new(
+      schema,
+      futures::stream::iter(items),
+    ))
+  }
+
+  #[tokio::test]
+  async fn test_opened_fails_the_call_when_the_scan_fails_to_open() {
+    let err = opened(refusal_stream(true)).await.err().unwrap();
+    assert_eq!(
+      tonic::Status::from(err).code(),
+      tonic::Code::PermissionDenied
+    );
+  }
+
+  #[tokio::test]
+  async fn test_opened_keeps_an_empty_stream_empty() {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let empty: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+      schema,
+      futures::stream::empty(),
+    ));
+    let mut stream = opened(empty).await.unwrap();
+    assert!(futures::StreamExt::next(&mut stream).await.is_none());
+  }
+
+  #[tokio::test]
+  async fn test_refusal_mid_stream_keeps_its_status() {
+    let stream = opened(refusal_stream(false)).await.unwrap();
+    let mut stream = QueryDataStream::new(stream);
+    let first = futures::StreamExt::next(&mut stream).await.unwrap();
+    assert_eq!(first.unwrap().num_rows(), 1);
+    let err = futures::StreamExt::next(&mut stream)
+      .await
+      .unwrap()
+      .unwrap_err();
+    let FlightError::Tonic(status) = err else {
+      panic!("expected a status, got {err}");
+    };
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert_eq!(status.message(), "scan is not yours");
   }
 }
