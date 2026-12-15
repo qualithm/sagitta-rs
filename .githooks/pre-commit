@@ -1,31 +1,25 @@
 #!/bin/sh
-
+# Runs exactly the commands in .claude/checks.json, which match CI.
+# Enable once per clone: git config core.hooksPath .githooks
 set -e
 
-echo "Running pre-commit checks..."
-
-# Format
-echo "→ Running cargo fmt..."
-cargo fmt --all -- --check
-
-# Check
-echo "→ Running cargo check..."
-cargo check --workspace --all-targets
-
-# Clippy
-echo "→ Running cargo clippy..."
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Tests
-echo "→ Running cargo test..."
-cargo test --workspace
-
-# Deny (dependency audit)
-if command -v cargo-deny > /dev/null 2>&1; then
-  echo "→ Running cargo deny..."
-  cargo deny check
+# Refuse staged secrets before the checks; CI's gitleaks scan stays the authoritative one.
+echo "→ Scanning staged changes for secrets..."
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --pre-commit --staged --redact --no-banner --exit-code 1
 else
-  echo "⚠ cargo-deny not installed, skipping dependency audit"
+  echo "  gitleaks isn't installed, so staged changes weren't scanned"
 fi
 
-echo "✓ All pre-commit checks passed!"
+exec python3 - <<'PY'
+import json
+import subprocess
+import sys
+
+with open(".claude/checks.json", encoding="utf-8") as file:
+    commands = json.load(file)["commands"]
+for command in commands:
+    print(f"==> {command['run']}", flush=True)
+    if subprocess.run(command["run"], shell=True, check=False, cwd=command.get("dir", ".")).returncode != 0:
+        sys.exit(1)
+PY
