@@ -6,19 +6,70 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::common::ScalarValue;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::memory::MemoryStream;
 
-use crate::sql::SqlResult;
+use crate::sql::{SqlError, SqlResult};
 
-/// The materialized result of an intercepted query.
+/// The result of an intercepted query.
 ///
-/// Returned by [`StatementInterceptor::intercept_query`] to fully satisfy a
-/// `SELECT` outside the default DataFusion path (for example, a time-travel
-/// read against historical state).
-pub struct QueryInterception {
-  /// Arrow schema of the returned batches.
-  pub schema: SchemaRef,
-  /// The rows to stream back to the client.
-  pub batches: Vec<RecordBatch>,
+/// Returned by [`StatementInterceptor::intercept_query`] to satisfy a `SELECT`
+/// outside the default DataFusion path (for example, a time-travel read
+/// against historical state).
+pub enum QueryInterception {
+  /// Rows already built. The engine holds them for the caller's `DoGet` when
+  /// they fit its interception limits, and reports their row count.
+  Batches {
+    /// Arrow schema of the returned batches.
+    schema: SchemaRef,
+    /// The rows to send back to the client.
+    batches: Vec<RecordBatch>,
+  },
+  /// Rows produced as the stream is polled.
+  ///
+  /// The engine never polls the stream at `GetFlightInfo`: it holds the stream
+  /// for the caller's `DoGet` and sends each batch as it arrives, so the query
+  /// runs once and is never built in memory whole. The stream must not start
+  /// its work until first polled, since a held stream that is never redeemed
+  /// is dropped unpolled.
+  Stream(SendableRecordBatchStream),
+}
+
+impl QueryInterception {
+  /// Arrow schema of the result.
+  pub fn schema(&self) -> SchemaRef {
+    match self {
+      Self::Batches { schema, .. } => schema.clone(),
+      Self::Stream(stream) => stream.schema(),
+    }
+  }
+
+  /// Rows in the result, or `-1` when unknown until it is streamed.
+  pub fn total_records(&self) -> i64 {
+    match self {
+      Self::Batches { batches, .. } => batches.iter().map(|b| b.num_rows() as i64).sum(),
+      Self::Stream(_) => -1,
+    }
+  }
+
+  /// Arrow memory the result holds now: the batches, or nothing for a stream.
+  pub(crate) fn held_bytes(&self) -> usize {
+    match self {
+      Self::Batches { batches, .. } => batches.iter().map(|b| b.get_array_memory_size()).sum(),
+      Self::Stream(_) => 0,
+    }
+  }
+
+  /// The result as a stream of batches.
+  pub(crate) fn into_stream(self) -> SqlResult<SendableRecordBatchStream> {
+    match self {
+      Self::Batches { schema, batches } => Ok(Box::pin(
+        MemoryStream::try_new(batches, schema, None)
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))?,
+      )),
+      Self::Stream(stream) => Ok(stream),
+    }
+  }
 }
 
 /// Request context describing the caller that issued a request.
@@ -94,6 +145,8 @@ pub trait StatementInterceptor: Send + Sync {
   /// result briefly for that caller's `DoGet`. It consults the interceptor
   /// again at `DoGet` only when no held result matches the redeeming caller's
   /// [`InterceptContext`], so a ticket never bypasses the interceptor's checks.
+  /// Return [`QueryInterception::Stream`] for a result that may be large, so
+  /// it runs once, at `DoGet`, and is never held whole.
   ///
   /// # Errors
   ///

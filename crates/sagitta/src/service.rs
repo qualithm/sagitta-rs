@@ -298,6 +298,7 @@ pub struct SagittaServiceBuilder {
   session_extension: Option<SharedSessionExtension>,
   custom_actions: Vec<Arc<dyn CustomAction>>,
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
+  interception_limits: crate::InterceptionLimits,
 }
 
 impl SagittaServiceBuilder {
@@ -311,6 +312,7 @@ impl SagittaServiceBuilder {
       session_extension: None,
       custom_actions: Vec::new(),
       exchange_handlers: Vec::new(),
+      interception_limits: crate::InterceptionLimits::default(),
     }
   }
 
@@ -351,6 +353,13 @@ impl SagittaServiceBuilder {
     self
   }
 
+  /// Set the limits on interceptor results held between `GetFlightInfo` and `DoGet`.
+  #[must_use]
+  pub fn interception_limits(mut self, limits: crate::InterceptionLimits) -> Self {
+    self.interception_limits = limits;
+    self
+  }
+
   /// Register a custom action handler, discoverable via `ListActions` and invocable via
   /// `DoAction`.
   #[must_use]
@@ -377,6 +386,7 @@ impl SagittaServiceBuilder {
     if let Some(extension) = self.session_extension {
       sql_engine.set_session_extension(extension);
     }
+    sql_engine.set_interception_limits(self.interception_limits);
     SagittaService {
       metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema),
       sql_engine,
@@ -476,6 +486,14 @@ impl SagittaService {
   #[must_use]
   pub fn with_handle_limits(mut self, limits: HandleLimits) -> Self {
     self.sql_engine.set_handle_limits(limits);
+    self
+  }
+
+  /// Set the limits on interceptor results held between `GetFlightInfo` and
+  /// `DoGet`. Set them before serving. Returns `self` for chaining.
+  #[must_use]
+  pub fn with_interception_limits(mut self, limits: crate::InterceptionLimits) -> Self {
+    self.sql_engine.set_interception_limits(limits);
     self
   }
 
@@ -6359,7 +6377,7 @@ mod tests {
           vec![Arc::new(arrow_array::Int64Array::from(vec![1_i64]))],
         )
         .unwrap();
-        Ok(Some(crate::QueryInterception {
+        Ok(Some(crate::QueryInterception::Batches {
           schema,
           batches: vec![batch],
         }))
@@ -7211,6 +7229,31 @@ mod tests {
         "test user {index}"
       );
     }
+  }
+
+  /// The builder and the built service each pass interception limits to the SQL engine.
+  #[tokio::test]
+  async fn test_interception_limits_reach_the_engine() {
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let defaults = SagittaService::builder(store.clone()).build().await;
+    assert_eq!(
+      defaults.sql_engine.interception_limits(),
+      crate::InterceptionLimits::default()
+    );
+
+    let limits = crate::InterceptionLimits {
+      held_ttl: std::time::Duration::from_secs(1),
+      max_held: 2,
+      max_held_bytes: 3,
+    };
+    let built = SagittaService::builder(store.clone())
+      .interception_limits(limits)
+      .build()
+      .await;
+    assert_eq!(built.sql_engine.interception_limits(), limits);
+
+    let later = defaults.with_interception_limits(limits);
+    assert_eq!(later.sql_engine.interception_limits(), limits);
   }
 
   /// The builder takes the user store, catalog and schema names, interceptor, session
