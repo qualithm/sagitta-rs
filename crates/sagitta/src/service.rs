@@ -857,7 +857,7 @@ impl SagittaService {
       .next()
       .await
       .ok_or_else(|| Status::invalid_argument("empty do_exchange stream"))?
-      .map_err(|e| Status::invalid_argument(format!("failed to read first message: {e}")))?;
+      .map_err(|e| stream_read_status("failed to read first message", &e))?;
 
     let descriptor = first
       .flight_descriptor
@@ -1026,7 +1026,12 @@ impl SagittaService {
       .map_err(|_| {
         Status::invalid_argument(format!("failed to decode {what}: malformed ipc message"))
       })?
-      .map_err(|e| Status::invalid_argument(format!("failed to decode {what}: {e}")))?
+      .map_err(|e| match e {
+        FlightError::Tonic(status) => {
+          stream_read_status(&format!("failed to decode {what}"), &status)
+        }
+        other => Status::invalid_argument(format!("failed to decode {what}: {other}")),
+      })?
     {
       batches.push(batch);
     }
@@ -1053,7 +1058,7 @@ impl SagittaService {
       .next()
       .await
       .ok_or_else(|| Status::invalid_argument("empty do_put stream"))?
-      .map_err(|e| Status::invalid_argument(format!("failed to read first message: {e}")))?;
+      .map_err(|e| stream_read_status("failed to read first message", &e))?;
 
     let descriptor = first
       .flight_descriptor
@@ -1452,6 +1457,18 @@ impl SagittaService {
   }
 }
 
+/// The status for a call whose inbound stream failed with `error` while `context`: a message over
+/// the gRPC decode limit, which tonic reports as `OUT_OF_RANGE` naming the limit, is
+/// `RESOURCE_EXHAUSTED` with that text; any other failure is `INVALID_ARGUMENT`.
+fn stream_read_status(context: &str, error: &Status) -> Status {
+  match error.code() {
+    tonic::Code::OutOfRange | tonic::Code::ResourceExhausted => {
+      Status::resource_exhausted(format!("{context}: {}", error.message()))
+    }
+    _ => Status::invalid_argument(format!("{context}: {error}")),
+  }
+}
+
 /// Refuse a read-only caller with `PERMISSION_DENIED`.
 #[allow(clippy::result_large_err)]
 fn require_write(ctx: &InterceptContext) -> Result<(), Status> {
@@ -1668,11 +1685,16 @@ impl FlightServiceTrait for SagittaService {
     let ctx = Self::intercept_context(&user);
     let mut stream = request.into_inner();
 
-    // The first message's descriptor picks the handler. A transport error keeps its own code.
+    // The first message's descriptor picks the handler. A transport error keeps its own code,
+    // but an over-limit message is RESOURCE_EXHAUSTED as on every other read.
     let first = stream
       .next()
       .await
-      .ok_or_else(|| Status::invalid_argument("empty do_exchange stream"))??;
+      .ok_or_else(|| Status::invalid_argument("empty do_exchange stream"))?
+      .map_err(|e| match e.code() {
+        tonic::Code::OutOfRange => stream_read_status("failed to read first message", &e),
+        _ => e,
+      })?;
     let descriptor = first
       .flight_descriptor
       .clone()

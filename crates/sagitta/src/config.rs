@@ -231,6 +231,18 @@ pub struct ServerConfig {
   /// closes the connection. Defaults to 1024; `0` is treated as `1`.
   #[serde(default = "default_http2_max_local_error_reset_streams")]
   pub http2_max_local_error_reset_streams: usize,
+
+  /// The largest gRPC message the server accepts, in bytes. A larger DoPut or DoExchange data
+  /// message fails the call with `RESOURCE_EXHAUSTED` naming the limit; a larger request to any
+  /// other call fails with tonic's `OUT_OF_RANGE`. Raise
+  /// [`ServerConfig::max_decompressed_message_bytes`] with it. Defaults to 4 MiB; must be above 0.
+  #[serde(default = "default_max_decoding_message_size_bytes")]
+  pub max_decoding_message_size_bytes: u64,
+
+  /// The largest gRPC message the server sends, in bytes; a response message over it fails the
+  /// call (0 for no limit).
+  #[serde(default)]
+  pub max_encoding_message_size_bytes: u64,
 }
 
 impl Default for ServerConfig {
@@ -250,6 +262,8 @@ impl Default for ServerConfig {
       load_shed: default_load_shed(),
       http2_max_pending_accept_reset_streams: default_http2_max_pending_accept_reset_streams(),
       http2_max_local_error_reset_streams: default_http2_max_local_error_reset_streams(),
+      max_decoding_message_size_bytes: default_max_decoding_message_size_bytes(),
+      max_encoding_message_size_bytes: 0,
     }
   }
 }
@@ -283,6 +297,10 @@ fn default_http2_max_pending_accept_reset_streams() -> usize {
 
 fn default_http2_max_local_error_reset_streams() -> usize {
   1024
+}
+
+fn default_max_decoding_message_size_bytes() -> u64 {
+  4 * 1024 * 1024
 }
 
 fn default_max_decompressed_message_bytes() -> u64 {
@@ -492,6 +510,7 @@ impl Config {
   ///
   /// Returns an error if `listen_addr` is not a socket address, `logging.format` is neither
   /// `json` nor `pretty`, `logging.level` is not a valid filter,
+  /// `server.max_decoding_message_size_bytes` is 0,
   /// `server.http2_keepalive_timeout_secs` is 0 while `server.http2_keepalive_interval_secs` is
   /// not, `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0, or a `[[users]]`
   /// entry has an empty or repeated username or a password hash that is not a usable Argon2 PHC
@@ -526,6 +545,9 @@ impl Config {
       if let Err(e) = crate::auth::check_password_hash(&user.password_hash) {
         anyhow::bail!("users: `{}` has a bad password_hash: {e}", user.username);
       }
+    }
+    if self.server.max_decoding_message_size_bytes == 0 {
+      anyhow::bail!("server.max_decoding_message_size_bytes must be greater than 0");
     }
     if self.server.http2_keepalive_interval_secs > 0
       && self.server.http2_keepalive_timeout_secs == 0
@@ -618,6 +640,18 @@ handle_idle_timeout_ms = 1500
   }
 
   #[test]
+  fn test_validate_refuses_zero_decoding_limit() {
+    let mut config = Config::default();
+    config.server.max_decoding_message_size_bytes = 0;
+    let error = config.validate().unwrap_err();
+    assert!(
+      error
+        .to_string()
+        .contains("max_decoding_message_size_bytes")
+    );
+  }
+
+  #[test]
   fn test_validate_refuses_zero_ping_timeout() {
     let mut config = Config::default();
     config.server.http2_keepalive_timeout_secs = 0;
@@ -639,6 +673,11 @@ handle_idle_timeout_ms = 1500
     assert_eq!(config.server.tcp_keepalive_secs, 60);
     assert_eq!(config.server.http2_keepalive_interval_secs, 30);
     assert_eq!(config.server.http2_keepalive_timeout_secs, 10);
+    assert_eq!(
+      config.server.max_decoding_message_size_bytes,
+      4 * 1024 * 1024
+    );
+    assert_eq!(config.server.max_encoding_message_size_bytes, 0);
     assert_eq!(config.server.max_connection_age_secs, 300);
     assert_eq!(config.server.ipc_limits(), IpcLimits::default());
     assert_eq!(
@@ -899,6 +938,8 @@ handle_idle_timeout_ms = 1500
             tcp_keepalive_secs = 120
             http2_keepalive_interval_secs = 45
             http2_keepalive_timeout_secs = 5
+            max_decoding_message_size_bytes = 16777216
+            max_encoding_message_size_bytes = 8388608
             max_connections = 1000
             max_connection_age_secs = 600
         "#;
@@ -908,6 +949,14 @@ handle_idle_timeout_ms = 1500
     assert_eq!(config.server.tcp_keepalive_secs, 120);
     assert_eq!(config.server.http2_keepalive_interval_secs, 45);
     assert_eq!(config.server.http2_keepalive_timeout_secs, 5);
+    assert_eq!(
+      config.server.max_decoding_message_size_bytes,
+      16 * 1024 * 1024
+    );
+    assert_eq!(
+      config.server.max_encoding_message_size_bytes,
+      8 * 1024 * 1024
+    );
     assert_eq!(config.server.max_connections, 1000);
     assert_eq!(config.server.max_connection_age_secs, 600);
   }
