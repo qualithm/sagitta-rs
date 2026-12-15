@@ -28,8 +28,12 @@ format = "pretty"
 [server]
 # Graceful shutdown timeout in seconds
 shutdown_timeout_secs = 30
-# TCP keepalive interval in seconds (0 to disable)
+# Idle seconds before TCP keepalive probes start (0 to disable)
 tcp_keepalive_secs = 60
+# Seconds between HTTP/2 PINGs to each client, so a dead peer's connection closes (0 to disable)
+http2_keepalive_interval_secs = 30
+# Seconds to wait for a PING answer before closing the connection
+http2_keepalive_timeout_secs = 10
 # Maximum concurrent connections (0 for unlimited); under TLS a connection counts from accept, so
 # one still handshaking holds a slot until it finishes or times out
 max_connections = 0

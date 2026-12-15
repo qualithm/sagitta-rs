@@ -158,9 +158,20 @@ pub struct ServerConfig {
   #[serde(default = "default_shutdown_timeout_secs")]
   pub shutdown_timeout_secs: u64,
 
-  /// TCP keepalive interval in seconds (0 to disable).
+  /// Seconds an accepted connection sits idle before the kernel starts TCP keepalive probes
+  /// (0 to disable). Probes then go every 10 seconds, and 3 unanswered ones drop the connection.
   #[serde(default = "default_tcp_keepalive_secs")]
   pub tcp_keepalive_secs: u64,
+
+  /// Seconds between the HTTP/2 PINGs the server sends on each connection, so it closes one whose
+  /// peer stopped answering (0 to disable).
+  #[serde(default = "default_http2_keepalive_interval_secs")]
+  pub http2_keepalive_interval_secs: u64,
+
+  /// Seconds the server waits for a PING answer before it closes the connection; above 0 while
+  /// [`ServerConfig::http2_keepalive_interval_secs`] is.
+  #[serde(default = "default_http2_keepalive_timeout_secs")]
+  pub http2_keepalive_timeout_secs: u64,
 
   /// Maximum concurrent connections (0 for unlimited). Under TLS a connection counts from accept,
   /// so one still handshaking holds a slot until it finishes or times out.
@@ -227,6 +238,8 @@ impl Default for ServerConfig {
     Self {
       shutdown_timeout_secs: default_shutdown_timeout_secs(),
       tcp_keepalive_secs: default_tcp_keepalive_secs(),
+      http2_keepalive_interval_secs: default_http2_keepalive_interval_secs(),
+      http2_keepalive_timeout_secs: default_http2_keepalive_timeout_secs(),
       max_connections: 0,
       max_connection_age_secs: default_max_connection_age_secs(),
       max_decompressed_message_bytes: default_max_decompressed_message_bytes(),
@@ -278,6 +291,14 @@ fn default_max_decompressed_message_bytes() -> u64 {
 
 fn default_max_connection_age_secs() -> u64 {
   300
+}
+
+fn default_http2_keepalive_interval_secs() -> u64 {
+  30
+}
+
+fn default_http2_keepalive_timeout_secs() -> u64 {
+  10
 }
 
 fn default_shutdown_timeout_secs() -> u64 {
@@ -471,7 +492,8 @@ impl Config {
   ///
   /// Returns an error if `listen_addr` is not a socket address, `logging.format` is neither
   /// `json` nor `pretty`, `logging.level` is not a valid filter,
-  /// `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0, or a `[[users]]`
+  /// `server.http2_keepalive_timeout_secs` is 0 while `server.http2_keepalive_interval_secs` is
+  /// not, `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0, or a `[[users]]`
   /// entry has an empty or repeated username or a password hash that is not a usable Argon2 PHC
   /// string.
   pub fn validate(&self) -> anyhow::Result<()> {
@@ -504,6 +526,13 @@ impl Config {
       if let Err(e) = crate::auth::check_password_hash(&user.password_hash) {
         anyhow::bail!("users: `{}` has a bad password_hash: {e}", user.username);
       }
+    }
+    if self.server.http2_keepalive_interval_secs > 0
+      && self.server.http2_keepalive_timeout_secs == 0
+    {
+      anyhow::bail!(
+        "server.http2_keepalive_timeout_secs must be greater than 0 while http2_keepalive_interval_secs is set"
+      );
     }
     if let Some(tls) = &self.tls {
       if tls.tls_handshake_timeout_ms == 0 {
@@ -589,6 +618,17 @@ handle_idle_timeout_ms = 1500
   }
 
   #[test]
+  fn test_validate_refuses_zero_ping_timeout() {
+    let mut config = Config::default();
+    config.server.http2_keepalive_timeout_secs = 0;
+    let error = config.validate().unwrap_err();
+    assert!(error.to_string().contains("http2_keepalive_timeout_secs"));
+
+    config.server.http2_keepalive_interval_secs = 0;
+    config.validate().unwrap();
+  }
+
+  #[test]
   fn test_default_config() {
     let config = Config::default();
     assert_eq!(config.listen_addr, "0.0.0.0:50051");
@@ -597,6 +637,8 @@ handle_idle_timeout_ms = 1500
     assert_eq!(config.logging.format, "pretty");
     assert_eq!(config.server.shutdown_timeout_secs, 30);
     assert_eq!(config.server.tcp_keepalive_secs, 60);
+    assert_eq!(config.server.http2_keepalive_interval_secs, 30);
+    assert_eq!(config.server.http2_keepalive_timeout_secs, 10);
     assert_eq!(config.server.max_connection_age_secs, 300);
     assert_eq!(config.server.ipc_limits(), IpcLimits::default());
     assert_eq!(
@@ -855,6 +897,8 @@ handle_idle_timeout_ms = 1500
             [server]
             shutdown_timeout_secs = 60
             tcp_keepalive_secs = 120
+            http2_keepalive_interval_secs = 45
+            http2_keepalive_timeout_secs = 5
             max_connections = 1000
             max_connection_age_secs = 600
         "#;
@@ -862,6 +906,8 @@ handle_idle_timeout_ms = 1500
     let config = Config::parse_toml(toml).unwrap();
     assert_eq!(config.server.shutdown_timeout_secs, 60);
     assert_eq!(config.server.tcp_keepalive_secs, 120);
+    assert_eq!(config.server.http2_keepalive_interval_secs, 45);
+    assert_eq!(config.server.http2_keepalive_timeout_secs, 5);
     assert_eq!(config.server.max_connections, 1000);
     assert_eq!(config.server.max_connection_age_secs, 600);
   }
