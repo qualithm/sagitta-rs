@@ -7,10 +7,11 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::interceptor::InterceptContext;
 use crate::{DataPath, Error, Result};
-use arrow_array::RecordBatch;
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::prelude::Expr;
 use futures::TryStreamExt;
@@ -232,7 +233,8 @@ pub trait Store: Send + Sync {
   /// Store a dataset with its schema and data.
   ///
   /// Overwrites any existing dataset at the given path, unconditionally: it
-  /// checks no version. SQL statements that rewrite a table (UPDATE, DELETE,
+  /// checks no version. Callers pass batches that already match `schema` (see
+  /// [`conform_batch`]), and an implementation may refuse one that does not. SQL statements that rewrite a table (UPDATE, DELETE,
   /// ALTER TABLE, MERGE, upserts) read it and write it back with one `put`,
   /// so an implementation must leave the existing dataset intact when the
   /// write fails.
@@ -250,7 +252,8 @@ pub trait Store: Send + Sync {
 
   /// Append record batches to an existing dataset.
   ///
-  /// The batches must have a schema compatible with the existing dataset.
+  /// Callers pass batches that already match the dataset schema (see
+  /// [`conform_batch`]), and an implementation may refuse one that does not.
   /// Returns an error if the dataset does not exist.
   async fn append_batches(&self, path: &DataPath, batches: Vec<RecordBatch>) -> Result<()>;
 
@@ -265,10 +268,13 @@ pub trait Store: Send + Sync {
   /// application can layer its own protocol on top — for example a
   /// deduplication key in and a durability watermark out.
   ///
-  /// The default implementation appends the batches, creating the dataset on
-  /// first write, under the table's write lock (see [`Self::put`]), and
-  /// returns empty metadata. Backends that need request or
-  /// response metadata override this method.
+  /// The client's batches may name their columns in any order. The default
+  /// implementation conforms each one to the dataset schema with
+  /// [`conform_batch`] (to `schema` on the first write, which creates the
+  /// dataset), refusing the whole call with [`Error::InvalidRequest`] if any
+  /// does not fit. It appends under the table's write lock (see [`Self::put`])
+  /// and returns empty metadata. Backends that need request or response
+  /// metadata override this method, and should conform the same way.
   ///
   /// # Errors
   ///
@@ -282,10 +288,20 @@ pub trait Store: Send + Sync {
   ) -> Result<Bytes> {
     let _ = request_metadata;
     let _write = lock_table(path).await;
-    if self.contains(path).await? {
+    let exists = self.contains(path).await?;
+    let target = if exists {
+      self.get_schema(path).await?
+    } else {
+      schema
+    };
+    let batches = batches
+      .iter()
+      .map(|batch| conform_batch(batch, &target))
+      .collect::<Result<Vec<_>>>()?;
+    if exists {
       self.append_batches(path, batches).await?;
     } else {
-      self.put(path.clone(), schema, batches).await?;
+      self.put(path.clone(), target, batches).await?;
     }
     Ok(Bytes::new())
   }
@@ -485,6 +501,63 @@ pub async fn store_for_caller(
   )
 }
 
+/// `batch` in `schema`'s columns, matched by name: each column cast to the
+/// dataset type, refusing an overflow or any lossy cast, and a nullable column
+/// the batch lacks filled with nulls.
+///
+/// Every framework write path calls this before `put`, `append_batches` or
+/// `ingest`, so a stored batch always reads back with the dataset schema.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidRequest`] for a column the schema lacks, a missing
+/// non-nullable column, a value that does not cast, or a null in a
+/// non-nullable column.
+pub fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+  let source = batch.schema();
+  if let Some(unknown) = source
+    .fields()
+    .iter()
+    .find(|field| schema.field_with_name(field.name()).is_err())
+  {
+    return Err(Error::InvalidRequest(format!(
+      "column {} is not in the dataset schema",
+      unknown.name()
+    )));
+  }
+  let options = CastOptions {
+    safe: false,
+    ..CastOptions::default()
+  };
+  let columns = schema
+    .fields()
+    .iter()
+    .map(|field| {
+      let Ok(index) = source.index_of(field.name()) else {
+        if field.is_nullable() {
+          return Ok(new_null_array(field.data_type(), batch.num_rows()));
+        }
+        return Err(Error::InvalidRequest(format!(
+          "missing non-nullable column {}",
+          field.name()
+        )));
+      };
+      let column: ArrayRef = cast_with_options(batch.column(index), field.data_type(), &options)
+        .map_err(|e| Error::InvalidRequest(format!("column {}: {e}", field.name())))?;
+      if !field.is_nullable() && column.null_count() > 0 {
+        return Err(Error::InvalidRequest(format!(
+          "column {} is non-nullable but has nulls",
+          field.name()
+        )));
+      }
+      Ok(column)
+    })
+    .collect::<Result<Vec<_>>>()?;
+  let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+  RecordBatch::try_new_with_options(schema.clone(), columns, &options)
+    .map_err(|e| Error::InvalidRequest(e.to_string()))
+}
+
 /// Per-table write locks for the whole process, by table path. An entry
 /// lives while a writer holds or waits for its lock.
 static TABLE_LOCKS: LazyLock<StdMutex<HashMap<DataPath, Weak<AsyncMutex<()>>>>> =
@@ -617,5 +690,115 @@ mod tests {
     let store = MemoryStore::new();
     let txn_id = store.begin_transaction().await.unwrap();
     assert!(store.rollback_transaction(&txn_id).await.is_ok());
+  }
+
+  fn conform_target() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+      Field::new("id", DataType::Int32, false),
+      Field::new("note", DataType::Utf8, true),
+    ]))
+  }
+
+  fn int64(values: Vec<Option<i64>>) -> ArrayRef {
+    Arc::new(Int64Array::from(values))
+  }
+
+  fn batch_of(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+    RecordBatch::try_from_iter(columns).unwrap()
+  }
+
+  #[test]
+  fn test_conform_batch_matches_columns_by_name_and_casts() {
+    let notes: ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["a", "b"]));
+    let batch = batch_of(vec![("note", notes), ("id", int64(vec![Some(1), Some(2)]))]);
+    let conformed = conform_batch(&batch, &conform_target()).unwrap();
+    assert_eq!(conformed.schema(), conform_target());
+    let ids = conformed
+      .column(0)
+      .as_any()
+      .downcast_ref::<arrow_array::Int32Array>()
+      .unwrap();
+    assert_eq!(ids.values(), &[1, 2]);
+
+    // A nullable column the batch lacks is filled with nulls.
+    let batch = batch_of(vec![("id", int64(vec![Some(7)]))]);
+    let conformed = conform_batch(&batch, &conform_target()).unwrap();
+    assert_eq!(conformed.column(1).null_count(), 1);
+  }
+
+  #[test]
+  fn test_conform_batch_refuses_what_does_not_fit() {
+    let notes: ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["a"]));
+    let cases = [
+      batch_of(vec![("note", notes)]),
+      batch_of(vec![
+        ("id", int64(vec![Some(1)])),
+        ("extra", int64(vec![Some(1)])),
+      ]),
+      batch_of(vec![("id", int64(vec![Some(i64::MAX)]))]),
+      batch_of(vec![("id", int64(vec![None]))]),
+    ];
+    for batch in cases {
+      let result = conform_batch(&batch, &conform_target());
+      assert!(
+        matches!(result, Err(Error::InvalidRequest(_))),
+        "{batch:?}: {result:?}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_default_ingest_conforms_by_name_and_refuses_misfits() {
+    let store = make_store_with_data().await;
+    let schema = store.get_schema(&test_path()).await.unwrap();
+
+    let reordered = batch_of(vec![
+      ("val", int64(vec![Some(60)])),
+      ("id", int64(vec![Some(6)])),
+    ]);
+    store
+      .ingest(
+        &test_path(),
+        reordered.schema(),
+        vec![reordered],
+        Bytes::new(),
+      )
+      .await
+      .unwrap();
+
+    let missing = batch_of(vec![("id", int64(vec![Some(7)]))]);
+    let result = store
+      .ingest(&test_path(), missing.schema(), vec![missing], Bytes::new())
+      .await;
+    assert!(
+      matches!(result, Err(Error::InvalidRequest(_))),
+      "{result:?}"
+    );
+
+    let batches: Vec<RecordBatch> = store
+      .get_batches(&test_path())
+      .await
+      .unwrap()
+      .try_collect()
+      .await
+      .unwrap();
+    assert_eq!(batches.len(), 2);
+    let last = &batches[1];
+    assert_eq!(last.schema(), schema);
+    let ids = last
+      .column(0)
+      .as_any()
+      .downcast_ref::<Int64Array>()
+      .unwrap();
+    assert_eq!(ids.value(0), 6);
+
+    // The first write creates the dataset in the client's schema.
+    let path = DataPath::from(vec!["test", "fresh"]);
+    let fresh = batch_of(vec![("id", int64(vec![Some(1)]))]);
+    store
+      .ingest(&path, fresh.schema(), vec![fresh.clone()], Bytes::new())
+      .await
+      .unwrap();
+    assert_eq!(store.get_schema(&path).await.unwrap(), fresh.schema());
   }
 }

@@ -4,12 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use crate::{DataPath, Error, Result};
-use arrow_array::RecordBatch;
 use arrow_array::builder::{
   BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int8Builder,
   Int16Builder, Int32Builder, Int64Builder, ListBuilder, StringBuilder,
   TimestampMicrosecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
@@ -582,6 +582,26 @@ impl Store for MemoryStore {
     let entry = datasets
       .get_mut(path)
       .ok_or_else(|| Error::NotFound(path.to_string()))?;
+
+    // A batch in any other shape would make every later read of the table fail.
+    let fits = |batch: &RecordBatch| {
+      let fields = batch.schema_ref().fields();
+      fields.len() == entry.schema.fields().len()
+        && fields
+          .iter()
+          .zip(entry.schema.fields())
+          .zip(batch.columns())
+          .all(|((got, want), column)| {
+            got.name() == want.name()
+              && got.data_type() == want.data_type()
+              && (want.is_nullable() || column.null_count() == 0)
+          })
+    };
+    if !batches.iter().all(fits) {
+      return Err(Error::InvalidRequest(format!(
+        "batch does not match the schema of {path}"
+      )));
+    }
 
     for batch in batches {
       entry.batches.push(Arc::new(batch));
@@ -1187,6 +1207,57 @@ mod tests {
       .append_batches(&path, vec![create_test_batch(schema, 3)])
       .await;
     assert!(result.is_err());
+  }
+
+  #[tokio::test]
+  async fn test_append_batches_refuses_a_batch_off_the_schema() {
+    let store = MemoryStore::new();
+    let path = test_path();
+    let schema = test_schema();
+    store
+      .put(
+        path.clone(),
+        schema.clone(),
+        vec![create_test_batch(schema.clone(), 2)],
+      )
+      .await
+      .unwrap();
+
+    let renamed = Arc::new(Schema::new(vec![Field::new(
+      "other",
+      schema.field(0).data_type().clone(),
+      true,
+    )]));
+    let retyped = Arc::new(Schema::new(vec![Field::new(
+      schema.field(0).name(),
+      DataType::Int32,
+      true,
+    )]));
+    let nulls = RecordBatch::try_new(
+      Arc::new(Schema::new(vec![Field::new(
+        schema.field(0).name(),
+        schema.field(0).data_type().clone(),
+        true,
+      )])),
+      vec![arrow_array::new_null_array(schema.field(0).data_type(), 1)],
+    )
+    .unwrap();
+    for batch in [
+      create_test_batch(renamed, 1),
+      RecordBatch::try_new(
+        retyped,
+        vec![Arc::new(arrow_array::Int32Array::from(vec![1]))],
+      )
+      .unwrap(),
+      nulls,
+    ] {
+      let result = store.append_batches(&path, vec![batch]).await;
+      assert!(
+        matches!(result, Err(Error::InvalidRequest(_))),
+        "{result:?}"
+      );
+    }
+    assert_eq!(store.get(&path).await.unwrap().total_records, 2);
   }
 
   #[tokio::test]
