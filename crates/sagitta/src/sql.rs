@@ -33,6 +33,7 @@ use datafusion::logical_expr::{
   DropView, LogicalPlan, WriteOp,
 };
 use datafusion::physical_plan::memory::MemoryStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
   FromTable, Ident, ObjectName, OnInsert, Statement as SqlStatement, TableFactor as SqlTableFactor,
@@ -166,6 +167,22 @@ fn planning_error(e: datafusion::error::DataFusionError) -> SqlError {
 /// status, and anything else is internal.
 fn execution_error(e: datafusion::error::DataFusionError) -> SqlError {
   store_refusal(&e).unwrap_or_else(|| SqlError::QueryExecution(e.to_string()))
+}
+
+/// `stream` with its first batch already read, so a scan that fails as it opens fails the call
+/// with its status rather than the stream.
+async fn opened(mut stream: SendableRecordBatchStream) -> SqlResult<SendableRecordBatchStream> {
+  let schema = stream.schema();
+  let first = match futures::StreamExt::next(&mut stream).await {
+    None => {
+      let empty = futures::stream::empty();
+      return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, empty)));
+    }
+    Some(Ok(batch)) => batch,
+    Some(Err(e)) => return Err(execution_error(e)),
+  };
+  let rest = futures::StreamExt::chain(futures::stream::iter([Ok(first)]), stream);
+  Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rest)))
 }
 
 /// A store error looking up `table`: a refusal or an unreachable store keeps its status, anything
@@ -354,8 +371,10 @@ impl Stream for QueryDataStream {
     match Pin::new(&mut self.inner).poll_next(cx) {
       Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
       Poll::Ready(Some(Err(e))) => {
-        // Convert DataFusionError to FlightError
-        Poll::Ready(Some(Err(FlightError::ExternalError(Box::new(e)))))
+        // A store refusal raised mid-stream keeps its status, as one raised before the
+        // first batch does; anything else is internal.
+        let status = tonic::Status::from(execution_error(e));
+        Poll::Ready(Some(Err(FlightError::Tonic(Box::new(status)))))
       }
       Poll::Ready(None) => Poll::Ready(None),
       Poll::Pending => Poll::Pending,
@@ -788,7 +807,8 @@ impl SqlEngine {
   /// Get a streaming data source for a statement query ticket.
   ///
   /// Executes the query using DataFusion and returns a stream of record batches.
-  /// This avoids loading all data into memory at once for large result sets.
+  /// Table scans read lazily as the stream is polled, so a query holds only the batches in
+  /// flight plus what its operators buffer, such as a sort or a join's build side.
   pub async fn get_statement_query_data_stream(
     &self,
     ticket: &TicketStatementQuery,
@@ -848,7 +868,7 @@ impl SqlEngine {
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = df.execute_stream().await.map_err(execution_error)?;
+    let stream = opened(df.execute_stream().await.map_err(execution_error)?).await?;
 
     info!(
       statement_kind,
@@ -2013,7 +2033,8 @@ impl SqlEngine {
   /// Get a streaming data source for a prepared statement query.
   ///
   /// Executes the query using DataFusion and returns a stream of record batches.
-  /// This avoids loading all data into memory at once for large result sets.
+  /// Table scans read lazily as the stream is polled, so a query holds only the batches in
+  /// flight plus what its operators buffer, such as a sort or a join's build side.
   pub async fn get_prepared_statement_data_stream(
     &self,
     handle: &Bytes,
@@ -2065,7 +2086,7 @@ impl SqlEngine {
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = df.execute_stream().await.map_err(execution_error)?;
+    let stream = opened(df.execute_stream().await.map_err(execution_error)?).await?;
 
     info!(
         handle = %String::from_utf8_lossy(handle),
@@ -7964,5 +7985,60 @@ mod tests {
       let status: Status = err.into();
       assert_eq!(status.code(), expected_code);
     }
+  }
+
+  fn refusal_stream(first: bool) -> SendableRecordBatchStream {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch =
+      RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+    let refusal = datafusion::error::DataFusionError::External(Box::new(
+      crate::Error::PermissionDenied("scan is not yours".to_string()),
+    ));
+    let items = if first {
+      vec![Err(refusal)]
+    } else {
+      vec![Ok(batch), Err(refusal)]
+    };
+    Box::pin(RecordBatchStreamAdapter::new(
+      schema,
+      futures::stream::iter(items),
+    ))
+  }
+
+  #[tokio::test]
+  async fn test_opened_fails_the_call_when_the_scan_fails_to_open() {
+    let err = opened(refusal_stream(true)).await.err().unwrap();
+    assert_eq!(
+      tonic::Status::from(err).code(),
+      tonic::Code::PermissionDenied
+    );
+  }
+
+  #[tokio::test]
+  async fn test_opened_keeps_an_empty_stream_empty() {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let empty: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+      schema,
+      futures::stream::empty(),
+    ));
+    let mut stream = opened(empty).await.unwrap();
+    assert!(futures::StreamExt::next(&mut stream).await.is_none());
+  }
+
+  #[tokio::test]
+  async fn test_refusal_mid_stream_keeps_its_status() {
+    let stream = opened(refusal_stream(false)).await.unwrap();
+    let mut stream = QueryDataStream::new(stream);
+    let first = futures::StreamExt::next(&mut stream).await.unwrap();
+    assert_eq!(first.unwrap().num_rows(), 1);
+    let err = futures::StreamExt::next(&mut stream)
+      .await
+      .unwrap()
+      .unwrap_err();
+    let FlightError::Tonic(status) = err else {
+      panic!("expected a status, got {err}");
+    };
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert_eq!(status.message(), "scan is not yours");
   }
 }

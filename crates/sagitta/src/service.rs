@@ -1450,7 +1450,11 @@ impl SagittaService {
       .with_schema(schema)
       .build(stream)
       .map(|result| {
-        result.map_err(|e| crate::error::internal_status(format!("encoding error: {e}")))
+        result.map_err(|e| match e {
+          // A query stream's error already carries the status the caller sees.
+          FlightError::Tonic(status) => *status,
+          other => crate::error::internal_status(format!("encoding error: {other}")),
+        })
       });
 
     Ok(Box::pin(flight_stream))
@@ -7601,21 +7605,16 @@ mod tests {
 
   #[async_trait::async_trait]
   impl crate::Store for DenyBilling {
-    async fn scan_with_filters(
+    async fn scan_stream(
       &self,
       path: &DataPath,
-      projection: Option<&[usize]>,
-      filters: &[datafusion::logical_expr::Expr],
-      limit: Option<usize>,
-    ) -> crate::Result<Vec<Arc<arrow_array::RecordBatch>>> {
+      req: &crate::ScanRequest<'_>,
+    ) -> crate::Result<datafusion::execution::SendableRecordBatchStream> {
       if let Some(refusal) = *self.scan_refusal.lock().unwrap() {
         return Err(refusal());
       }
       Self::check(path)?;
-      self
-        .inner
-        .scan_with_filters(path, projection, filters, limit)
-        .await
+      self.inner.scan_stream(path, req).await
     }
     async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<Dataset>> {
       if self.refuse_list {
