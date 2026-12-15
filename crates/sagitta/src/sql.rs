@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -35,6 +36,12 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use datafusion::sql::sqlparser::ast::{
+  AssignmentTarget, ConflictTarget, Expr as SqlExpr, Ident, Insert as UpsertInsert, ObjectName,
+  OnConflictAction, OnInsert, Statement as SqlStatement, TableObject, visit_expressions_mut,
+};
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::parser::Parser as SqlParser;
 use futures::Stream;
 use prost::Message;
 use tracing::{debug, info, warn};
@@ -230,6 +237,76 @@ fn checked_path(segments: Vec<String>) -> SqlResult<DataPath> {
     }
     other => SqlError::Internal(other.to_string()),
   })
+}
+
+/// An identifier as DataFusion resolves it: quoted keeps its case, unquoted
+/// folds to lowercase.
+fn normalize_ident(ident: &Ident) -> String {
+  if ident.quote_style.is_some() {
+    ident.value.clone()
+  } else {
+    ident.value.to_lowercase()
+  }
+}
+
+/// The column an object name names: its last part, normalized.
+fn object_name_column(name: &ObjectName) -> SqlResult<String> {
+  name
+    .0
+    .last()
+    .and_then(|part| part.as_ident())
+    .map(normalize_ident)
+    .ok_or_else(|| SqlError::SyntaxError("invalid column name".to_string()))
+}
+
+/// A double-quoted SQL identifier.
+fn quote_sql_ident(name: &str) -> String {
+  format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Cast `batch` column by column to `schema`, refusing a NULL in a
+/// non-nullable column.
+fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> SqlResult<RecordBatch> {
+  let columns = schema
+    .fields()
+    .iter()
+    .zip(batch.columns())
+    .map(|(field, column)| datafusion::arrow::compute::cast(column, field.data_type()))
+    .collect::<Result<Vec<_>, _>>()?;
+  Ok(RecordBatch::try_new(schema.clone(), columns)?)
+}
+
+/// Point an ON CONFLICT DO UPDATE expression at the upsert's relations:
+/// `EXCLUDED.c` reads the statement row (`_nv`), and a bare or
+/// table-qualified column reads the existing row (`_existing`).
+fn rewrite_upsert_expr(expr: &mut SqlExpr, qualifiers: &[String]) {
+  let _ = visit_expressions_mut(expr, |e| {
+    match e {
+      SqlExpr::Identifier(ident) => {
+        let column = normalize_ident(ident);
+        *e = SqlExpr::CompoundIdentifier(vec![
+          Ident::new("_existing"),
+          Ident::with_quote('"', column),
+        ]);
+      }
+      SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
+        let qualifier = normalize_ident(&parts[0]);
+        let column = normalize_ident(&parts[1]);
+        let relation = if qualifier == "excluded" {
+          Some("_nv")
+        } else if qualifiers.contains(&qualifier) {
+          Some("_existing")
+        } else {
+          None
+        };
+        if let Some(relation) = relation {
+          *parts = vec![Ident::new(relation), Ident::with_quote('"', column)];
+        }
+      }
+      _ => {}
+    }
+    ControlFlow::<()>::Continue(())
+  });
 }
 
 /// Result of executing a SQL query via `CommandStatementQuery`.
@@ -1114,8 +1191,11 @@ impl SqlEngine {
     }
 
     // Handle INSERT...ON CONFLICT (not supported by DataFusion)
-    if query_upper.starts_with("INSERT") && query_upper.contains("ON CONFLICT") {
-      return self.execute_upsert(store, query).await;
+    if query_upper.starts_with("INSERT")
+      && query_upper.contains("ON CONFLICT")
+      && let Some(insert) = Self::parse_upsert(query)?
+    {
+      return self.execute_upsert(store, insert).await;
     }
 
     let ctx = self.statement_context(store).await?;
@@ -2297,232 +2377,292 @@ impl SqlEngine {
     Ok((target_path, affected_count))
   }
 
+  /// Parse `query` as a PostgreSQL `INSERT ... ON CONFLICT`.
+  ///
+  /// Returns `Ok(None)` for any other statement, including an `INSERT` whose
+  /// text merely contains `ON CONFLICT` inside a literal.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::SyntaxError`] when the statement does not parse.
+  fn parse_upsert(query: &str) -> SqlResult<Option<UpsertInsert>> {
+    let mut statements = SqlParser::parse_sql(&PostgreSqlDialect {}, query)
+      .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
+    if statements.len() != 1 {
+      return Ok(None);
+    }
+    match statements.pop() {
+      Some(SqlStatement::Insert(insert)) if matches!(insert.on, Some(OnInsert::OnConflict(_))) => {
+        Ok(Some(insert))
+      }
+      _ => Ok(None),
+    }
+  }
+
   /// Execute an INSERT...ON CONFLICT statement (PostgreSQL-style UPSERT).
   ///
   /// For DO NOTHING: inserts only non-conflicting rows.
-  /// For DO UPDATE: updates conflicting rows and inserts non-conflicting ones.
-  /// A NULL conflict key never conflicts, on either side.
+  /// For DO UPDATE: updates conflicting rows that pass the optional WHERE and
+  /// inserts non-conflicting ones. Every other existing row is kept.
+  /// A NULL in any conflict column never conflicts, on either side, and
+  /// conflict keys repeated within the statement are rejected.
   async fn execute_upsert(
     &self,
     store: &Arc<dyn Store>,
-    query: &str,
+    insert: UpsertInsert,
   ) -> SqlResult<(DataPath, i64)> {
-    let lower = query.trim().to_lowercase();
-    let original = query.trim();
+    let Some(OnInsert::OnConflict(on_conflict)) = insert.on else {
+      return Err(SqlError::SyntaxError(
+        "missing ON CONFLICT clause".to_string(),
+      ));
+    };
 
-    // Parse table name
-    let into_pos = lower
-      .find(" into ")
-      .ok_or_else(|| SqlError::SyntaxError("missing INTO clause".to_string()))?;
-    let after_into = &original[into_pos + 6..];
-    let table_end = after_into
-      .find(|c: char| c == '(' || c.is_whitespace())
-      .unwrap_or(after_into.len());
-    let table_name = after_into[..table_end].trim();
-    let path = self.parse_table_name(&table_name.to_lowercase())?;
+    if insert.returning.is_some() {
+      return Err(SqlError::UnsupportedCommand(
+        "RETURNING on INSERT ... ON CONFLICT".to_string(),
+      ));
+    }
+    let TableObject::TableName(table_name) = &insert.table else {
+      return Err(SqlError::UnsupportedCommand(
+        "ON CONFLICT into a table function or query".to_string(),
+      ));
+    };
+    let segments = table_name
+      .0
+      .iter()
+      .map(|part| {
+        part
+          .as_ident()
+          .map(normalize_ident)
+          .ok_or_else(|| SqlError::SyntaxError("invalid table name".to_string()))
+      })
+      .collect::<SqlResult<Vec<_>>>()?;
+    let table_qualifier = segments.last().cloned().unwrap_or_default();
+    let path = checked_path(segments)?;
 
     let target_schema = store
       .get_schema(&path)
       .await
       .map_err(|e| table_error(e, path.to_string()))?;
     let target_qualified = self.qualified_table_sql(&path)?;
-
-    // Parse column list from the original query (after table name)
-    let rest = &original[into_pos + 6 + table_end..];
-    let cols_start = rest
-      .find('(')
-      .ok_or_else(|| SqlError::SyntaxError("missing column list".to_string()))?;
-    let cols_end = rest
-      .find(')')
-      .ok_or_else(|| SqlError::SyntaxError("missing closing paren".to_string()))?;
-    let columns: Vec<String> = rest[cols_start + 1..cols_end]
-      .split(',')
-      .map(|c| c.trim().to_lowercase().trim_matches('"').to_string())
+    let target_columns: Vec<String> = target_schema
+      .fields()
+      .iter()
+      .map(|f| f.name().clone())
       .collect();
+    let require_column = |name: &str| -> SqlResult<()> {
+      if target_columns.iter().any(|c| c == name) {
+        Ok(())
+      } else {
+        Err(SqlError::SyntaxError(format!(
+          "column {name} does not exist in {path}"
+        )))
+      }
+    };
 
-    // Parse VALUES section (use original casing for literals)
-    let values_pos = lower
-      .find(" values ")
+    // Insert column list; an empty list means every target column in order.
+    let columns: Vec<String> = if insert.columns.is_empty() {
+      target_columns.clone()
+    } else {
+      insert
+        .columns
+        .iter()
+        .map(object_name_column)
+        .collect::<SqlResult<Vec<_>>>()?
+    };
+    for column in &columns {
+      require_column(column)?;
+    }
+
+    let conflict_columns: Vec<String> = match &on_conflict.conflict_target {
+      Some(ConflictTarget::Columns(idents)) if !idents.is_empty() => {
+        idents.iter().map(normalize_ident).collect()
+      }
+      _ => {
+        return Err(SqlError::UnsupportedCommand(
+          "ON CONFLICT requires a conflict column list".to_string(),
+        ));
+      }
+    };
+    for column in &conflict_columns {
+      require_column(column)?;
+      if !columns.contains(column) {
+        return Err(SqlError::SyntaxError(format!(
+          "conflict column {column} is not in the insert column list"
+        )));
+      }
+    }
+
+    let source = insert
+      .source
+      .as_ref()
       .ok_or_else(|| SqlError::SyntaxError("missing VALUES clause".to_string()))?;
-    let on_conflict_pos = lower
-      .find(" on conflict ")
-      .ok_or_else(|| SqlError::SyntaxError("missing ON CONFLICT clause".to_string()))?;
-    let values_section = original[values_pos + 8..on_conflict_pos].trim();
+    let col_list = columns
+      .iter()
+      .map(|c| quote_sql_ident(c))
+      .collect::<Vec<_>>()
+      .join(", ");
+    let values_subquery = format!("(SELECT * FROM ({source}) AS _src({col_list}))");
 
-    // Parse ON CONFLICT (key_col)
-    let after_conflict = &original[on_conflict_pos + 13..];
-    let conflict_start = after_conflict
-      .find('(')
-      .ok_or_else(|| SqlError::SyntaxError("missing conflict column".to_string()))?;
-    let conflict_end = after_conflict.find(')').ok_or_else(|| {
-      SqlError::SyntaxError("missing closing paren for conflict column".to_string())
-    })?;
-    let conflict_col = after_conflict[conflict_start + 1..conflict_end]
-      .trim()
-      .to_lowercase();
+    // Plain equality on every key column, so a NULL never matches.
+    let key_match = |left: &str, right: &str| -> String {
+      conflict_columns
+        .iter()
+        .map(|c| {
+          let c = quote_sql_ident(c);
+          format!("{left}.{c} = {right}.{c}")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+    };
 
-    // Determine action
-    let do_update = lower.contains("do update");
-    let do_nothing = lower.contains("do nothing");
+    let ctx = self.statement_context(store).await?;
+    let run = |sql: String| {
+      let ctx = ctx.clone();
+      async move {
+        let df = ctx
+          .sql_with_options(&sql, read_only_sql_options())
+          .await
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+        df.collect()
+          .await
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))
+      }
+    };
+    let row_count =
+      |batches: &[RecordBatch]| -> i64 { batches.iter().map(|b| b.num_rows() as i64).sum() };
 
-    if !do_update && !do_nothing {
-      return Err(SqlError::SyntaxError(
-        "ON CONFLICT requires DO UPDATE or DO NOTHING".to_string(),
+    // A key repeated within the statement would conflict with itself.
+    let keys = conflict_columns
+      .iter()
+      .map(|c| format!("_nv.{}", quote_sql_ident(c)))
+      .collect::<Vec<_>>();
+    let keys_not_null = keys
+      .iter()
+      .map(|k| format!("{k} IS NOT NULL"))
+      .collect::<Vec<_>>()
+      .join(" AND ");
+    let duplicate_query = format!(
+      "SELECT 1 FROM {values_subquery} _nv WHERE {keys_not_null} \
+       GROUP BY {} HAVING COUNT(*) > 1 LIMIT 1",
+      keys.join(", ")
+    );
+    if row_count(&run(duplicate_query).await?) > 0 {
+      return Err(SqlError::InvalidCommand(
+        "on conflict cannot affect a row twice: a conflict key repeats in the statement"
+          .to_string(),
       ));
     }
 
-    // Build VALUES subquery with column aliases
-    let col_list = columns.join(", ");
-    let values_subquery = format!("(SELECT * FROM (VALUES {values_section}) AS _nv({col_list}))");
-
-    let target_columns: Vec<&str> = target_schema
-      .fields()
+    let quoted_target: Vec<String> = target_columns.iter().map(|c| quote_sql_ident(c)).collect();
+    let insert_cols: Vec<String> = target_columns
       .iter()
-      .map(|f| f.name().as_str())
+      .map(|tc| {
+        let quoted = quote_sql_ident(tc);
+        if columns.contains(tc) {
+          format!("_nv.{quoted}")
+        } else {
+          format!("NULL AS {quoted}")
+        }
+      })
       .collect();
+    let new_rows_query = format!(
+      "SELECT {} FROM {values_subquery} _nv \
+       WHERE NOT EXISTS (SELECT 1 FROM {target_qualified} _t WHERE {})",
+      insert_cols.join(", "),
+      key_match("_t", "_nv")
+    );
 
-    let ctx = self.statement_context(store).await?;
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut affected_count: i64 = 0;
 
-    if do_nothing {
-      // Keep all existing rows as-is
-      let existing_query = format!(
-        "SELECT {} FROM {target_qualified}",
-        target_columns
+    match on_conflict.action {
+      OnConflictAction::DoNothing => {
+        let existing_query = format!(
+          "SELECT {} FROM {target_qualified}",
+          quoted_target.join(", ")
+        );
+        all_batches.extend(run(existing_query).await?);
+      }
+      OnConflictAction::DoUpdate(do_update) => {
+        let qualifiers: Vec<String> = std::iter::once(table_qualifier)
+          .chain(
+            insert
+              .table_alias
+              .as_ref()
+              .map(|a| normalize_ident(&a.alias)),
+          )
+          .collect();
+
+        let mut assignments: HashMap<String, String> = HashMap::new();
+        for assignment in do_update.assignments {
+          let column = match &assignment.target {
+            AssignmentTarget::ColumnName(name) => object_name_column(name)?,
+            AssignmentTarget::Tuple(_) => {
+              return Err(SqlError::UnsupportedCommand(
+                "tuple assignment in DO UPDATE".to_string(),
+              ));
+            }
+          };
+          require_column(&column)?;
+          let mut value = assignment.value;
+          rewrite_upsert_expr(&mut value, &qualifiers);
+          if assignments.insert(column, value.to_string()).is_some() {
+            return Err(SqlError::SyntaxError(
+              "a column is assigned more than once in DO UPDATE".to_string(),
+            ));
+          }
+        }
+        let condition = do_update.selection.map(|mut selection| {
+          rewrite_upsert_expr(&mut selection, &qualifiers);
+          selection.to_string()
+        });
+
+        // Existing rows no statement row conflicts with stay as they are.
+        let existing_query = format!(
+          "SELECT {} FROM {target_qualified} _t \
+           WHERE NOT EXISTS (SELECT 1 FROM {values_subquery} _nv WHERE {})",
+          quoted_target.join(", "),
+          key_match("_t", "_nv")
+        );
+        all_batches.extend(run(existing_query).await?);
+
+        // Conflicting rows take the SET values when the WHERE holds.
+        let update_cols: Vec<String> = target_columns
           .iter()
-          .map(|c| format!("\"{}\"", c))
-          .collect::<Vec<_>>()
-          .join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&existing_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      all_batches.extend(
-        df.collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?,
-      );
-
-      // Insert only non-conflicting new rows
-      let insert_cols: Vec<String> = target_columns
-        .iter()
-        .map(|tc| {
-          if let Some(idx) = columns.iter().position(|c| c == tc) {
-            format!("_nv.\"{}\"", columns[idx])
-          } else {
-            format!("NULL AS \"{}\"", tc)
-          }
-        })
-        .collect();
-      let new_query = format!(
-        "SELECT {} FROM {values_subquery} _nv \
-                 WHERE NOT EXISTS (SELECT 1 FROM {target_qualified} _t \
-                 WHERE _t.\"{conflict_col}\" = _nv.\"{conflict_col}\")",
-        insert_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&new_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      let new_batches = df
-        .collect()
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      affected_count += new_batches.iter().map(|b| b.num_rows() as i64).sum::<i64>();
-      all_batches.extend(new_batches);
-    } else {
-      // DO UPDATE
-
-      // Parse SET clause (replace EXCLUDED.col with _nv.col)
-      let set_pos = lower
-        .rfind(" set ")
-        .ok_or_else(|| SqlError::SyntaxError("missing SET in DO UPDATE".to_string()))?;
-      let set_clause = original[set_pos + 5..].trim();
-      let assignments = self.parse_upsert_set_assignments(set_clause)?;
-
-      // Non-conflicting existing rows
-      let existing_cols: Vec<String> = target_columns
-        .iter()
-        .map(|c| format!("\"{}\"", c))
-        .collect();
-      let existing_query = format!(
-        "SELECT {} FROM {target_qualified} _t \
-                 WHERE NOT EXISTS (SELECT 1 FROM {values_subquery} _nv \
-                 WHERE _nv.\"{conflict_col}\" = _t.\"{conflict_col}\")",
-        existing_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&existing_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      all_batches.extend(
-        df.collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?,
-      );
-
-      // Updated conflicting rows
-      let update_cols: Vec<String> = target_columns
-        .iter()
-        .map(|c| {
-          if let Some(expr) = assignments.get(*c) {
-            format!("{expr} AS \"{c}\"")
-          } else {
-            format!("_existing.\"{}\"", c)
-          }
-        })
-        .collect();
-      let updated_query = format!(
-        "SELECT {} FROM {target_qualified} _existing \
-                 INNER JOIN {values_subquery} _nv ON _existing.\"{conflict_col}\" = _nv.\"{conflict_col}\"",
-        update_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&updated_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      let updated_batches = df
-        .collect()
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      affected_count += updated_batches
-        .iter()
-        .map(|b| b.num_rows() as i64)
-        .sum::<i64>();
-      all_batches.extend(updated_batches);
-
-      // Non-conflicting new rows
-      let insert_cols: Vec<String> = target_columns
-        .iter()
-        .map(|tc| {
-          if let Some(idx) = columns.iter().position(|c| c == tc) {
-            format!("_nv.\"{}\"", columns[idx])
-          } else {
-            format!("NULL AS \"{}\"", tc)
-          }
-        })
-        .collect();
-      let new_query = format!(
-        "SELECT {} FROM {values_subquery} _nv \
-                 WHERE NOT EXISTS (SELECT 1 FROM {target_qualified} _t \
-                 WHERE _t.\"{conflict_col}\" = _nv.\"{conflict_col}\")",
-        insert_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&new_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      let new_batches = df
-        .collect()
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      affected_count += new_batches.iter().map(|b| b.num_rows() as i64).sum::<i64>();
-      all_batches.extend(new_batches);
+          .map(|c| {
+            let quoted = quote_sql_ident(c);
+            match (assignments.get(c), &condition) {
+              (Some(expr), Some(cond)) => {
+                format!("CASE WHEN ({cond}) THEN ({expr}) ELSE _existing.{quoted} END AS {quoted}")
+              }
+              (Some(expr), None) => format!("({expr}) AS {quoted}"),
+              (None, _) => format!("_existing.{quoted} AS {quoted}"),
+            }
+          })
+          .collect();
+        let join = format!(
+          "FROM {target_qualified} _existing INNER JOIN {values_subquery} _nv ON {}",
+          key_match("_existing", "_nv")
+        );
+        let updated_batches = run(format!("SELECT {} {join}", update_cols.join(", "))).await?;
+        affected_count += match &condition {
+          Some(cond) => row_count(&run(format!("SELECT 1 {join} WHERE ({cond})")).await?),
+          None => row_count(&updated_batches),
+        };
+        all_batches.extend(updated_batches);
+      }
     }
 
-    // Write back to target
+    let new_batches = run(new_rows_query).await?;
+    affected_count += row_count(&new_batches);
+    all_batches.extend(new_batches);
+
+    // Write back to target, in the target's column types.
+    let all_batches = all_batches
+      .iter()
+      .map(|batch| conform_batch(batch, &target_schema))
+      .collect::<SqlResult<Vec<_>>>()?;
     store
       .put(path.clone(), target_schema, all_batches)
       .await
@@ -2567,50 +2707,6 @@ impl SqlEngine {
         .trim_matches('"')
         .to_string();
       let expr = assign[eq_pos + 1..].trim().to_string();
-      assignments.insert(col, expr);
-    }
-    Ok(assignments)
-  }
-
-  /// Parse UPSERT SET assignments, replacing EXCLUDED references.
-  fn parse_upsert_set_assignments(&self, set_clause: &str) -> SqlResult<HashMap<String, String>> {
-    let mut assignments = HashMap::new();
-    for assign in self.split_top_level(set_clause, ',') {
-      let eq_pos = assign
-        .find('=')
-        .ok_or_else(|| SqlError::SyntaxError("invalid SET assignment".to_string()))?;
-      let col = assign[..eq_pos]
-        .trim()
-        .to_lowercase()
-        .trim_matches('"')
-        .to_string();
-      let expr = assign[eq_pos + 1..].trim().to_string();
-      // Replace EXCLUDED.col with _nv."col"
-      let expr = expr.replace("EXCLUDED.", "_nv.\"");
-      let expr = expr.replace("excluded.", "_nv.\"");
-      // Close any opened quotes from the replacement
-      let expr = if expr.contains("_nv.\"") && !expr.ends_with('"') {
-        // Find each _nv." and close the quote at the next word boundary
-        let mut result = String::new();
-        let mut chars = expr.chars().peekable();
-        while let Some(c) = chars.next() {
-          result.push(c);
-          if result.ends_with("_nv.\"") {
-            // Read until word boundary
-            while let Some(&next) = chars.peek() {
-              if next.is_alphanumeric() || next == '_' {
-                result.push(chars.next().unwrap());
-              } else {
-                break;
-              }
-            }
-            result.push('"');
-          }
-        }
-        result
-      } else {
-        expr
-      };
       assignments.insert(col, expr);
     }
     Ok(assignments)
@@ -6377,6 +6473,309 @@ mod tests {
         (Some(4), Some(400)),
       ]
     );
+  }
+
+  /// Put `test.m` with nullable Int64 `columns` and `rows`, and return an
+  /// engine over it.
+  async fn create_upsert_engine(
+    columns: &[&str],
+    rows: Vec<Vec<Option<i64>>>,
+  ) -> (Arc<dyn Store>, SqlEngine) {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let schema = Arc::new(Schema::new(
+      columns
+        .iter()
+        .map(|c| Field::new(*c, DataType::Int64, true))
+        .collect::<Vec<_>>(),
+    ));
+    let arrays = (0..columns.len())
+      .map(|i| {
+        Arc::new(Int64Array::from(
+          rows.iter().map(|row| row[i]).collect::<Vec<_>>(),
+        )) as arrow_array::ArrayRef
+      })
+      .collect();
+    let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+    store.put(upsert_path(), schema, vec![batch]).await.unwrap();
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    (store, engine)
+  }
+
+  fn upsert_path() -> DataPath {
+    DataPath::new(vec!["test".to_string(), "m".to_string()])
+  }
+
+  /// Read `test.m` back as sorted rows.
+  async fn read_upsert_rows(store: &Arc<dyn Store>) -> Vec<Vec<Option<i64>>> {
+    use arrow_array::Array;
+    use futures::TryStreamExt;
+    let stream = store.get_batches(&upsert_path()).await.unwrap();
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+      let columns: Vec<&Int64Array> = batch
+        .columns()
+        .iter()
+        .map(|c| c.as_any().downcast_ref::<Int64Array>().unwrap())
+        .collect();
+      for i in 0..batch.num_rows() {
+        rows.push(
+          columns
+            .iter()
+            .map(|c| (!c.is_null(i)).then(|| c.value(i)))
+            .collect(),
+        );
+      }
+    }
+    rows.sort();
+    rows
+  }
+
+  async fn try_upsert(engine: &SqlEngine, query: &str) -> SqlResult<i64> {
+    let cmd = CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    engine
+      .execute_statement_update(&cmd)
+      .await
+      .map(|r| r.record_count)
+  }
+
+  #[tokio::test]
+  async fn test_upsert_quoted_mixed_case_columns() {
+    let (store, engine) = create_upsert_engine(
+      &["Id", "Val"],
+      vec![vec![Some(1), Some(10)], vec![Some(2), Some(20)]],
+    )
+    .await;
+
+    let count = run_update(
+      &engine,
+      r#"INSERT INTO test.m ("Id", "Val") VALUES (1, 11), (3, 30) ON CONFLICT ("Id") DO UPDATE SET "Val" = EXCLUDED."Val""#,
+    )
+    .await;
+
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_upsert_rows(&store).await,
+      vec![
+        vec![Some(1), Some(11)],
+        vec![Some(2), Some(20)],
+        vec![Some(3), Some(30)],
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_multi_column_conflict_target() {
+    let (store, engine) = create_upsert_engine(
+      &["a", "b", "v"],
+      vec![
+        vec![Some(1), Some(1), Some(10)],
+        vec![Some(1), Some(2), Some(20)],
+      ],
+    )
+    .await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.m (a, b, v) VALUES (1, 2, 200), (2, 1, 300) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+    )
+    .await;
+
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_upsert_rows(&store).await,
+      vec![
+        vec![Some(1), Some(1), Some(10)],
+        vec![Some(1), Some(2), Some(200)],
+        vec![Some(2), Some(1), Some(300)],
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_do_update_where_updates_only_matching_rows() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (1, 100), (3, 300) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y WHERE n.y > 15",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![(None, Some(20)), (Some(1), Some(10)), (Some(3), Some(300))]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_do_update_reads_existing_row_bare_and_through_alias() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET y = y + EXCLUDED.y",
+    )
+    .await;
+    assert_eq!(count, 1);
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n AS t (id, y) VALUES (3, 7) ON CONFLICT (id) DO UPDATE SET y = t.y + EXCLUDED.y",
+    )
+    .await;
+    assert_eq!(count, 1);
+
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![(None, Some(20)), (Some(1), Some(15)), (Some(3), Some(37))]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_duplicate_keys_error_and_leave_table_unchanged() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    for query in [
+      "INSERT INTO test.n (id, y) VALUES (1, 100), (1, 200) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
+      "INSERT INTO test.n (id, y) VALUES (4, 100), (4, 200) ON CONFLICT (id) DO NOTHING",
+    ] {
+      let result = try_upsert(&engine, query).await;
+      assert!(
+        matches!(result, Err(SqlError::InvalidCommand(_))),
+        "{result:?}"
+      );
+      assert_eq!(
+        read_nullable_rows(&store).await,
+        upsert_null_key_rows_sorted()
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_upsert_repeated_null_keys_do_not_conflict() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (NULL, 1), (NULL, 2) ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+
+    assert_eq!(count, 2);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![
+        (None, Some(1)),
+        (None, Some(2)),
+        (None, Some(20)),
+        (Some(1), Some(10)),
+        (Some(3), Some(30)),
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_literal_does_not_change_the_action() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (1, length('do update set y = 0')) ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+
+    assert_eq!(count, 0);
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      upsert_null_key_rows_sorted()
+    );
+  }
+
+  #[tokio::test]
+  async fn test_insert_with_on_conflict_literal_is_a_plain_insert() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id, y) VALUES (7, length('on conflict'))",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    assert!(
+      read_nullable_rows(&store)
+        .await
+        .contains(&(Some(7), Some(11)))
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_without_column_list_and_with_omitted_columns() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n VALUES (1, 100) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
+    )
+    .await;
+    assert_eq!(count, 1);
+
+    let count = run_update(
+      &engine,
+      "INSERT INTO test.n (id) VALUES (9) ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+    assert_eq!(count, 1);
+
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      vec![
+        (None, Some(20)),
+        (Some(1), Some(100)),
+        (Some(3), Some(30)),
+        (Some(9), None),
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_upsert_rejects_unsupported_shapes() {
+    let (store, engine) = create_nullable_engine(upsert_null_key_rows()).await;
+
+    let cases = [
+      "INSERT INTO test.n (id, y) VALUES (1, 1) ON CONFLICT DO NOTHING",
+      "INSERT INTO test.n (y) VALUES (1) ON CONFLICT (id) DO NOTHING",
+      "INSERT INTO test.n (id, nope) VALUES (1, 1) ON CONFLICT (id) DO NOTHING",
+      "INSERT INTO test.n (id, y) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET nope = 1",
+      "INSERT INTO test.n (id, y) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET (id, y) = (1, 2)",
+      "INSERT INTO test.n (id, y) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET y = 1, y = 2",
+      "INSERT INTO test.n (id, y) VALUES (1, 1) ON CONFLICT (id) DO NOTHING RETURNING id",
+    ];
+    for query in cases {
+      let result = try_upsert(&engine, query).await;
+      assert!(
+        matches!(
+          result,
+          Err(SqlError::SyntaxError(_) | SqlError::UnsupportedCommand(_))
+        ),
+        "{query}: {result:?}"
+      );
+    }
+    assert_eq!(
+      read_nullable_rows(&store).await,
+      upsert_null_key_rows_sorted()
+    );
+  }
+
+  fn upsert_null_key_rows_sorted() -> Vec<(Option<i64>, Option<i64>)> {
+    let mut rows = upsert_null_key_rows();
+    rows.sort();
+    rows
   }
 
   #[tokio::test]
