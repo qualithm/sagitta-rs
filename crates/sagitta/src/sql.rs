@@ -37,8 +37,10 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
-  AssignmentTarget, ConflictTarget, Expr as SqlExpr, Ident, Insert as UpsertInsert, ObjectName,
-  OnConflictAction, OnInsert, Statement as SqlStatement, TableObject, visit_expressions_mut,
+  AssignmentTarget, ConflictTarget, Expr as SqlExpr, Ident, Insert as UpsertInsert,
+  Merge as SqlMerge, MergeAction, MergeClauseKind, MergeInsertKind, MergeUpdateKind, ObjectName,
+  OnConflictAction, OnInsert, Statement as SqlStatement, TableFactor as SqlTableFactor,
+  TableObject, visit_expressions_mut,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser as SqlParser;
@@ -274,6 +276,118 @@ fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> SqlResult<RecordBat
     .map(|(field, column)| datafusion::arrow::compute::cast(column, field.data_type()))
     .collect::<Result<Vec<_>, _>>()?;
   Ok(RecordBatch::try_new(schema.clone(), columns)?)
+}
+
+/// What a MERGE WHEN clause does to the row it picks.
+enum MergeEffect {
+  /// Set these columns to these SQL expressions (UPDATE or INSERT).
+  Write(HashMap<String, String>),
+  /// Remove the target row.
+  Delete,
+  /// Leave the row as it is (DO NOTHING).
+  Skip,
+}
+
+/// One MERGE WHEN clause: its optional AND condition and its effect.
+struct MergeStep {
+  condition: Option<String>,
+  effect: MergeEffect,
+}
+
+/// The store path a MERGE table names, and the name its columns are
+/// qualified with: the alias, or else the table's own name.
+fn merge_table(factor: &SqlTableFactor, role: &str) -> SqlResult<(DataPath, String)> {
+  let SqlTableFactor::Table {
+    name,
+    alias,
+    args: None,
+    with_hints,
+    version: None,
+    with_ordinality: false,
+    partitions,
+    json_path: None,
+    sample: None,
+    index_hints,
+  } = factor
+  else {
+    return Err(SqlError::UnsupportedCommand(format!(
+      "MERGE {role} must be a plain table"
+    )));
+  };
+  if !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty() {
+    return Err(SqlError::UnsupportedCommand(format!(
+      "MERGE {role} must be a plain table"
+    )));
+  }
+  if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+    return Err(SqlError::UnsupportedCommand(format!(
+      "column aliases on the MERGE {role}"
+    )));
+  }
+  let segments = name
+    .0
+    .iter()
+    .map(|part| {
+      part
+        .as_ident()
+        .map(normalize_ident)
+        .ok_or_else(|| SqlError::SyntaxError("invalid table name".to_string()))
+    })
+    .collect::<SqlResult<Vec<_>>>()?;
+  let reference = match alias {
+    Some(alias) => normalize_ident(&alias.name),
+    None => segments.last().cloned().unwrap_or_default(),
+  };
+  Ok((checked_path(segments)?, reference))
+}
+
+/// A SQL expression giving the 1-based index of the first step whose
+/// condition holds, or 0 when none does.
+fn merge_pick(steps: &[MergeStep]) -> String {
+  if steps.is_empty() {
+    return "0".to_string();
+  }
+  let arms = steps
+    .iter()
+    .enumerate()
+    .map(|(i, step)| {
+      let condition = step.condition.as_deref().unwrap_or("TRUE");
+      format!("WHEN ({condition}) THEN {}", i + 1)
+    })
+    .collect::<Vec<_>>()
+    .join(" ");
+  format!("CASE {arms} ELSE 0 END")
+}
+
+/// A SQL expression for `column`: the value the picked step writes, or
+/// `fallback` when the picked step writes none.
+fn merge_column(steps: &[MergeStep], pick: &str, column: &str, fallback: &str) -> String {
+  let arms = steps
+    .iter()
+    .enumerate()
+    .filter_map(|(i, step)| match &step.effect {
+      MergeEffect::Write(values) => values
+        .get(column)
+        .map(|value| format!("WHEN {} THEN ({value})", i + 1)),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
+  if arms.is_empty() {
+    fallback.to_string()
+  } else {
+    format!("CASE ({pick}) {} ELSE {fallback} END", arms.join(" "))
+  }
+}
+
+/// The comma-separated 1-based indexes of the steps whose effect matches.
+fn merge_effect_ids(steps: &[MergeStep], wanted: impl Fn(&MergeEffect) -> bool) -> String {
+  steps
+    .iter()
+    .enumerate()
+    .filter(|(_, step)| wanted(&step.effect))
+    .map(|(i, _)| (i + 1).to_string())
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// Point an ON CONFLICT DO UPDATE expression at the upsert's relations:
@@ -1187,7 +1301,14 @@ impl SqlEngine {
 
     // Handle MERGE / UPSERT (not supported by DataFusion)
     if query_upper.starts_with("MERGE") {
-      return self.execute_merge(store, query).await;
+      let mut statements = SqlParser::parse_sql(&PostgreSqlDialect {}, query)
+        .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
+      return match (statements.pop(), statements.is_empty()) {
+        (Some(SqlStatement::Merge(merge)), true) => self.execute_merge(store, merge).await,
+        _ => Err(SqlError::SyntaxError(
+          "expected a single MERGE statement".to_string(),
+        )),
+      };
     }
 
     // Handle INSERT...ON CONFLICT (not supported by DataFusion)
@@ -2182,194 +2303,300 @@ impl SqlEngine {
 
   /// Execute a MERGE statement (SQL:2003 MERGE syntax).
   ///
-  /// Executes the merge by building equivalent SQL queries for each WHEN
-  /// clause and combining results via UNION ALL.
-  async fn execute_merge(&self, store: &Arc<dyn Store>, query: &str) -> SqlResult<(DataPath, i64)> {
-    let lower = query.trim().to_lowercase();
-    let original = query.trim();
+  /// Each target row with a source match takes the first `WHEN MATCHED`
+  /// clause whose condition holds, and each unmatched source row the first
+  /// `WHEN NOT MATCHED` clause. Rows no clause picks stay as they were. A
+  /// target row with more than one source match fails the statement.
+  async fn execute_merge(
+    &self,
+    store: &Arc<dyn Store>,
+    merge: SqlMerge,
+  ) -> SqlResult<(DataPath, i64)> {
+    if merge.output.is_some() {
+      return Err(SqlError::UnsupportedCommand(
+        "MERGE with an OUTPUT clause".to_string(),
+      ));
+    }
 
-    // Find keyword positions
-    let into_pos = lower
-      .find(" into ")
-      .ok_or_else(|| SqlError::SyntaxError("missing INTO in MERGE".to_string()))?;
-    let using_pos = lower
-      .find(" using ")
-      .ok_or_else(|| SqlError::SyntaxError("missing USING in MERGE".to_string()))?;
-    let on_pos = lower[using_pos + 7..]
-      .find(" on ")
-      .map(|p| using_pos + 7 + p)
-      .ok_or_else(|| SqlError::SyntaxError("missing ON in MERGE".to_string()))?;
-
-    // Extract target and source with optional aliases
-    let target_part = original[into_pos + 6..using_pos].trim();
-    let source_part = original[using_pos + 7..on_pos].trim();
-
-    let (target_table, target_alias) = self.split_table_alias(target_part);
-    let (source_table, source_alias) = self.split_table_alias(source_part);
-
-    let target_path = self.parse_table_name(&target_table.to_lowercase())?;
-    let source_path = self.parse_table_name(&source_table.to_lowercase())?;
-
-    // Verify both tables exist
+    let (target_path, target_ref) = merge_table(&merge.table, "target")?;
     let target_schema = store
       .get_schema(&target_path)
       .await
       .map_err(|e| table_error(e, target_path.to_string()))?;
-    store
-      .get_schema(&source_path)
-      .await
-      .map_err(|e| table_error(e, source_path.to_string()))?;
-
     let target_sql = self.qualified_table_sql(&target_path)?;
-    let source_sql = self.qualified_table_sql(&source_path)?;
-    let t_alias = target_alias.unwrap_or("_t");
-    let s_alias = source_alias.unwrap_or("_s");
 
-    // Find WHEN clauses (ensure "when matched" is not "when not matched")
-    let when_not_matched_pos = lower.find(" when not matched ");
-    let when_matched_pos = lower
-      .find(" when matched ")
-      .filter(|&p| when_not_matched_pos.is_none_or(|wnm| p != wnm + 4));
-
-    // Extract ON condition (between ON and first WHEN clause)
-    let first_when = when_matched_pos
-      .into_iter()
-      .chain(when_not_matched_pos)
-      .min()
-      .unwrap_or(original.len());
-    let on_condition = original[on_pos + 4..first_when].trim();
-
-    // Parse WHEN MATCHED THEN UPDATE SET ...
-    let update_assignments = if let Some(wm_pos) = when_matched_pos {
-      let clause_end = when_not_matched_pos
-        .filter(|&p| p > wm_pos)
-        .unwrap_or(original.len());
-      let clause = &original[wm_pos..clause_end];
-      let clause_lower = clause.to_lowercase();
-      if let Some(set_offset) = clause_lower.find(" set ") {
-        let set_str = clause[set_offset + 5..].trim();
-        Some(self.parse_set_assignments(set_str)?)
-      } else {
-        None
+    let (source_sql, source_ref) = match &merge.source {
+      SqlTableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias: Some(alias),
+        sample: None,
+      } if alias.columns.is_empty() => (format!("({subquery})"), normalize_ident(&alias.name)),
+      factor @ SqlTableFactor::Table { .. } => {
+        let (source_path, source_ref) = merge_table(factor, "source")?;
+        store
+          .get_schema(&source_path)
+          .await
+          .map_err(|e| table_error(e, source_path.to_string()))?;
+        (self.qualified_table_sql(&source_path)?, source_ref)
       }
-    } else {
-      None
-    };
-
-    // Parse WHEN NOT MATCHED THEN INSERT (cols) VALUES (exprs)
-    let insert_clause = if let Some(wnm_pos) = when_not_matched_pos {
-      let clause_end = when_matched_pos
-        .filter(|&p| p > wnm_pos)
-        .unwrap_or(original.len());
-      let clause = &original[wnm_pos..clause_end];
-      let clause_lower = clause.to_lowercase();
-      if let Some(insert_offset) = clause_lower.find(" insert ") {
-        let insert_str = clause[insert_offset + 8..].trim();
-        Some(self.parse_insert_columns_values(insert_str)?)
-      } else {
-        None
+      _ => {
+        return Err(SqlError::UnsupportedCommand(
+          "MERGE source must be a table or an aliased subquery".to_string(),
+        ));
       }
-    } else {
-      None
     };
+    if source_ref == target_ref {
+      return Err(SqlError::SyntaxError(
+        "MERGE target and source need distinct names; add an alias".to_string(),
+      ));
+    }
 
-    let target_columns: Vec<&str> = target_schema
+    let target_columns: Vec<String> = target_schema
       .fields()
       .iter()
-      .map(|f| f.name().as_str())
+      .map(|f| f.name().clone())
       .collect();
+    let require_column = |name: &str| -> SqlResult<()> {
+      if target_columns.iter().any(|c| c == name) {
+        Ok(())
+      } else {
+        Err(SqlError::SyntaxError(format!(
+          "column {name} does not exist in {target_path}"
+        )))
+      }
+    };
 
+    // Sort the WHEN clauses into matched and not-matched lists, in order.
+    let mut matched: Vec<MergeStep> = Vec::new();
+    let mut not_matched: Vec<MergeStep> = Vec::new();
+    for clause in merge.clauses {
+      let condition = clause.predicate.as_ref().map(ToString::to_string);
+      match (clause.clause_kind, clause.action) {
+        (MergeClauseKind::Matched, MergeAction::Update(update)) => {
+          if update.update_predicate.is_some() || update.delete_predicate.is_some() {
+            return Err(SqlError::UnsupportedCommand(
+              "WHERE on a MERGE UPDATE action".to_string(),
+            ));
+          }
+          let MergeUpdateKind::Set(assignments) = update.kind else {
+            return Err(SqlError::UnsupportedCommand(
+              "MERGE UPDATE SET *".to_string(),
+            ));
+          };
+          let mut values = HashMap::new();
+          for assignment in assignments {
+            let column = match &assignment.target {
+              AssignmentTarget::ColumnName(name) => object_name_column(name)?,
+              AssignmentTarget::Tuple(_) => {
+                return Err(SqlError::UnsupportedCommand(
+                  "tuple assignment in MERGE UPDATE".to_string(),
+                ));
+              }
+            };
+            require_column(&column)?;
+            if values
+              .insert(column, assignment.value.to_string())
+              .is_some()
+            {
+              return Err(SqlError::SyntaxError(
+                "a column is assigned more than once in MERGE UPDATE".to_string(),
+              ));
+            }
+          }
+          matched.push(MergeStep {
+            condition,
+            effect: MergeEffect::Write(values),
+          });
+        }
+        (MergeClauseKind::Matched, MergeAction::Delete { .. }) => matched.push(MergeStep {
+          condition,
+          effect: MergeEffect::Delete,
+        }),
+        (
+          kind @ (MergeClauseKind::Matched
+          | MergeClauseKind::NotMatched
+          | MergeClauseKind::NotMatchedByTarget),
+          MergeAction::DoNothing { .. },
+        ) => {
+          let step = MergeStep {
+            condition,
+            effect: MergeEffect::Skip,
+          };
+          if matches!(kind, MergeClauseKind::Matched) {
+            matched.push(step);
+          } else {
+            not_matched.push(step);
+          }
+        }
+        (
+          MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
+          MergeAction::Insert(insert),
+        ) => {
+          if insert.insert_predicate.is_some() {
+            return Err(SqlError::UnsupportedCommand(
+              "WHERE on a MERGE INSERT action".to_string(),
+            ));
+          }
+          let MergeInsertKind::Values(values) = insert.kind else {
+            return Err(SqlError::UnsupportedCommand(
+              "MERGE INSERT without a VALUES list".to_string(),
+            ));
+          };
+          let [row] = values.rows.as_slice() else {
+            return Err(SqlError::SyntaxError(
+              "MERGE INSERT takes exactly one VALUES row".to_string(),
+            ));
+          };
+          let columns: Vec<String> = if insert.columns.is_empty() {
+            target_columns.clone()
+          } else {
+            insert
+              .columns
+              .iter()
+              .map(object_name_column)
+              .collect::<SqlResult<Vec<_>>>()?
+          };
+          if columns.len() != row.content.len() {
+            return Err(SqlError::SyntaxError(
+              "MERGE INSERT column count does not match value count".to_string(),
+            ));
+          }
+          let mut row_values = HashMap::new();
+          for (column, value) in columns.into_iter().zip(&row.content) {
+            require_column(&column)?;
+            if row_values.insert(column, value.to_string()).is_some() {
+              return Err(SqlError::SyntaxError(
+                "a column is listed more than once in MERGE INSERT".to_string(),
+              ));
+            }
+          }
+          not_matched.push(MergeStep {
+            condition,
+            effect: MergeEffect::Write(row_values),
+          });
+        }
+        (MergeClauseKind::NotMatchedBySource, _) => {
+          return Err(SqlError::UnsupportedCommand(
+            "WHEN NOT MATCHED BY SOURCE".to_string(),
+          ));
+        }
+        (kind, action) => {
+          return Err(SqlError::SyntaxError(format!(
+            "WHEN {kind} cannot take the action {action}"
+          )));
+        }
+      }
+    }
+
+    let t = quote_sql_ident(&target_ref);
+    let s = quote_sql_ident(&source_ref);
+    let on = merge.on.to_string();
     let ctx = self.statement_context(store).await?;
+    let run = |sql: String| {
+      let ctx = ctx.clone();
+      async move {
+        let df = ctx
+          .sql_with_options(&sql, read_only_sql_options())
+          .await
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+        df.collect()
+          .await
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))
+      }
+    };
+    let row_count =
+      |batches: &[RecordBatch]| -> i64 { batches.iter().map(|b| b.num_rows() as i64).sum() };
+
+    // A target row may match at most one source row.
+    let cardinality_query = format!(
+      "SELECT 1 FROM (SELECT *, row_number() OVER () AS \"__sagitta_rid\" FROM {target_sql}) {t} \
+       INNER JOIN {source_sql} {s} ON {on} \
+       GROUP BY {t}.\"__sagitta_rid\" HAVING COUNT(*) > 1 LIMIT 1"
+    );
+    if row_count(&run(cardinality_query).await?) > 0 {
+      return Err(SqlError::InvalidCommand(
+        "MERGE matched a target row to more than one source row".to_string(),
+      ));
+    }
+
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut affected_count: i64 = 0;
 
-    // Part 1: Unchanged target rows (not matched by source)
-    {
-      let select_cols: Vec<String> = target_columns
+    // Target rows with no source match stay as they are.
+    let unmatched_query = format!(
+      "SELECT {} FROM {target_sql} {t} \
+       WHERE NOT EXISTS (SELECT 1 FROM {source_sql} {s} WHERE {on})",
+      target_columns
         .iter()
-        .map(|c| format!("{t_alias}.\"{}\"", c))
-        .collect();
-      let unchanged_query = format!(
-        "SELECT {} FROM {target_sql} {t_alias} \
-                 WHERE NOT EXISTS (SELECT 1 FROM {source_sql} {s_alias} WHERE {on_condition})",
-        select_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&unchanged_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      all_batches.extend(
-        df.collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?,
+        .map(|c| format!("{t}.{}", quote_sql_ident(c)))
+        .collect::<Vec<_>>()
+        .join(", ")
+    );
+    all_batches.extend(run(unmatched_query).await?);
+
+    // Matched target rows: the first clause whose condition holds decides.
+    let matched_join = format!("FROM {target_sql} {t} INNER JOIN {source_sql} {s} ON {on}");
+    let pick = merge_pick(&matched);
+    let columns = target_columns
+      .iter()
+      .map(|c| {
+        let keep = format!("{t}.{}", quote_sql_ident(c));
+        format!(
+          "{} AS {}",
+          merge_column(&matched, &pick, c, &keep),
+          quote_sql_ident(c)
+        )
+      })
+      .collect::<Vec<_>>()
+      .join(", ");
+    let deleted = merge_effect_ids(&matched, |e| matches!(e, MergeEffect::Delete));
+    let kept_filter = if deleted.is_empty() {
+      String::new()
+    } else {
+      format!("WHERE ({pick}) NOT IN ({deleted})")
+    };
+    all_batches.extend(run(format!("SELECT {columns} {matched_join} {kept_filter}")).await?);
+    let changed = merge_effect_ids(&matched, |e| !matches!(e, MergeEffect::Skip));
+    if !changed.is_empty() {
+      affected_count += row_count(
+        &run(format!(
+          "SELECT 1 {matched_join} WHERE ({pick}) IN ({changed})"
+        ))
+        .await?,
       );
     }
 
-    // Part 2: Updated matched rows
-    if let Some(ref assignments) = update_assignments {
-      let select_cols: Vec<String> = target_columns
+    // Source rows with no target match: the first clause decides the insert.
+    let inserted = merge_effect_ids(&not_matched, |e| matches!(e, MergeEffect::Write(_)));
+    if !inserted.is_empty() {
+      let pick = merge_pick(&not_matched);
+      let columns = target_columns
         .iter()
         .map(|c| {
-          if let Some(expr) = assignments.get(*c) {
-            format!("{expr} AS \"{c}\"")
-          } else {
-            format!("{t_alias}.\"{}\"", c)
-          }
+          format!(
+            "{} AS {}",
+            merge_column(&not_matched, &pick, c, "NULL"),
+            quote_sql_ident(c)
+          )
         })
-        .collect();
-      let updated_query = format!(
-        "SELECT {} FROM {target_sql} {t_alias} \
-                 INNER JOIN {source_sql} {s_alias} ON {on_condition}",
-        select_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&updated_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      let updated_batches = df
-        .collect()
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      affected_count += updated_batches
-        .iter()
-        .map(|b| b.num_rows() as i64)
-        .sum::<i64>();
-      all_batches.extend(updated_batches);
-    }
-
-    // Part 3: Inserted rows from unmatched source
-    if let Some((ref cols, ref vals)) = insert_clause {
-      let select_cols: Vec<String> = target_columns
-        .iter()
-        .map(|tc| {
-          if let Some(idx) = cols.iter().position(|c| c == tc) {
-            format!("{} AS \"{}\"", vals[idx], tc)
-          } else {
-            format!("NULL AS \"{}\"", tc)
-          }
-        })
-        .collect();
-      let inserted_query = format!(
-        "SELECT {} FROM {source_sql} {s_alias} \
-                 WHERE NOT EXISTS (SELECT 1 FROM {target_sql} {t_alias} WHERE {on_condition})",
-        select_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&inserted_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      let inserted_batches = df
-        .collect()
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      affected_count += inserted_batches
-        .iter()
-        .map(|b| b.num_rows() as i64)
-        .sum::<i64>();
+        .collect::<Vec<_>>()
+        .join(", ");
+      let inserted_batches = run(format!(
+        "SELECT {columns} FROM {source_sql} {s} \
+         WHERE NOT EXISTS (SELECT 1 FROM {target_sql} {t} WHERE {on}) \
+         AND ({pick}) IN ({inserted})"
+      ))
+      .await?;
+      affected_count += row_count(&inserted_batches);
       all_batches.extend(inserted_batches);
     }
 
-    // Write back to target
+    // Write back to target, in the target's column types.
+    let all_batches = all_batches
+      .iter()
+      .map(|batch| conform_batch(batch, &target_schema))
+      .collect::<SqlResult<Vec<_>>>()?;
     store
       .put(target_path.clone(), target_schema, all_batches)
       .await
@@ -2682,108 +2909,6 @@ impl SqlEngine {
     );
 
     Ok((path, affected_count))
-  }
-
-  /// Split a "table_name AS alias" string into table and optional alias.
-  fn split_table_alias<'a>(&self, s: &'a str) -> (&'a str, Option<&'a str>) {
-    let lower = s.to_lowercase();
-    if let Some(as_pos) = lower.find(" as ") {
-      let table = s[..as_pos].trim();
-      let alias = s[as_pos + 4..].trim();
-      (table, Some(alias))
-    } else {
-      let parts: Vec<&str> = s.split_whitespace().collect();
-      if parts.len() == 2 {
-        (parts[0], Some(parts[1]))
-      } else {
-        (s.trim(), None)
-      }
-    }
-  }
-
-  /// Parse SET assignments: "col1 = expr1, col2 = expr2".
-  fn parse_set_assignments(&self, set_clause: &str) -> SqlResult<HashMap<String, String>> {
-    let mut assignments = HashMap::new();
-    for assign in self.split_top_level(set_clause, ',') {
-      let eq_pos = assign
-        .find('=')
-        .ok_or_else(|| SqlError::SyntaxError("invalid SET assignment".to_string()))?;
-      let col = assign[..eq_pos]
-        .trim()
-        .to_lowercase()
-        .trim_matches('"')
-        .to_string();
-      let expr = assign[eq_pos + 1..].trim().to_string();
-      assignments.insert(col, expr);
-    }
-    Ok(assignments)
-  }
-
-  /// Parse INSERT columns and values: "(col1, col2) VALUES (expr1, expr2)".
-  fn parse_insert_columns_values(&self, clause: &str) -> SqlResult<(Vec<String>, Vec<String>)> {
-    let cols_start = clause
-      .find('(')
-      .ok_or_else(|| SqlError::SyntaxError("missing column list in INSERT".to_string()))?;
-    let cols_end = clause
-      .find(')')
-      .ok_or_else(|| SqlError::SyntaxError("missing closing paren in column list".to_string()))?;
-
-    let columns: Vec<String> = clause[cols_start + 1..cols_end]
-      .split(',')
-      .map(|c| c.trim().to_lowercase().trim_matches('"').to_string())
-      .collect();
-
-    let rest = &clause[cols_end + 1..];
-    let lower_rest = rest.to_lowercase();
-    let values_pos = lower_rest
-      .find("values")
-      .ok_or_else(|| SqlError::SyntaxError("missing VALUES in INSERT".to_string()))?;
-
-    let after_values = &rest[values_pos + 6..];
-    let vals_start = after_values
-      .find('(')
-      .ok_or_else(|| SqlError::SyntaxError("missing values list".to_string()))?;
-    let vals_end = after_values
-      .rfind(')')
-      .ok_or_else(|| SqlError::SyntaxError("missing closing paren in values".to_string()))?;
-
-    let values: Vec<String> = self
-      .split_top_level(&after_values[vals_start + 1..vals_end], ',')
-      .into_iter()
-      .map(|v| v.trim().to_string())
-      .collect();
-
-    if columns.len() != values.len() {
-      return Err(SqlError::SyntaxError(
-        "column count does not match value count in INSERT".to_string(),
-      ));
-    }
-
-    Ok((columns, values))
-  }
-
-  /// Split a string by delimiter, respecting parentheses and string literals.
-  fn split_top_level<'a>(&self, s: &'a str, delim: char) -> Vec<&'a str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut start = 0;
-
-    for (i, c) in s.char_indices() {
-      match c {
-        '\'' if !in_string => in_string = true,
-        '\'' if in_string => in_string = false,
-        '(' if !in_string => depth += 1,
-        ')' if !in_string => depth -= 1,
-        c if c == delim && depth == 0 && !in_string => {
-          parts.push(&s[start..i]);
-          start = i + c.len_utf8();
-        }
-        _ => {}
-      }
-    }
-    parts.push(&s[start..]);
-    parts
   }
 
   /// Parse a table name into a DataPath.
@@ -6607,13 +6732,13 @@ mod tests {
     );
   }
 
-  /// Put `test.m` with nullable Int64 `columns` and `rows`, and return an
-  /// engine over it.
-  async fn create_upsert_engine(
+  /// Put `test.<name>` with nullable Int64 `columns` and `rows`.
+  async fn put_int_table(
+    store: &Arc<dyn Store>,
+    name: &str,
     columns: &[&str],
     rows: Vec<Vec<Option<i64>>>,
-  ) -> (Arc<dyn Store>, SqlEngine) {
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+  ) {
     let schema = Arc::new(Schema::new(
       columns
         .iter()
@@ -6628,20 +6753,22 @@ mod tests {
       })
       .collect();
     let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    store.put(upsert_path(), schema, vec![batch]).await.unwrap();
-    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
-    (store, engine)
+    store
+      .put(
+        DataPath::new(vec!["test".to_string(), name.to_string()]),
+        schema,
+        vec![batch],
+      )
+      .await
+      .unwrap();
   }
 
-  fn upsert_path() -> DataPath {
-    DataPath::new(vec!["test".to_string(), "m".to_string()])
-  }
-
-  /// Read `test.m` back as sorted rows.
-  async fn read_upsert_rows(store: &Arc<dyn Store>) -> Vec<Vec<Option<i64>>> {
+  /// Read `test.<name>`, whose columns are all Int64, as sorted rows.
+  async fn read_int_table(store: &Arc<dyn Store>, name: &str) -> Vec<Vec<Option<i64>>> {
     use arrow_array::Array;
     use futures::TryStreamExt;
-    let stream = store.get_batches(&upsert_path()).await.unwrap();
+    let path = DataPath::new(vec!["test".to_string(), name.to_string()]);
+    let stream = store.get_batches(&path).await.unwrap();
     let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
     let mut rows = Vec::new();
     for batch in batches {
@@ -6661,6 +6788,22 @@ mod tests {
     }
     rows.sort();
     rows
+  }
+
+  /// Put `test.m` with nullable Int64 `columns` and `rows`, and return an
+  /// engine over it.
+  async fn create_upsert_engine(
+    columns: &[&str],
+    rows: Vec<Vec<Option<i64>>>,
+  ) -> (Arc<dyn Store>, SqlEngine) {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(&store, "m", columns, rows).await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    (store, engine)
+  }
+
+  async fn read_upsert_rows(store: &Arc<dyn Store>) -> Vec<Vec<Option<i64>>> {
+    read_int_table(store, "m").await
   }
 
   async fn try_upsert(engine: &SqlEngine, query: &str) -> SqlResult<i64> {
@@ -8841,25 +8984,240 @@ mod tests {
 
   #[tokio::test]
   async fn test_merge_basic() {
-    let engine = create_fixture_engine().await;
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::with_test_fixtures());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
 
-    // Execute a MERGE statement
-    let cmd = CommandStatementUpdate {
-      query: r#"
+    let count = run_update(
+      &engine,
+      r#"
                 MERGE INTO test.integers AS t
                 USING test.strings AS s
                 ON t.id = s.id
                 WHEN MATCHED THEN UPDATE SET value = s.id * 100
                 WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.id * 100)
-            "#
-      .to_string(),
-      transaction_id: None,
-    };
-    let result = engine.execute_statement_update(&cmd).await;
+            "#,
+    )
+    .await;
 
-    // MERGE is simulated, should succeed
-    assert!(result.is_ok());
-    assert!(result.unwrap().record_count >= 0);
+    assert_eq!(count, 100);
+    let expected: Vec<Vec<Option<i64>>> = (0..100).map(|i| vec![Some(i), Some(i * 100)]).collect();
+    assert_eq!(read_int_table(&store, "integers").await, expected);
+  }
+
+  /// `test.tg` = {(1,10),(2,20),(3,30)} and `test.sr` = {(3,300),(4,400)}.
+  async fn create_merge_engine() -> (Arc<dyn Store>, SqlEngine) {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(
+      &store,
+      "tg",
+      &["id", "val"],
+      vec![
+        vec![Some(1), Some(10)],
+        vec![Some(2), Some(20)],
+        vec![Some(3), Some(30)],
+      ],
+    )
+    .await;
+    put_int_table(
+      &store,
+      "sr",
+      &["id", "val"],
+      vec![vec![Some(3), Some(300)], vec![Some(4), Some(400)]],
+    )
+    .await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    (store, engine)
+  }
+
+  fn merge_target_rows() -> Vec<Vec<Option<i64>>> {
+    vec![
+      vec![Some(1), Some(10)],
+      vec![Some(2), Some(20)],
+      vec![Some(3), Some(30)],
+    ]
+  }
+
+  #[tokio::test]
+  async fn test_merge_insert_only_keeps_matched_rows() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), Some(400)]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_matched_and_condition_picks_the_first_true_clause() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED AND s.val > 1000 THEN UPDATE SET val = 0",
+    )
+    .await;
+    assert_eq!(count, 0);
+    assert_eq!(read_int_table(&store, "tg").await, merge_target_rows());
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED AND s.val > 1000 THEN UPDATE SET val = 0 \
+       WHEN MATCHED THEN UPDATE SET val = s.val + t.val",
+    )
+    .await;
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_int_table(&store, "tg").await,
+      vec![
+        vec![Some(1), Some(10)],
+        vec![Some(2), Some(20)],
+        vec![Some(3), Some(330)],
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_merge_multiple_source_matches_fail_and_leave_table_unchanged() {
+    let (store, engine) = create_merge_engine().await;
+    put_int_table(
+      &store,
+      "dup",
+      &["id", "val"],
+      vec![vec![Some(1), Some(1)], vec![Some(1), Some(2)]],
+    )
+    .await;
+    engine.refresh_tables().await;
+
+    let result = try_upsert(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.dup AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET val = s.val",
+    )
+    .await;
+
+    assert!(
+      matches!(result, Err(SqlError::InvalidCommand(_))),
+      "{result:?}"
+    );
+    assert_eq!(read_int_table(&store, "tg").await, merge_target_rows());
+  }
+
+  #[tokio::test]
+  async fn test_merge_without_aliases_deletes_matched_rows() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg USING test.sr ON tg.id = sr.id WHEN MATCHED THEN DELETE",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_int_table(&store, "tg").await,
+      vec![vec![Some(1), Some(10)], vec![Some(2), Some(20)]]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_merge_literal_with_keywords_does_not_misparse() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) \
+       VALUES (s.id, length(' when matched then delete using '))",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), Some(32)]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_subquery_source_and_insert_without_columns() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING (SELECT id, val * 2 AS val FROM test.sr) AS s \
+       ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.val)",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), Some(800)]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_do_nothing_clauses_leave_rows_alone() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED THEN DO NOTHING \
+       WHEN NOT MATCHED AND s.val > 1000 THEN DO NOTHING \
+       WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), None]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_rejects_unsupported_forms() {
+    let (store, engine) = create_merge_engine().await;
+
+    let cases = [
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED BY SOURCE THEN DELETE",
+      "MERGE INTO test.tg AS t USING (SELECT id FROM test.sr) ON t.id = 1 \
+       WHEN MATCHED THEN DELETE",
+      "MERGE INTO test.tg USING test.tg ON tg.id = tg.id WHEN MATCHED THEN DELETE",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET nope = 1",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id)",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) VALUES (1, 1), (2, 2)",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN DELETE",
+      "MERGE INTO test.tg AS t USING test.sr TABLESAMPLE BERNOULLI (50) AS s ON t.id = s.id \
+       WHEN MATCHED THEN DELETE",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET val = 1, val = 2",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, id) VALUES (s.id, s.id)",
+    ];
+    for query in cases {
+      let result = try_upsert(&engine, query).await;
+      assert!(
+        matches!(
+          result,
+          Err(SqlError::SyntaxError(_) | SqlError::UnsupportedCommand(_))
+        ),
+        "{query}: {result:?}"
+      );
+    }
+    assert_eq!(read_int_table(&store, "tg").await, merge_target_rows());
   }
 
   #[tokio::test]
