@@ -1,7 +1,6 @@
 //! Flight SQL command handling.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -15,7 +14,7 @@ use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
   ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
   ActionCreatePreparedStatementResult, Any, Command, CommandPreparedStatementQuery,
-  CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate, EndTransaction,
+  CommandPreparedStatementUpdate, CommandStatementQuery, CommandStatementUpdate,
   TicketStatementQuery,
 };
 use arrow_ipc::writer::IpcWriteOptions;
@@ -37,8 +36,10 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
-  AssignmentTarget, ConflictTarget, Expr as SqlExpr, Ident, Insert as UpsertInsert, ObjectName,
-  OnConflictAction, OnInsert, Statement as SqlStatement, TableObject, visit_expressions_mut,
+  AssignmentTarget, ConflictTarget, Expr as SqlExpr, Ident, Insert as UpsertInsert,
+  Merge as SqlMerge, MergeAction, MergeClauseKind, MergeInsertKind, MergeUpdateKind, ObjectName,
+  OnConflictAction, OnInsert, Statement as SqlStatement, TableFactor as SqlTableFactor,
+  TableObject, visit_expressions_mut,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser as SqlParser;
@@ -92,17 +93,9 @@ pub enum SqlError {
   #[error("prepared statement not found: {0}")]
   PreparedStatementNotFound(String),
 
-  /// Transaction not found.
-  #[error("transaction not found: {0}")]
-  TransactionNotFound(String),
-
-  /// Savepoint not found.
-  #[error("savepoint not found: {0}")]
-  SavepointNotFound(String),
-
-  /// Invalid transaction action.
-  #[error("invalid transaction action: {0}")]
-  InvalidTransactionAction(String),
+  /// The statement or action names a transaction or savepoint; neither is supported.
+  #[error("transactions are not supported")]
+  TransactionsUnsupported,
 
   /// Internal error.
   #[error("internal error: {0}")]
@@ -116,7 +109,7 @@ pub enum SqlError {
   #[error("query execution error: {0}")]
   QueryExecution(String),
 
-  /// A per-principal limit on open prepared statements or transactions was reached.
+  /// A per-principal limit on open prepared statements was reached.
   #[error("resource exhausted: {0}")]
   ResourceExhausted(String),
 
@@ -136,9 +129,9 @@ impl From<SqlError> for tonic::Status {
       SqlError::TableAlreadyExists(msg) => tonic::Status::already_exists(msg),
       SqlError::StatementNotFound(msg) => tonic::Status::not_found(msg),
       SqlError::PreparedStatementNotFound(msg) => tonic::Status::not_found(msg),
-      SqlError::TransactionNotFound(msg) => tonic::Status::not_found(msg),
-      SqlError::SavepointNotFound(msg) => tonic::Status::not_found(msg),
-      SqlError::InvalidTransactionAction(msg) => tonic::Status::invalid_argument(msg),
+      SqlError::TransactionsUnsupported => {
+        tonic::Status::unimplemented(SqlError::TransactionsUnsupported.to_string())
+      }
       SqlError::Internal(msg) => crate::error::internal_status(msg),
       SqlError::Arrow(e) => crate::error::internal_status(e),
       SqlError::QueryExecution(msg) => crate::error::internal_status(msg),
@@ -276,6 +269,118 @@ fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> SqlResult<RecordBat
   Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
+/// What a MERGE WHEN clause does to the row it picks.
+enum MergeEffect {
+  /// Set these columns to these SQL expressions (UPDATE or INSERT).
+  Write(HashMap<String, String>),
+  /// Remove the target row.
+  Delete,
+  /// Leave the row as it is (DO NOTHING).
+  Skip,
+}
+
+/// One MERGE WHEN clause: its optional AND condition and its effect.
+struct MergeStep {
+  condition: Option<String>,
+  effect: MergeEffect,
+}
+
+/// The store path a MERGE table names, and the name its columns are
+/// qualified with: the alias, or else the table's own name.
+fn merge_table(factor: &SqlTableFactor, role: &str) -> SqlResult<(DataPath, String)> {
+  let SqlTableFactor::Table {
+    name,
+    alias,
+    args: None,
+    with_hints,
+    version: None,
+    with_ordinality: false,
+    partitions,
+    json_path: None,
+    sample: None,
+    index_hints,
+  } = factor
+  else {
+    return Err(SqlError::UnsupportedCommand(format!(
+      "MERGE {role} must be a plain table"
+    )));
+  };
+  if !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty() {
+    return Err(SqlError::UnsupportedCommand(format!(
+      "MERGE {role} must be a plain table"
+    )));
+  }
+  if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+    return Err(SqlError::UnsupportedCommand(format!(
+      "column aliases on the MERGE {role}"
+    )));
+  }
+  let segments = name
+    .0
+    .iter()
+    .map(|part| {
+      part
+        .as_ident()
+        .map(normalize_ident)
+        .ok_or_else(|| SqlError::SyntaxError("invalid table name".to_string()))
+    })
+    .collect::<SqlResult<Vec<_>>>()?;
+  let reference = match alias {
+    Some(alias) => normalize_ident(&alias.name),
+    None => segments.last().cloned().unwrap_or_default(),
+  };
+  Ok((checked_path(segments)?, reference))
+}
+
+/// A SQL expression giving the 1-based index of the first step whose
+/// condition holds, or 0 when none does.
+fn merge_pick(steps: &[MergeStep]) -> String {
+  if steps.is_empty() {
+    return "0".to_string();
+  }
+  let arms = steps
+    .iter()
+    .enumerate()
+    .map(|(i, step)| {
+      let condition = step.condition.as_deref().unwrap_or("TRUE");
+      format!("WHEN ({condition}) THEN {}", i + 1)
+    })
+    .collect::<Vec<_>>()
+    .join(" ");
+  format!("CASE {arms} ELSE 0 END")
+}
+
+/// A SQL expression for `column`: the value the picked step writes, or
+/// `fallback` when the picked step writes none.
+fn merge_column(steps: &[MergeStep], pick: &str, column: &str, fallback: &str) -> String {
+  let arms = steps
+    .iter()
+    .enumerate()
+    .filter_map(|(i, step)| match &step.effect {
+      MergeEffect::Write(values) => values
+        .get(column)
+        .map(|value| format!("WHEN {} THEN ({value})", i + 1)),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
+  if arms.is_empty() {
+    fallback.to_string()
+  } else {
+    format!("CASE ({pick}) {} ELSE {fallback} END", arms.join(" "))
+  }
+}
+
+/// The comma-separated 1-based indexes of the steps whose effect matches.
+fn merge_effect_ids(steps: &[MergeStep], wanted: impl Fn(&MergeEffect) -> bool) -> String {
+  steps
+    .iter()
+    .enumerate()
+    .filter(|(_, step)| wanted(&step.effect))
+    .map(|(i, _)| (i + 1).to_string())
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// Point an ON CONFLICT DO UPDATE expression at the upsert's relations:
 /// `EXCLUDED.c` reads the statement row (`_nv`), and a bare or
 /// table-qualified column reads the existing row (`_existing`).
@@ -397,169 +502,26 @@ struct PreparedStatement {
   last_used: Instant,
 }
 
-/// A pending operation within a transaction.
-#[derive(Debug, Clone)]
-enum PendingOperation {
-  /// INSERT operation.
-  Insert {
-    path: DataPath,
-    query: String,
-    record_count: i64,
-  },
-  /// UPDATE operation.
-  Update {
-    path: DataPath,
-    query: String,
-    record_count: i64,
-  },
-  /// DELETE operation.
-  Delete {
-    path: DataPath,
-    query: String,
-    record_count: i64,
-  },
-}
-
-impl PendingOperation {
-  fn record_count(&self) -> i64 {
-    match self {
-      PendingOperation::Insert { record_count, .. } => *record_count,
-      PendingOperation::Update { record_count, .. } => *record_count,
-      PendingOperation::Delete { record_count, .. } => *record_count,
-    }
-  }
-}
-
-/// Transaction isolation level.
-///
-/// Defines the degree of isolation between concurrent transactions.
-/// Flight SQL supports this via SqlInfo metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum IsolationLevel {
-  /// Transactions can read uncommitted data from other transactions.
-  ReadUncommitted,
-  /// Transactions only read committed data (default).
-  #[default]
-  ReadCommitted,
-  /// Prevents non-repeatable reads within a transaction.
-  RepeatableRead,
-  /// Full isolation - transactions appear to execute serially.
-  Serializable,
-}
-
-impl std::fmt::Display for IsolationLevel {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    match self {
-      IsolationLevel::ReadUncommitted => write!(f, "READ UNCOMMITTED"),
-      IsolationLevel::ReadCommitted => write!(f, "READ COMMITTED"),
-      IsolationLevel::RepeatableRead => write!(f, "REPEATABLE READ"),
-      IsolationLevel::Serializable => write!(f, "SERIALIZABLE"),
-    }
-  }
-}
-
-/// Savepoint action for end_savepoint.
-///
-/// Matches Flight SQL ActionEndSavepointRequest action values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndSavepoint {
-  /// Unspecified action (invalid).
-  Unspecified = 0,
-  /// Release the savepoint (commit changes since savepoint).
-  Release = 1,
-  /// Rollback to the savepoint (discard changes since savepoint).
-  Rollback = 2,
-}
-
-impl TryFrom<i32> for EndSavepoint {
-  type Error = SqlError;
-
-  fn try_from(value: i32) -> Result<Self, Self::Error> {
-    match value {
-      0 => Ok(EndSavepoint::Unspecified),
-      1 => Ok(EndSavepoint::Release),
-      2 => Ok(EndSavepoint::Rollback),
-      _ => Err(SqlError::InvalidTransactionAction(format!(
-        "invalid EndSavepoint value: {value}"
-      ))),
-    }
-  }
-}
-
-/// A savepoint within a transaction.
-///
-/// Savepoints allow partial rollback of a transaction.
-#[derive(Debug, Clone)]
-struct Savepoint {
-  /// User-provided name for the savepoint.
-  name: String,
-  /// Index into pending_operations where this savepoint was created.
-  operation_index: usize,
-}
-
-/// Stored transaction.
-#[derive(Debug, Clone)]
-struct Transaction {
-  /// Transaction isolation level.
-  ///
-  /// Currently stored for future per-transaction isolation behavior.
-  #[allow(dead_code)]
-  isolation_level: IsolationLevel,
-  /// Pending operations to be committed or rolled back.
-  pending_operations: Vec<PendingOperation>,
-  /// Named savepoints within this transaction.
-  savepoints: HashMap<Bytes, Savepoint>,
-  /// Opaque transaction ID returned by the store's `begin_transaction` hook.
-  store_transaction_id: Bytes,
-  /// Principal that began the transaction; only it can use the transaction
-  /// and its savepoints.
-  owner: Option<String>,
-  /// When the transaction was last used, for idle expiry.
-  last_used: Instant,
-  /// Operations in flight on the transaction (or 1 while it is being begun);
-  /// a busy transaction never expires and cannot be ended.
-  busy: usize,
-}
-
-impl Transaction {
-  /// Whether the transaction sat idle past the timeout with nothing in flight.
-  fn is_expired(&self, limits: &HandleLimits, now: Instant) -> bool {
-    self.busy == 0 && limits.is_idle(self.last_used, now)
-  }
-}
-
 /// Prefix of a prepared statement handle.
 const PREPARED_STATEMENT_PREFIX: &str = "ps_";
-
-/// Prefix of a transaction id.
-const TRANSACTION_PREFIX: &str = "tx_";
-
-/// Prefix of a savepoint id.
-const SAVEPOINT_PREFIX: &str = "sp_";
 
 /// Default most prepared statements one principal may hold open.
 pub const DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL: usize = 128;
 
-/// Default most transactions one principal may hold open.
-pub const DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL: usize = 16;
-
-/// Default time a prepared statement or transaction may sit unused before it expires.
+/// Default time a prepared statement may sit unused before it expires.
 pub const DEFAULT_HANDLE_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Limits on the prepared statements and transactions each principal may hold open.
+/// Limits on the prepared statements each principal may hold open.
 ///
 /// A handle is bound to the principal that created it; another principal gets
 /// not-found for it. A handle unused for `idle_timeout` expires: a background
-/// sweep drops expired prepared statements and rolls back expired transactions
-/// through the store's `rollback_transaction` hook.
+/// sweep drops expired prepared statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandleLimits {
   /// The most prepared statements one principal may hold open (0 for no limit).
   pub max_prepared_statements_per_principal: usize,
-  /// The most transactions one principal may hold open (0 for no limit).
-  pub max_transactions_per_principal: usize,
-  /// How long a prepared statement or transaction may sit unused before it
-  /// expires (zero for never).
+  /// How long a prepared statement may sit unused before it expires (zero for
+  /// never).
   pub idle_timeout: Duration,
 }
 
@@ -567,7 +529,6 @@ impl Default for HandleLimits {
   fn default() -> Self {
     Self {
       max_prepared_statements_per_principal: DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
-      max_transactions_per_principal: DEFAULT_MAX_TRANSACTIONS_PER_PRINCIPAL,
       idle_timeout: DEFAULT_HANDLE_IDLE_TIMEOUT,
     }
   }
@@ -592,13 +553,11 @@ fn sweep_interval(limits: &HandleLimits) -> Duration {
   }
 }
 
-/// Prepared statements and transactions, shared with the idle sweep.
+/// Prepared statements, shared with the idle sweep.
 struct Handles {
-  store: Arc<dyn Store>,
   limits: RwLock<HandleLimits>,
   limits_changed: tokio::sync::Notify,
   prepared_statements: RwLock<HashMap<Bytes, PreparedStatement>>,
-  transactions: RwLock<HashMap<Bytes, Transaction>>,
 }
 
 impl Handles {
@@ -606,8 +565,8 @@ impl Handles {
     *self.limits.read().unwrap()
   }
 
-  /// Drop expired prepared statements and roll back expired transactions.
-  async fn sweep(&self) {
+  /// Drop expired prepared statements.
+  fn sweep(&self) {
     let limits = self.limits();
     let now = Instant::now();
     self
@@ -615,19 +574,6 @@ impl Handles {
       .write()
       .unwrap()
       .retain(|_, s| !limits.is_idle(s.last_used, now));
-    let expired: Vec<Bytes> = self
-      .transactions
-      .write()
-      .unwrap()
-      .extract_if(|_, t| t.is_expired(&limits, now))
-      .map(|(_, t)| t.store_transaction_id)
-      .collect();
-    for store_txn_id in expired {
-      info!("idle_transaction_expired");
-      if let Err(error) = self.store.rollback_transaction(&store_txn_id).await {
-        warn!(error = %error, "idle_transaction_rollback_failed");
-      }
-    }
   }
 }
 
@@ -636,42 +582,19 @@ async fn sweep_idle_handles(handles: Arc<Handles>) {
   loop {
     let interval = sweep_interval(&handles.limits());
     tokio::select! {
-      () = tokio::time::sleep(interval) => handles.sweep().await,
+      () = tokio::time::sleep(interval) => handles.sweep(),
       () = handles.limits_changed.notified() => {}
     }
   }
 }
 
-/// Marks a transaction busy until dropped, so it neither expires nor ends
-/// while a statement runs in it.
-struct BusyTransaction<'a> {
-  handles: &'a Handles,
-  id: Bytes,
-}
-
-impl Drop for BusyTransaction<'_> {
-  fn drop(&mut self) {
-    if let Some(transaction) = self.handles.transactions.write().unwrap().get_mut(&self.id) {
-      transaction.busy = transaction.busy.saturating_sub(1);
-      transaction.last_used = Instant::now();
-    }
-  }
-}
-
-/// Holds a transaction slot while the store begins its transaction, and
-/// releases it if the begin fails or is cancelled.
-struct TransactionReservation<'a> {
-  handles: &'a Handles,
-  id: Bytes,
-  /// Cleared once the transaction is begun, so the slot is kept.
-  armed: bool,
-}
-
-impl Drop for TransactionReservation<'_> {
-  fn drop(&mut self) {
-    if self.armed {
-      self.handles.transactions.write().unwrap().remove(&self.id);
-    }
+/// Refuse a statement that names a transaction before it runs: the engine has no
+/// transactions, so its writes would apply at once whatever the client later
+/// commits or rolls back.
+fn refuse_transaction(transaction_id: Option<&Bytes>) -> SqlResult<()> {
+  match transaction_id {
+    Some(_) => Err(SqlError::TransactionsUnsupported),
+    None => Ok(()),
   }
 }
 
@@ -682,8 +605,9 @@ fn generate_handle(prefix: &str) -> Bytes {
 
 /// SQL query engine backed by DataFusion.
 ///
-/// Manages query execution, prepared statements, and transactions
-/// against tables registered from a [`Store`].
+/// Manages query execution and prepared statements against tables registered
+/// from a [`Store`]. Transactions and savepoints are not supported: a statement
+/// that names a transaction is refused with [`SqlError::TransactionsUnsupported`].
 pub struct SqlEngine {
   store: Arc<dyn Store>,
   catalog_name: String,
@@ -708,11 +632,9 @@ impl SqlEngine {
   pub async fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
     let ctx = Self::build_session_context(&store, catalog_name, default_schema).await;
     let handles = Arc::new(Handles {
-      store: store.clone(),
       limits: RwLock::new(HandleLimits::default()),
       limits_changed: tokio::sync::Notify::new(),
       prepared_statements: RwLock::new(HashMap::new()),
-      transactions: RwLock::new(HashMap::new()),
     });
     let sweeper = tokio::runtime::Handle::try_current()
       .ok()
@@ -736,7 +658,7 @@ impl SqlEngine {
     self.interceptor = Some(interceptor);
   }
 
-  /// Set the per-principal limits on open prepared statements and transactions.
+  /// Set the per-principal limits on open prepared statements.
   pub fn set_handle_limits(&mut self, limits: HandleLimits) {
     *self.handles.limits.write().unwrap() = limits;
     self.handles.limits_changed.notify_one();
@@ -895,6 +817,7 @@ impl SqlEngine {
     cmd: &CommandStatementQuery,
     ctx: &InterceptContext,
   ) -> SqlResult<QueryResult> {
+    refuse_transaction(cmd.transaction_id.as_ref())?;
     let query = &cmd.query;
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(query);
@@ -1045,7 +968,11 @@ impl SqlEngine {
   /// Execute a statement update command.
   ///
   /// Returns the number of affected records.
-  /// If a transaction_id is provided, the operation is buffered until commit.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SqlError::TransactionsUnsupported`], before anything runs, when
+  /// the command names a transaction.
   pub async fn execute_statement_update(
     &self,
     cmd: &CommandStatementUpdate,
@@ -1064,20 +991,19 @@ impl SqlEngine {
     cmd: &CommandStatementUpdate,
     ctx: &InterceptContext,
   ) -> SqlResult<UpdateResult> {
+    refuse_transaction(cmd.transaction_id.as_ref())?;
     let query = &cmd.query;
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(query);
     let statement_kind = statement_kind(query);
     debug!(
       statement_kind,
-      statement_fingerprint,
-      in_transaction = cmd.transaction_id.is_some(),
-      "statement_update_started"
+      statement_fingerprint, "statement_update_started"
     );
 
     // Give a registered interceptor first refusal on the statement. A handled
     // statement reports its own affected-row count and bypasses the default
-    // store-backed execution; transaction buffering does not apply to it.
+    // store-backed execution.
     if let Some(interceptor) = &self.interceptor
       && let Some(record_count) = interceptor
         .intercept_update_with_context(ctx, query)
@@ -1093,80 +1019,22 @@ impl SqlEngine {
       return Ok(UpdateResult { record_count });
     }
 
-    // Refuse a transaction the caller does not hold before running anything,
-    // and keep it busy until the update is buffered, so it neither expires nor
-    // ends while the statement runs.
-    let _busy = match &cmd.transaction_id {
-      Some(txn_id) => Some(self.mark_transaction_busy(txn_id, ctx)?),
-      None => None,
-    };
-
     // The statement reads and writes through the caller's store.
     let store = store_for_caller(&self.store, ctx)
       .await
       .map_err(store_error)?;
     let (path, record_count) = self.parse_and_execute_update_async(&store, query).await?;
 
-    // If within a transaction, buffer the operation
-    if let Some(ref txn_id) = cmd.transaction_id {
-      self.add_pending_operation(txn_id, query, &path, record_count, ctx)?;
-      info!(
-        statement_kind,
-        statement_fingerprint,
-        path = %path,
-        record_count,
-        transaction_id = %String::from_utf8_lossy(txn_id),
-        duration_ms = started.elapsed().as_millis(),
-        "update_buffered"
-      );
-    } else {
-      info!(
-        statement_kind,
-        statement_fingerprint,
-        path = %path,
-        record_count,
-        duration_ms = started.elapsed().as_millis(),
-        "update_executed"
-      );
-    }
+    info!(
+      statement_kind,
+      statement_fingerprint,
+      path = %path,
+      record_count,
+      duration_ms = started.elapsed().as_millis(),
+      "update_executed"
+    );
 
     Ok(UpdateResult { record_count })
-  }
-
-  /// Add a pending operation to a transaction.
-  fn add_pending_operation(
-    &self,
-    transaction_id: &Bytes,
-    query: &str,
-    path: &DataPath,
-    record_count: i64,
-    ctx: &InterceptContext,
-  ) -> SqlResult<()> {
-    let query_lower = query.trim().to_lowercase();
-    let operation = if query_lower.starts_with("insert") {
-      PendingOperation::Insert {
-        path: path.clone(),
-        query: query.to_string(),
-        record_count,
-      }
-    } else if query_lower.starts_with("update") {
-      PendingOperation::Update {
-        path: path.clone(),
-        query: query.to_string(),
-        record_count,
-      }
-    } else {
-      PendingOperation::Delete {
-        path: path.clone(),
-        query: query.to_string(),
-        record_count,
-      }
-    };
-
-    self.with_transaction(transaction_id, ctx, |transaction| {
-      transaction.pending_operations.push(operation);
-      Ok(())
-    })
   }
 
   /// Parse and execute an update statement using DataFusion for parsing.
@@ -1187,7 +1055,14 @@ impl SqlEngine {
 
     // Handle MERGE / UPSERT (not supported by DataFusion)
     if query_upper.starts_with("MERGE") {
-      return self.execute_merge(store, query).await;
+      let mut statements = SqlParser::parse_sql(&PostgreSqlDialect {}, query)
+        .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
+      return match (statements.pop(), statements.is_empty()) {
+        (Some(SqlStatement::Merge(merge)), true) => self.execute_merge(store, merge).await,
+        _ => Err(SqlError::SyntaxError(
+          "expected a single MERGE statement".to_string(),
+        )),
+      };
     }
 
     // Handle INSERT...ON CONFLICT (not supported by DataFusion)
@@ -1288,7 +1163,7 @@ impl SqlEngine {
               .await
               .map_err(|e| table_error(e, path.to_string()))?;
 
-            let has_filter = self.plan_has_filter(input);
+            let has_filter = Self::dml_filter(input)?.is_some();
 
             // With WHERE, rewrite the input so every row passes through once
             // and the predicate is evaluated once per row.
@@ -1355,9 +1230,7 @@ impl SqlEngine {
               .map_err(|e| table_error(e, path.to_string()))?;
             let old_count = info.total_records as i64;
 
-            let has_filter = self.plan_has_filter(input);
-
-            if !has_filter {
+            let Some(predicate) = Self::dml_filter(input)? else {
               // DELETE without WHERE: remove all rows
               store.truncate(&path).await.map_err(store_error)?;
 
@@ -1368,16 +1241,10 @@ impl SqlEngine {
               );
 
               return Ok((path, old_count));
-            }
+            };
 
             // DELETE with WHERE: keep only non-matching rows.
-            // Extract the predicate from the logical plan (AST-based).
-            let condition = Self::extract_filter_from_plan(input)
-              .map(|expr| Self::filter_expr_to_sql(&expr))
-              .transpose()?
-              .ok_or_else(|| {
-                SqlError::Internal("could not extract WHERE clause from DELETE plan".to_string())
-              })?;
+            let condition = Self::filter_expr_to_sql(&predicate)?;
             let qualified = self.qualified_table_sql(&path)?;
 
             // A row whose predicate is NULL does not match, so it survives.
@@ -1731,14 +1598,39 @@ impl SqlEngine {
     }
   }
 
-  /// Extract the filter predicate `Expr` from a logical plan by walking down
-  /// through projections and subquery aliases.
-  fn extract_filter_from_plan(plan: &LogicalPlan) -> Option<datafusion::logical_expr::Expr> {
-    match plan {
-      LogicalPlan::Filter(filter) => Some(filter.predicate.clone()),
-      LogicalPlan::Projection(proj) => Self::extract_filter_from_plan(proj.input.as_ref()),
-      LogicalPlan::SubqueryAlias(alias) => Self::extract_filter_from_plan(alias.input.as_ref()),
+  /// Return the WHERE predicate of a DELETE or UPDATE input plan, or `None`
+  /// when it has none.
+  ///
+  /// Accepts a table scan under at most one filter, with projections and
+  /// subquery aliases around either. Every other shape is refused, so a node
+  /// this walker does not know is never read as "no WHERE".
+  ///
+  /// # Errors
+  ///
+  /// Returns `UnsupportedCommand` for any other plan shape, `LIMIT` included.
+  fn dml_filter(plan: &LogicalPlan) -> SqlResult<Option<datafusion::logical_expr::Expr>> {
+    let mut node = plan;
+    while let LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) = node {
+      node = node.inputs()[0];
+    }
+    let predicate = match node {
+      LogicalPlan::Filter(filter) => {
+        node = filter.input.as_ref();
+        Some(filter.predicate.clone())
+      }
       _ => None,
+    };
+    while let LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) = node {
+      node = node.inputs()[0];
+    }
+    match node {
+      LogicalPlan::TableScan(_) => Ok(predicate),
+      LogicalPlan::Limit(_) => Err(SqlError::UnsupportedCommand(
+        "LIMIT is not supported on DELETE or UPDATE".to_string(),
+      )),
+      _ => Err(SqlError::UnsupportedCommand(
+        "unsupported DELETE or UPDATE input".to_string(),
+      )),
     }
   }
 
@@ -1759,7 +1651,7 @@ impl SqlEngine {
   fn update_plan_single_pass(plan: &LogicalPlan) -> SqlResult<LogicalPlan> {
     use datafusion::logical_expr::{Expr, LogicalPlanBuilder, col, when};
 
-    let unsupported = || SqlError::Internal("unsupported UPDATE plan shape".to_string());
+    let unsupported = || SqlError::UnsupportedCommand("unsupported UPDATE input".to_string());
     let LogicalPlan::Projection(proj) = plan else {
       return Err(unsupported());
     };
@@ -1807,16 +1699,6 @@ impl SqlEngine {
       .and_then(|b| b.project(outer))
       .and_then(|b| b.build())
       .map_err(|e| SqlError::QueryExecution(e.to_string()))
-  }
-
-  /// Check if a logical plan contains a filter (WHERE clause).
-  fn plan_has_filter(&self, plan: &LogicalPlan) -> bool {
-    match plan {
-      LogicalPlan::Filter { .. } => true,
-      LogicalPlan::Projection(proj) => self.plan_has_filter(proj.input.as_ref()),
-      LogicalPlan::SubqueryAlias(alias) => self.plan_has_filter(alias.input.as_ref()),
-      _ => false,
-    }
   }
 
   /// Execute an ALTER TABLE statement.
@@ -2175,194 +2057,300 @@ impl SqlEngine {
 
   /// Execute a MERGE statement (SQL:2003 MERGE syntax).
   ///
-  /// Executes the merge by building equivalent SQL queries for each WHEN
-  /// clause and combining results via UNION ALL.
-  async fn execute_merge(&self, store: &Arc<dyn Store>, query: &str) -> SqlResult<(DataPath, i64)> {
-    let lower = query.trim().to_lowercase();
-    let original = query.trim();
+  /// Each target row with a source match takes the first `WHEN MATCHED`
+  /// clause whose condition holds, and each unmatched source row the first
+  /// `WHEN NOT MATCHED` clause. Rows no clause picks stay as they were. A
+  /// target row with more than one source match fails the statement.
+  async fn execute_merge(
+    &self,
+    store: &Arc<dyn Store>,
+    merge: SqlMerge,
+  ) -> SqlResult<(DataPath, i64)> {
+    if merge.output.is_some() {
+      return Err(SqlError::UnsupportedCommand(
+        "MERGE with an OUTPUT clause".to_string(),
+      ));
+    }
 
-    // Find keyword positions
-    let into_pos = lower
-      .find(" into ")
-      .ok_or_else(|| SqlError::SyntaxError("missing INTO in MERGE".to_string()))?;
-    let using_pos = lower
-      .find(" using ")
-      .ok_or_else(|| SqlError::SyntaxError("missing USING in MERGE".to_string()))?;
-    let on_pos = lower[using_pos + 7..]
-      .find(" on ")
-      .map(|p| using_pos + 7 + p)
-      .ok_or_else(|| SqlError::SyntaxError("missing ON in MERGE".to_string()))?;
-
-    // Extract target and source with optional aliases
-    let target_part = original[into_pos + 6..using_pos].trim();
-    let source_part = original[using_pos + 7..on_pos].trim();
-
-    let (target_table, target_alias) = self.split_table_alias(target_part);
-    let (source_table, source_alias) = self.split_table_alias(source_part);
-
-    let target_path = self.parse_table_name(&target_table.to_lowercase())?;
-    let source_path = self.parse_table_name(&source_table.to_lowercase())?;
-
-    // Verify both tables exist
+    let (target_path, target_ref) = merge_table(&merge.table, "target")?;
     let target_schema = store
       .get_schema(&target_path)
       .await
       .map_err(|e| table_error(e, target_path.to_string()))?;
-    store
-      .get_schema(&source_path)
-      .await
-      .map_err(|e| table_error(e, source_path.to_string()))?;
-
     let target_sql = self.qualified_table_sql(&target_path)?;
-    let source_sql = self.qualified_table_sql(&source_path)?;
-    let t_alias = target_alias.unwrap_or("_t");
-    let s_alias = source_alias.unwrap_or("_s");
 
-    // Find WHEN clauses (ensure "when matched" is not "when not matched")
-    let when_not_matched_pos = lower.find(" when not matched ");
-    let when_matched_pos = lower
-      .find(" when matched ")
-      .filter(|&p| when_not_matched_pos.is_none_or(|wnm| p != wnm + 4));
-
-    // Extract ON condition (between ON and first WHEN clause)
-    let first_when = when_matched_pos
-      .into_iter()
-      .chain(when_not_matched_pos)
-      .min()
-      .unwrap_or(original.len());
-    let on_condition = original[on_pos + 4..first_when].trim();
-
-    // Parse WHEN MATCHED THEN UPDATE SET ...
-    let update_assignments = if let Some(wm_pos) = when_matched_pos {
-      let clause_end = when_not_matched_pos
-        .filter(|&p| p > wm_pos)
-        .unwrap_or(original.len());
-      let clause = &original[wm_pos..clause_end];
-      let clause_lower = clause.to_lowercase();
-      if let Some(set_offset) = clause_lower.find(" set ") {
-        let set_str = clause[set_offset + 5..].trim();
-        Some(self.parse_set_assignments(set_str)?)
-      } else {
-        None
+    let (source_sql, source_ref) = match &merge.source {
+      SqlTableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias: Some(alias),
+        sample: None,
+      } if alias.columns.is_empty() => (format!("({subquery})"), normalize_ident(&alias.name)),
+      factor @ SqlTableFactor::Table { .. } => {
+        let (source_path, source_ref) = merge_table(factor, "source")?;
+        store
+          .get_schema(&source_path)
+          .await
+          .map_err(|e| table_error(e, source_path.to_string()))?;
+        (self.qualified_table_sql(&source_path)?, source_ref)
       }
-    } else {
-      None
-    };
-
-    // Parse WHEN NOT MATCHED THEN INSERT (cols) VALUES (exprs)
-    let insert_clause = if let Some(wnm_pos) = when_not_matched_pos {
-      let clause_end = when_matched_pos
-        .filter(|&p| p > wnm_pos)
-        .unwrap_or(original.len());
-      let clause = &original[wnm_pos..clause_end];
-      let clause_lower = clause.to_lowercase();
-      if let Some(insert_offset) = clause_lower.find(" insert ") {
-        let insert_str = clause[insert_offset + 8..].trim();
-        Some(self.parse_insert_columns_values(insert_str)?)
-      } else {
-        None
+      _ => {
+        return Err(SqlError::UnsupportedCommand(
+          "MERGE source must be a table or an aliased subquery".to_string(),
+        ));
       }
-    } else {
-      None
     };
+    if source_ref == target_ref {
+      return Err(SqlError::SyntaxError(
+        "MERGE target and source need distinct names; add an alias".to_string(),
+      ));
+    }
 
-    let target_columns: Vec<&str> = target_schema
+    let target_columns: Vec<String> = target_schema
       .fields()
       .iter()
-      .map(|f| f.name().as_str())
+      .map(|f| f.name().clone())
       .collect();
+    let require_column = |name: &str| -> SqlResult<()> {
+      if target_columns.iter().any(|c| c == name) {
+        Ok(())
+      } else {
+        Err(SqlError::SyntaxError(format!(
+          "column {name} does not exist in {target_path}"
+        )))
+      }
+    };
 
+    // Sort the WHEN clauses into matched and not-matched lists, in order.
+    let mut matched: Vec<MergeStep> = Vec::new();
+    let mut not_matched: Vec<MergeStep> = Vec::new();
+    for clause in merge.clauses {
+      let condition = clause.predicate.as_ref().map(ToString::to_string);
+      match (clause.clause_kind, clause.action) {
+        (MergeClauseKind::Matched, MergeAction::Update(update)) => {
+          if update.update_predicate.is_some() || update.delete_predicate.is_some() {
+            return Err(SqlError::UnsupportedCommand(
+              "WHERE on a MERGE UPDATE action".to_string(),
+            ));
+          }
+          let MergeUpdateKind::Set(assignments) = update.kind else {
+            return Err(SqlError::UnsupportedCommand(
+              "MERGE UPDATE SET *".to_string(),
+            ));
+          };
+          let mut values = HashMap::new();
+          for assignment in assignments {
+            let column = match &assignment.target {
+              AssignmentTarget::ColumnName(name) => object_name_column(name)?,
+              AssignmentTarget::Tuple(_) => {
+                return Err(SqlError::UnsupportedCommand(
+                  "tuple assignment in MERGE UPDATE".to_string(),
+                ));
+              }
+            };
+            require_column(&column)?;
+            if values
+              .insert(column, assignment.value.to_string())
+              .is_some()
+            {
+              return Err(SqlError::SyntaxError(
+                "a column is assigned more than once in MERGE UPDATE".to_string(),
+              ));
+            }
+          }
+          matched.push(MergeStep {
+            condition,
+            effect: MergeEffect::Write(values),
+          });
+        }
+        (MergeClauseKind::Matched, MergeAction::Delete { .. }) => matched.push(MergeStep {
+          condition,
+          effect: MergeEffect::Delete,
+        }),
+        (
+          kind @ (MergeClauseKind::Matched
+          | MergeClauseKind::NotMatched
+          | MergeClauseKind::NotMatchedByTarget),
+          MergeAction::DoNothing { .. },
+        ) => {
+          let step = MergeStep {
+            condition,
+            effect: MergeEffect::Skip,
+          };
+          if matches!(kind, MergeClauseKind::Matched) {
+            matched.push(step);
+          } else {
+            not_matched.push(step);
+          }
+        }
+        (
+          MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget,
+          MergeAction::Insert(insert),
+        ) => {
+          if insert.insert_predicate.is_some() {
+            return Err(SqlError::UnsupportedCommand(
+              "WHERE on a MERGE INSERT action".to_string(),
+            ));
+          }
+          let MergeInsertKind::Values(values) = insert.kind else {
+            return Err(SqlError::UnsupportedCommand(
+              "MERGE INSERT without a VALUES list".to_string(),
+            ));
+          };
+          let [row] = values.rows.as_slice() else {
+            return Err(SqlError::SyntaxError(
+              "MERGE INSERT takes exactly one VALUES row".to_string(),
+            ));
+          };
+          let columns: Vec<String> = if insert.columns.is_empty() {
+            target_columns.clone()
+          } else {
+            insert
+              .columns
+              .iter()
+              .map(object_name_column)
+              .collect::<SqlResult<Vec<_>>>()?
+          };
+          if columns.len() != row.content.len() {
+            return Err(SqlError::SyntaxError(
+              "MERGE INSERT column count does not match value count".to_string(),
+            ));
+          }
+          let mut row_values = HashMap::new();
+          for (column, value) in columns.into_iter().zip(&row.content) {
+            require_column(&column)?;
+            if row_values.insert(column, value.to_string()).is_some() {
+              return Err(SqlError::SyntaxError(
+                "a column is listed more than once in MERGE INSERT".to_string(),
+              ));
+            }
+          }
+          not_matched.push(MergeStep {
+            condition,
+            effect: MergeEffect::Write(row_values),
+          });
+        }
+        (MergeClauseKind::NotMatchedBySource, _) => {
+          return Err(SqlError::UnsupportedCommand(
+            "WHEN NOT MATCHED BY SOURCE".to_string(),
+          ));
+        }
+        (kind, action) => {
+          return Err(SqlError::SyntaxError(format!(
+            "WHEN {kind} cannot take the action {action}"
+          )));
+        }
+      }
+    }
+
+    let t = quote_sql_ident(&target_ref);
+    let s = quote_sql_ident(&source_ref);
+    let on = merge.on.to_string();
     let ctx = self.statement_context(store).await?;
+    let run = |sql: String| {
+      let ctx = ctx.clone();
+      async move {
+        let df = ctx
+          .sql_with_options(&sql, read_only_sql_options())
+          .await
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+        df.collect()
+          .await
+          .map_err(|e| SqlError::QueryExecution(e.to_string()))
+      }
+    };
+    let row_count =
+      |batches: &[RecordBatch]| -> i64 { batches.iter().map(|b| b.num_rows() as i64).sum() };
+
+    // A target row may match at most one source row.
+    let cardinality_query = format!(
+      "SELECT 1 FROM (SELECT *, row_number() OVER () AS \"__sagitta_rid\" FROM {target_sql}) {t} \
+       INNER JOIN {source_sql} {s} ON {on} \
+       GROUP BY {t}.\"__sagitta_rid\" HAVING COUNT(*) > 1 LIMIT 1"
+    );
+    if row_count(&run(cardinality_query).await?) > 0 {
+      return Err(SqlError::InvalidCommand(
+        "MERGE matched a target row to more than one source row".to_string(),
+      ));
+    }
+
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     let mut affected_count: i64 = 0;
 
-    // Part 1: Unchanged target rows (not matched by source)
-    {
-      let select_cols: Vec<String> = target_columns
+    // Target rows with no source match stay as they are.
+    let unmatched_query = format!(
+      "SELECT {} FROM {target_sql} {t} \
+       WHERE NOT EXISTS (SELECT 1 FROM {source_sql} {s} WHERE {on})",
+      target_columns
         .iter()
-        .map(|c| format!("{t_alias}.\"{}\"", c))
-        .collect();
-      let unchanged_query = format!(
-        "SELECT {} FROM {target_sql} {t_alias} \
-                 WHERE NOT EXISTS (SELECT 1 FROM {source_sql} {s_alias} WHERE {on_condition})",
-        select_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&unchanged_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      all_batches.extend(
-        df.collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?,
+        .map(|c| format!("{t}.{}", quote_sql_ident(c)))
+        .collect::<Vec<_>>()
+        .join(", ")
+    );
+    all_batches.extend(run(unmatched_query).await?);
+
+    // Matched target rows: the first clause whose condition holds decides.
+    let matched_join = format!("FROM {target_sql} {t} INNER JOIN {source_sql} {s} ON {on}");
+    let pick = merge_pick(&matched);
+    let columns = target_columns
+      .iter()
+      .map(|c| {
+        let keep = format!("{t}.{}", quote_sql_ident(c));
+        format!(
+          "{} AS {}",
+          merge_column(&matched, &pick, c, &keep),
+          quote_sql_ident(c)
+        )
+      })
+      .collect::<Vec<_>>()
+      .join(", ");
+    let deleted = merge_effect_ids(&matched, |e| matches!(e, MergeEffect::Delete));
+    let kept_filter = if deleted.is_empty() {
+      String::new()
+    } else {
+      format!("WHERE ({pick}) NOT IN ({deleted})")
+    };
+    all_batches.extend(run(format!("SELECT {columns} {matched_join} {kept_filter}")).await?);
+    let changed = merge_effect_ids(&matched, |e| !matches!(e, MergeEffect::Skip));
+    if !changed.is_empty() {
+      affected_count += row_count(
+        &run(format!(
+          "SELECT 1 {matched_join} WHERE ({pick}) IN ({changed})"
+        ))
+        .await?,
       );
     }
 
-    // Part 2: Updated matched rows
-    if let Some(ref assignments) = update_assignments {
-      let select_cols: Vec<String> = target_columns
+    // Source rows with no target match: the first clause decides the insert.
+    let inserted = merge_effect_ids(&not_matched, |e| matches!(e, MergeEffect::Write(_)));
+    if !inserted.is_empty() {
+      let pick = merge_pick(&not_matched);
+      let columns = target_columns
         .iter()
         .map(|c| {
-          if let Some(expr) = assignments.get(*c) {
-            format!("{expr} AS \"{c}\"")
-          } else {
-            format!("{t_alias}.\"{}\"", c)
-          }
+          format!(
+            "{} AS {}",
+            merge_column(&not_matched, &pick, c, "NULL"),
+            quote_sql_ident(c)
+          )
         })
-        .collect();
-      let updated_query = format!(
-        "SELECT {} FROM {target_sql} {t_alias} \
-                 INNER JOIN {source_sql} {s_alias} ON {on_condition}",
-        select_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&updated_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      let updated_batches = df
-        .collect()
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      affected_count += updated_batches
-        .iter()
-        .map(|b| b.num_rows() as i64)
-        .sum::<i64>();
-      all_batches.extend(updated_batches);
-    }
-
-    // Part 3: Inserted rows from unmatched source
-    if let Some((ref cols, ref vals)) = insert_clause {
-      let select_cols: Vec<String> = target_columns
-        .iter()
-        .map(|tc| {
-          if let Some(idx) = cols.iter().position(|c| c == tc) {
-            format!("{} AS \"{}\"", vals[idx], tc)
-          } else {
-            format!("NULL AS \"{}\"", tc)
-          }
-        })
-        .collect();
-      let inserted_query = format!(
-        "SELECT {} FROM {source_sql} {s_alias} \
-                 WHERE NOT EXISTS (SELECT 1 FROM {target_sql} {t_alias} WHERE {on_condition})",
-        select_cols.join(", ")
-      );
-      let df = ctx
-        .sql_with_options(&inserted_query, read_only_sql_options())
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      let inserted_batches = df
-        .collect()
-        .await
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-      affected_count += inserted_batches
-        .iter()
-        .map(|b| b.num_rows() as i64)
-        .sum::<i64>();
+        .collect::<Vec<_>>()
+        .join(", ");
+      let inserted_batches = run(format!(
+        "SELECT {columns} FROM {source_sql} {s} \
+         WHERE NOT EXISTS (SELECT 1 FROM {target_sql} {t} WHERE {on}) \
+         AND ({pick}) IN ({inserted})"
+      ))
+      .await?;
+      affected_count += row_count(&inserted_batches);
       all_batches.extend(inserted_batches);
     }
 
-    // Write back to target
+    // Write back to target, in the target's column types.
+    let all_batches = all_batches
+      .iter()
+      .map(|batch| conform_batch(batch, &target_schema))
+      .collect::<SqlResult<Vec<_>>>()?;
     store
       .put(target_path.clone(), target_schema, all_batches)
       .await
@@ -2677,108 +2665,6 @@ impl SqlEngine {
     Ok((path, affected_count))
   }
 
-  /// Split a "table_name AS alias" string into table and optional alias.
-  fn split_table_alias<'a>(&self, s: &'a str) -> (&'a str, Option<&'a str>) {
-    let lower = s.to_lowercase();
-    if let Some(as_pos) = lower.find(" as ") {
-      let table = s[..as_pos].trim();
-      let alias = s[as_pos + 4..].trim();
-      (table, Some(alias))
-    } else {
-      let parts: Vec<&str> = s.split_whitespace().collect();
-      if parts.len() == 2 {
-        (parts[0], Some(parts[1]))
-      } else {
-        (s.trim(), None)
-      }
-    }
-  }
-
-  /// Parse SET assignments: "col1 = expr1, col2 = expr2".
-  fn parse_set_assignments(&self, set_clause: &str) -> SqlResult<HashMap<String, String>> {
-    let mut assignments = HashMap::new();
-    for assign in self.split_top_level(set_clause, ',') {
-      let eq_pos = assign
-        .find('=')
-        .ok_or_else(|| SqlError::SyntaxError("invalid SET assignment".to_string()))?;
-      let col = assign[..eq_pos]
-        .trim()
-        .to_lowercase()
-        .trim_matches('"')
-        .to_string();
-      let expr = assign[eq_pos + 1..].trim().to_string();
-      assignments.insert(col, expr);
-    }
-    Ok(assignments)
-  }
-
-  /// Parse INSERT columns and values: "(col1, col2) VALUES (expr1, expr2)".
-  fn parse_insert_columns_values(&self, clause: &str) -> SqlResult<(Vec<String>, Vec<String>)> {
-    let cols_start = clause
-      .find('(')
-      .ok_or_else(|| SqlError::SyntaxError("missing column list in INSERT".to_string()))?;
-    let cols_end = clause
-      .find(')')
-      .ok_or_else(|| SqlError::SyntaxError("missing closing paren in column list".to_string()))?;
-
-    let columns: Vec<String> = clause[cols_start + 1..cols_end]
-      .split(',')
-      .map(|c| c.trim().to_lowercase().trim_matches('"').to_string())
-      .collect();
-
-    let rest = &clause[cols_end + 1..];
-    let lower_rest = rest.to_lowercase();
-    let values_pos = lower_rest
-      .find("values")
-      .ok_or_else(|| SqlError::SyntaxError("missing VALUES in INSERT".to_string()))?;
-
-    let after_values = &rest[values_pos + 6..];
-    let vals_start = after_values
-      .find('(')
-      .ok_or_else(|| SqlError::SyntaxError("missing values list".to_string()))?;
-    let vals_end = after_values
-      .rfind(')')
-      .ok_or_else(|| SqlError::SyntaxError("missing closing paren in values".to_string()))?;
-
-    let values: Vec<String> = self
-      .split_top_level(&after_values[vals_start + 1..vals_end], ',')
-      .into_iter()
-      .map(|v| v.trim().to_string())
-      .collect();
-
-    if columns.len() != values.len() {
-      return Err(SqlError::SyntaxError(
-        "column count does not match value count in INSERT".to_string(),
-      ));
-    }
-
-    Ok((columns, values))
-  }
-
-  /// Split a string by delimiter, respecting parentheses and string literals.
-  fn split_top_level<'a>(&self, s: &'a str, delim: char) -> Vec<&'a str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut start = 0;
-
-    for (i, c) in s.char_indices() {
-      match c {
-        '\'' if !in_string => in_string = true,
-        '\'' if in_string => in_string = false,
-        '(' if !in_string => depth += 1,
-        ')' if !in_string => depth -= 1,
-        c if c == delim && depth == 0 && !in_string => {
-          parts.push(&s[start..i]);
-          start = i + c.len_utf8();
-        }
-        _ => {}
-      }
-    }
-    parts.push(&s[start..]);
-    parts
-  }
-
   /// Parse a table name into a DataPath.
   fn parse_table_name(&self, table_name: &str) -> SqlResult<DataPath> {
     let segments: Vec<String> = table_name
@@ -2923,12 +2809,14 @@ impl SqlEngine {
   /// # Errors
   ///
   /// Returns [`SqlError::ResourceExhausted`] when the caller already holds the
-  /// most prepared statements [`HandleLimits`] allows.
+  /// most prepared statements [`HandleLimits`] allows, or
+  /// [`SqlError::TransactionsUnsupported`] when the request names a transaction.
   pub async fn create_prepared_statement_with_context(
     &self,
     request: &ActionCreatePreparedStatementRequest,
     ctx: &InterceptContext,
   ) -> SqlResult<CreatePreparedStatementResult> {
+    refuse_transaction(request.transaction_id.as_ref())?;
     let query = &request.query;
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(query);
@@ -3505,443 +3393,6 @@ impl SqlEngine {
         "unknown DML statement type".to_string(),
       ))
     }
-  }
-
-  /// Begin a new transaction.
-  ///
-  /// Returns a unique transaction ID. Also calls the store's
-  /// `begin_transaction` hook so backends with native transaction support
-  /// can participate.
-  pub async fn begin_transaction(&self) -> SqlResult<Bytes> {
-    self
-      .begin_transaction_with_isolation(IsolationLevel::default())
-      .await
-  }
-
-  /// Begin a new transaction with a specific isolation level.
-  ///
-  /// Returns a unique transaction ID.
-  pub async fn begin_transaction_with_isolation(
-    &self,
-    isolation_level: IsolationLevel,
-  ) -> SqlResult<Bytes> {
-    self
-      .begin_transaction_with_context(isolation_level, &InterceptContext::default())
-      .await
-  }
-
-  /// Begin a transaction owned by the caller in `ctx`.
-  ///
-  /// Only that caller can use or end the returned transaction and its
-  /// savepoints. The caller's slot is reserved before the store's
-  /// `begin_transaction` hook runs, so concurrent begins cannot pass the cap.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::ResourceExhausted`] when the caller already holds the
-  /// most transactions [`HandleLimits`] allows, or an internal error when the
-  /// store's `begin_transaction` hook fails.
-  pub async fn begin_transaction_with_context(
-    &self,
-    isolation_level: IsolationLevel,
-    ctx: &InterceptContext,
-  ) -> SqlResult<Bytes> {
-    let limits = self.handles.limits();
-    let now = Instant::now();
-    let id = generate_handle(TRANSACTION_PREFIX);
-    {
-      let mut transactions = self.handles.transactions.write().unwrap();
-      let held = transactions
-        .values()
-        .filter(|t| t.owner == ctx.principal && !t.is_expired(&limits, now))
-        .count();
-      if limits.max_transactions_per_principal > 0 && held >= limits.max_transactions_per_principal
-      {
-        warn!(principal = ?ctx.principal, held, "transaction_limit_reached");
-        return Err(SqlError::ResourceExhausted(
-          "too many open transactions".to_string(),
-        ));
-      }
-      // A busy placeholder holds the slot until the store's transaction exists.
-      transactions.insert(
-        id.clone(),
-        Transaction {
-          isolation_level,
-          pending_operations: Vec::new(),
-          savepoints: HashMap::new(),
-          store_transaction_id: Bytes::new(),
-          owner: ctx.principal.clone(),
-          last_used: now,
-          busy: 1,
-        },
-      );
-    }
-    let mut reservation = TransactionReservation {
-      handles: &self.handles,
-      id: id.clone(),
-      armed: true,
-    };
-
-    let store_txn_id = self.store.begin_transaction().await.map_err(store_error)?;
-
-    if let Some(transaction) = self.handles.transactions.write().unwrap().get_mut(&id) {
-      transaction.store_transaction_id = store_txn_id;
-      transaction.last_used = Instant::now();
-      transaction.busy = 0;
-    }
-    reservation.armed = false;
-
-    info!(
-        transaction_id = %String::from_utf8_lossy(&id),
-        isolation_level = %isolation_level,
-        "transaction_started"
-    );
-
-    Ok(id)
-  }
-
-  /// Mark the caller's transaction busy until the returned guard drops.
-  fn mark_transaction_busy(
-    &self,
-    transaction_id: &Bytes,
-    ctx: &InterceptContext,
-  ) -> SqlResult<BusyTransaction<'_>> {
-    self.with_transaction(transaction_id, ctx, |transaction| {
-      transaction.busy += 1;
-      Ok(())
-    })?;
-    Ok(BusyTransaction {
-      handles: &self.handles,
-      id: transaction_id.clone(),
-    })
-  }
-
-  /// Run `f` on the caller's live transaction `transaction_id`, marking it used.
-  ///
-  /// A transaction another principal began, or one that has expired, is
-  /// reported as not found, so a caller cannot probe for ids.
-  fn with_transaction<T>(
-    &self,
-    transaction_id: &Bytes,
-    ctx: &InterceptContext,
-    f: impl FnOnce(&mut Transaction) -> SqlResult<T>,
-  ) -> SqlResult<T> {
-    let limits = self.handles.limits();
-    let now = Instant::now();
-    let mut transactions = self.handles.transactions.write().unwrap();
-    let transaction = transactions
-      .get_mut(transaction_id)
-      .filter(|t| t.owner == ctx.principal && !t.is_expired(&limits, now))
-      .ok_or_else(|| {
-        SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-      })?;
-    transaction.last_used = now;
-    f(transaction)
-  }
-
-  /// End a transaction (commit or rollback).
-  ///
-  /// Calls the store's `commit_transaction` or `rollback_transaction` hook
-  /// after updating the engine's internal transaction state.
-  pub async fn end_transaction(
-    &self,
-    transaction_id: &Bytes,
-    action: EndTransaction,
-  ) -> SqlResult<()> {
-    self
-      .end_transaction_with_context(transaction_id, action, &InterceptContext::default())
-      .await
-  }
-
-  /// End the caller's transaction (commit or rollback).
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::TransactionNotFound`] when the caller holds no
-  /// transaction with that id, or an internal error when the store's hook fails.
-  pub async fn end_transaction_with_context(
-    &self,
-    transaction_id: &Bytes,
-    action: EndTransaction,
-    ctx: &InterceptContext,
-  ) -> SqlResult<()> {
-    debug!(
-        transaction_id = %String::from_utf8_lossy(transaction_id),
-        action = ?action,
-        "transaction_end_started"
-    );
-
-    if action == EndTransaction::Unspecified {
-      return Err(SqlError::InvalidTransactionAction(
-        "unspecified transaction action".to_string(),
-      ));
-    }
-
-    // Check and remove under one lock, so only one end acts on the transaction.
-    let transaction = {
-      let limits = self.handles.limits();
-      let now = Instant::now();
-      let mut transactions = self.handles.transactions.write().unwrap();
-      let entry = match transactions.entry(transaction_id.clone()) {
-        Entry::Occupied(entry)
-          if entry.get().owner == ctx.principal && !entry.get().is_expired(&limits, now) =>
-        {
-          entry
-        }
-        _ => {
-          return Err(SqlError::TransactionNotFound(
-            String::from_utf8_lossy(transaction_id).to_string(),
-          ));
-        }
-      };
-      if entry.get().busy > 0 {
-        return Err(SqlError::InvalidTransactionAction(
-          "transaction is busy".to_string(),
-        ));
-      }
-      entry.remove()
-    };
-
-    let pending_count = transaction.pending_operations.len();
-    let total_records: i64 = transaction
-      .pending_operations
-      .iter()
-      .map(|op| op.record_count())
-      .sum();
-    if action == EndTransaction::Commit {
-      for op in &transaction.pending_operations {
-        match op {
-          PendingOperation::Insert {
-            path,
-            query,
-            record_count,
-          } => {
-            debug!(
-              path = %path,
-              statement_fingerprint = statement_fingerprint(query),
-              record_count,
-              "pending_insert_committed"
-            );
-          }
-          PendingOperation::Update {
-            path,
-            query,
-            record_count,
-          } => {
-            debug!(
-              path = %path,
-              statement_fingerprint = statement_fingerprint(query),
-              record_count,
-              "pending_update_committed"
-            );
-          }
-          PendingOperation::Delete {
-            path,
-            query,
-            record_count,
-          } => {
-            debug!(
-              path = %path,
-              statement_fingerprint = statement_fingerprint(query),
-              record_count,
-              "pending_delete_committed"
-            );
-          }
-        }
-      }
-      info!(
-          transaction_id = %String::from_utf8_lossy(transaction_id),
-          pending_operations = pending_count,
-          total_records_affected = total_records,
-          "transaction_committed"
-      );
-    } else {
-      info!(
-          transaction_id = %String::from_utf8_lossy(transaction_id),
-          pending_operations = pending_count,
-          total_records_discarded = total_records,
-          "transaction_rolled_back"
-      );
-    }
-    let store_txn_id = transaction.store_transaction_id;
-    let commit = matches!(action, EndTransaction::Commit);
-
-    // Call store hooks outside the lock.
-    if commit {
-      self
-        .store
-        .commit_transaction(&store_txn_id)
-        .await
-        .map_err(store_error)?;
-    } else {
-      self
-        .store
-        .rollback_transaction(&store_txn_id)
-        .await
-        .map_err(store_error)?;
-    }
-
-    Ok(())
-  }
-
-  /// Get the count of pending operations in a transaction.
-  #[cfg(test)]
-  pub fn get_pending_operation_count(&self, transaction_id: &Bytes) -> SqlResult<usize> {
-    let transactions = self.handles.transactions.read().unwrap();
-    let transaction = transactions.get(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
-    Ok(transaction.pending_operations.len())
-  }
-
-  /// Begin a savepoint within an existing transaction.
-  ///
-  /// Returns a unique savepoint ID that can be used to rollback or release.
-  pub fn begin_savepoint(&self, transaction_id: &Bytes, name: String) -> SqlResult<Bytes> {
-    self.begin_savepoint_with_context(transaction_id, name, &InterceptContext::default())
-  }
-
-  /// Begin a savepoint within the caller's transaction.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::TransactionNotFound`] when the caller holds no
-  /// transaction with that id.
-  pub fn begin_savepoint_with_context(
-    &self,
-    transaction_id: &Bytes,
-    name: String,
-    ctx: &InterceptContext,
-  ) -> SqlResult<Bytes> {
-    self.with_transaction(transaction_id, ctx, |transaction| {
-      let savepoint_id = generate_handle(SAVEPOINT_PREFIX);
-
-      // Record the current position in pending operations
-      let savepoint = Savepoint {
-        name: name.clone(),
-        operation_index: transaction.pending_operations.len(),
-      };
-
-      transaction
-        .savepoints
-        .insert(savepoint_id.clone(), savepoint);
-
-      info!(
-          transaction_id = %String::from_utf8_lossy(transaction_id),
-          savepoint_id = %String::from_utf8_lossy(&savepoint_id),
-          savepoint_name = %name,
-          operation_index = transaction.pending_operations.len(),
-          "savepoint created"
-      );
-
-      Ok(savepoint_id)
-    })
-  }
-
-  /// End a savepoint (release or rollback).
-  ///
-  /// - Release: Removes the savepoint but keeps all operations since.
-  /// - Rollback: Discards all operations since the savepoint was created.
-  pub fn end_savepoint(&self, savepoint_id: &Bytes, action: EndSavepoint) -> SqlResult<()> {
-    self.end_savepoint_with_context(savepoint_id, action, &InterceptContext::default())
-  }
-
-  /// End a savepoint in one of the caller's transactions.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::SavepointNotFound`] when none of the caller's live
-  /// transactions holds that savepoint.
-  pub fn end_savepoint_with_context(
-    &self,
-    savepoint_id: &Bytes,
-    action: EndSavepoint,
-    ctx: &InterceptContext,
-  ) -> SqlResult<()> {
-    let limits = self.handles.limits();
-    let now = Instant::now();
-    let mut transactions = self.handles.transactions.write().unwrap();
-
-    // Find the caller's transaction containing this savepoint
-    let transaction = transactions
-      .values_mut()
-      .find(|t| {
-        t.owner == ctx.principal
-          && !t.is_expired(&limits, now)
-          && t.savepoints.contains_key(savepoint_id)
-      })
-      .ok_or_else(|| {
-        SqlError::SavepointNotFound(String::from_utf8_lossy(savepoint_id).to_string())
-      })?;
-    transaction.last_used = now;
-
-    let savepoint = transaction.savepoints.remove(savepoint_id).ok_or_else(|| {
-      SqlError::SavepointNotFound(String::from_utf8_lossy(savepoint_id).to_string())
-    })?;
-
-    match action {
-      EndSavepoint::Release => {
-        // Simply remove the savepoint marker, keeping all operations
-        info!(
-            savepoint_id = %String::from_utf8_lossy(savepoint_id),
-            savepoint_name = %savepoint.name,
-            "savepoint released"
-        );
-      }
-      EndSavepoint::Rollback => {
-        // Discard all operations since the savepoint
-        let discarded_count = transaction.pending_operations.len() - savepoint.operation_index;
-        transaction
-          .pending_operations
-          .truncate(savepoint.operation_index);
-
-        // Also invalidate any savepoints created after this one
-        transaction
-          .savepoints
-          .retain(|_, sp| sp.operation_index <= savepoint.operation_index);
-
-        info!(
-            savepoint_id = %String::from_utf8_lossy(savepoint_id),
-            savepoint_name = %savepoint.name,
-            discarded_operations = discarded_count,
-            "savepoint rolled back"
-        );
-      }
-      EndSavepoint::Unspecified => {
-        // Re-insert the savepoint since we didn't process it
-        transaction
-          .savepoints
-          .insert(savepoint_id.clone(), savepoint);
-        return Err(SqlError::InvalidTransactionAction(
-          "unspecified savepoint action".to_string(),
-        ));
-      }
-    }
-
-    Ok(())
-  }
-
-  /// Get the isolation level of a transaction.
-  #[cfg(test)]
-  pub fn get_transaction_isolation_level(
-    &self,
-    transaction_id: &Bytes,
-  ) -> SqlResult<IsolationLevel> {
-    let transactions = self.handles.transactions.read().unwrap();
-    let transaction = transactions.get(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
-    Ok(transaction.isolation_level)
-  }
-
-  /// Get the count of savepoints in a transaction.
-  #[cfg(test)]
-  pub fn get_savepoint_count(&self, transaction_id: &Bytes) -> SqlResult<usize> {
-    let transactions = self.handles.transactions.read().unwrap();
-    let transaction = transactions.get(transaction_id).ok_or_else(|| {
-      SqlError::TransactionNotFound(String::from_utf8_lossy(transaction_id).to_string())
-    })?;
-    Ok(transaction.savepoints.len())
   }
 }
 
@@ -4562,22 +4013,6 @@ mod tests {
       handle_bits(&second.handle, PREPARED_STATEMENT_PREFIX),
     );
     assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
-
-    let t1 = engine.begin_transaction().await.unwrap();
-    let t2 = engine.begin_transaction().await.unwrap();
-    let (a, b) = (
-      handle_bits(&t1, TRANSACTION_PREFIX),
-      handle_bits(&t2, TRANSACTION_PREFIX),
-    );
-    assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
-
-    let s1 = engine.begin_savepoint(&t1, "a".to_string()).unwrap();
-    let s2 = engine.begin_savepoint(&t1, "b".to_string()).unwrap();
-    let (a, b) = (
-      handle_bits(&s1, SAVEPOINT_PREFIX),
-      handle_bits(&s2, SAVEPOINT_PREFIX),
-    );
-    assert!(a.abs_diff(b) > 1, "{a:x} {b:x}");
   }
 
   #[tokio::test]
@@ -4665,23 +4100,11 @@ mod tests {
       .unwrap();
   }
 
-  /// A store that counts its transaction hooks, can fail `begin_transaction`
-  /// and `put`, and yields inside `begin_transaction` so concurrent begins
-  /// interleave.
+  /// A store whose `put` can be made to fail.
   #[derive(Default)]
   struct HookStore {
     inner: MemoryStore,
-    begins: std::sync::atomic::AtomicUsize,
-    commits: std::sync::atomic::AtomicUsize,
-    rollbacks: std::sync::atomic::AtomicUsize,
-    fail_begin: std::sync::atomic::AtomicBool,
     fail_put: std::sync::atomic::AtomicBool,
-  }
-
-  impl HookStore {
-    fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
-      counter.load(std::sync::atomic::Ordering::SeqCst)
-    }
   }
 
   #[async_trait::async_trait]
@@ -4746,45 +4169,15 @@ mod tests {
     async fn list_schemas(&self) -> crate::Result<Vec<String>> {
       self.inner.list_schemas().await
     }
-    async fn begin_transaction(&self) -> crate::Result<Bytes> {
-      use std::sync::atomic::Ordering;
-
-      tokio::task::yield_now().await;
-      if self.fail_begin.swap(false, Ordering::SeqCst) {
-        return Err(crate::Error::Internal("begin refused".to_string()));
-      }
-      let n = self.begins.fetch_add(1, Ordering::SeqCst);
-      Ok(Bytes::from(format!("store_{n}")))
-    }
-    async fn commit_transaction(&self, _id: &Bytes) -> crate::Result<()> {
-      self
-        .commits
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-      Ok(())
-    }
-    async fn rollback_transaction(&self, _id: &Bytes) -> crate::Result<()> {
-      self
-        .rollbacks
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-      Ok(())
-    }
-  }
-
-  async fn hook_engine(limits: HandleLimits) -> (Arc<SqlEngine>, Arc<HookStore>) {
-    let store = Arc::new(HookStore::default());
-    let mut engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
-    engine.set_handle_limits(limits);
-    (Arc::new(engine), store)
   }
 
   #[tokio::test]
   async fn test_idle_handles_expire() {
-    let (engine, store) = hook_engine(HandleLimits {
+    let mut engine = create_test_engine().await;
+    engine.set_handle_limits(HandleLimits {
       max_prepared_statements_per_principal: 0,
-      max_transactions_per_principal: 1,
       idle_timeout: Duration::from_millis(20),
-    })
-    .await;
+    });
     let alice = as_user("alice");
     let request = ActionCreatePreparedStatementRequest {
       query: "SELECT 1".to_string(),
@@ -4794,14 +4187,9 @@ mod tests {
       .create_prepared_statement_with_context(&request, &alice)
       .await
       .unwrap();
-    let transaction = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
 
-    // The background sweep rolls the abandoned transaction back on its own.
+    // The background sweep drops the abandoned statement on its own.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(HookStore::count(&store.rollbacks), 1);
     assert!(
       engine
         .handles
@@ -4810,20 +4198,11 @@ mod tests {
         .unwrap()
         .is_empty()
     );
-    assert!(engine.handles.transactions.read().unwrap().is_empty());
 
     let err = engine
       .bind_parameters_with_context(&statement.handle, Vec::new(), &alice)
       .unwrap_err();
     assert!(matches!(err, SqlError::PreparedStatementNotFound(_)));
-    let err = engine
-      .begin_savepoint_with_context(&transaction, "sp".to_string(), &alice)
-      .unwrap_err();
-    assert!(matches!(err, SqlError::TransactionNotFound(_)));
-    engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
   }
 
   #[test]
@@ -4841,149 +4220,6 @@ mod tests {
       MAX_SWEEP_INTERVAL
     );
     assert_eq!(sweep_interval(&limits(Duration::ZERO)), MAX_SWEEP_INTERVAL);
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-  async fn test_concurrent_end_transaction_runs_one_store_hook() {
-    let (engine, store) = hook_engine(HandleLimits::default()).await;
-    let alice = as_user("alice");
-    for _ in 0..20 {
-      let transaction = engine
-        .begin_transaction_with_context(IsolationLevel::default(), &alice)
-        .await
-        .unwrap();
-      let barrier = Arc::new(tokio::sync::Barrier::new(2));
-      let end = |action| {
-        let (engine, barrier, transaction, alice) = (
-          engine.clone(),
-          barrier.clone(),
-          transaction.clone(),
-          alice.clone(),
-        );
-        tokio::spawn(async move {
-          barrier.wait().await;
-          engine
-            .end_transaction_with_context(&transaction, action, &alice)
-            .await
-        })
-      };
-      let (commit, rollback) =
-        tokio::join!(end(EndTransaction::Commit), end(EndTransaction::Rollback));
-      let ok = [commit.unwrap(), rollback.unwrap()]
-        .iter()
-        .filter(|r| r.is_ok())
-        .count();
-      assert_eq!(ok, 1);
-    }
-    assert_eq!(
-      HookStore::count(&store.commits) + HookStore::count(&store.rollbacks),
-      20
-    );
-  }
-
-  #[tokio::test]
-  async fn test_concurrent_begins_respect_the_cap() {
-    let (engine, store) = hook_engine(HandleLimits {
-      max_transactions_per_principal: 2,
-      ..HandleLimits::default()
-    })
-    .await;
-    let alice = as_user("alice");
-    let begin = || engine.begin_transaction_with_context(IsolationLevel::default(), &alice);
-
-    let results = futures::future::join_all((0..6).map(|_| begin())).await;
-
-    let ok = results.iter().filter(|r| r.is_ok()).count();
-    assert_eq!(ok, 2);
-    assert!(
-      results
-        .iter()
-        .filter_map(|r| r.as_ref().err())
-        .all(|e| matches!(e, SqlError::ResourceExhausted(_)))
-    );
-    assert_eq!(HookStore::count(&store.begins), 2);
-  }
-
-  #[tokio::test]
-  async fn test_failed_begin_releases_the_slot() {
-    let (engine, store) = hook_engine(HandleLimits {
-      max_transactions_per_principal: 1,
-      ..HandleLimits::default()
-    })
-    .await;
-    let alice = as_user("alice");
-    store
-      .fail_begin
-      .store(true, std::sync::atomic::Ordering::SeqCst);
-
-    let err = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap_err();
-    assert!(matches!(err, SqlError::Internal(_)), "{err}");
-
-    engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_busy_transaction_neither_expires_nor_ends() {
-    let (engine, store) = hook_engine(HandleLimits {
-      idle_timeout: Duration::from_millis(20),
-      ..HandleLimits::default()
-    })
-    .await;
-    let alice = as_user("alice");
-    let transaction = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &alice)
-      .await
-      .unwrap();
-
-    let busy = engine.mark_transaction_busy(&transaction, &alice).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let err = engine
-      .end_transaction_with_context(&transaction, EndTransaction::Commit, &alice)
-      .await
-      .unwrap_err();
-    assert!(
-      matches!(err, SqlError::InvalidTransactionAction(_)),
-      "{err}"
-    );
-    assert_eq!(HookStore::count(&store.rollbacks), 0);
-
-    drop(busy);
-    engine
-      .end_transaction_with_context(&transaction, EndTransaction::Commit, &alice)
-      .await
-      .unwrap();
-    assert_eq!(HookStore::count(&store.commits), 1);
-  }
-
-  #[tokio::test]
-  async fn test_update_refuses_another_principals_transaction() {
-    let engine = create_test_engine().await;
-    let transaction = engine
-      .begin_transaction_with_context(IsolationLevel::default(), &as_user("alice"))
-      .await
-      .unwrap();
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.\"table\" VALUES (4, 40)".to_string(),
-      transaction_id: Some(transaction.clone()),
-    };
-
-    let err = engine
-      .execute_statement_update_with_context(&cmd, &as_user("bob"))
-      .await
-      .unwrap_err();
-    assert!(matches!(err, SqlError::TransactionNotFound(_)), "{err}");
-
-    engine
-      .execute_statement_update_with_context(&cmd, &as_user("alice"))
-      .await
-      .unwrap();
-    assert_eq!(engine.get_pending_operation_count(&transaction).unwrap(), 1);
   }
 
   fn as_user(name: &str) -> InterceptContext {
@@ -6257,6 +5493,131 @@ mod tests {
     assert_eq!(result.record_count, 2);
   }
 
+  fn dml_limit_rows() -> Vec<(Option<i64>, Option<i64>)> {
+    vec![(Some(1), Some(1)), (Some(2), Some(2)), (Some(3), Some(3))]
+  }
+
+  async fn assert_dml_refused(engine: &SqlEngine, query: &str) {
+    let cmd = CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let result = engine.execute_statement_update(&cmd).await;
+    assert!(result.is_err(), "{query}: {result:?}");
+  }
+
+  #[tokio::test]
+  async fn test_delete_with_where_and_limit_does_not_truncate() {
+    let (store, engine) = create_nullable_engine(dml_limit_rows()).await;
+
+    assert_dml_refused(&engine, "DELETE FROM test.n WHERE id > 1 LIMIT 1").await;
+
+    assert_eq!(read_nullable_rows(&store).await, dml_limit_rows());
+  }
+
+  #[tokio::test]
+  async fn test_delete_with_limit_and_no_where_does_not_truncate() {
+    let (store, engine) = create_nullable_engine(dml_limit_rows()).await;
+
+    assert_dml_refused(&engine, "DELETE FROM test.n LIMIT 1").await;
+
+    assert_eq!(read_nullable_rows(&store).await, dml_limit_rows());
+  }
+
+  #[tokio::test]
+  async fn test_delete_with_alias_still_filters() {
+    let (store, engine) = create_nullable_engine(dml_limit_rows()).await;
+
+    let count = run_update(&engine, "DELETE FROM test.n AS t WHERE id > 1").await;
+
+    assert_eq!(count, 2);
+    assert_eq!(read_nullable_rows(&store).await, vec![(Some(1), Some(1))]);
+  }
+
+  #[test]
+  fn test_dml_filter_refuses_unrecognised_input_shapes() {
+    use datafusion::logical_expr::logical_plan::table_scan;
+    use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
+
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+    let scan = || table_scan(Some("t"), &schema, None).unwrap();
+    let predicate = col("id").gt(lit(1i64));
+
+    let accepted = [
+      (scan().build().unwrap(), false),
+      (scan().alias("a").unwrap().build().unwrap(), false),
+      (
+        scan()
+          .filter(predicate.clone())
+          .unwrap()
+          .project(vec![col("id")])
+          .unwrap()
+          .build()
+          .unwrap(),
+        true,
+      ),
+      (
+        scan()
+          .alias("a")
+          .unwrap()
+          .filter(col("a.id").gt(lit(1i64)))
+          .unwrap()
+          .build()
+          .unwrap(),
+        true,
+      ),
+    ];
+    for (plan, has_filter) in accepted {
+      let filter = SqlEngine::dml_filter(&plan).unwrap();
+      assert_eq!(filter.is_some(), has_filter, "{plan}");
+    }
+
+    let refused = [
+      scan()
+        .filter(predicate.clone())
+        .unwrap()
+        .limit(0, Some(1))
+        .unwrap()
+        .build()
+        .unwrap(),
+      scan().limit(0, Some(1)).unwrap().build().unwrap(),
+      scan()
+        .filter(predicate.clone())
+        .unwrap()
+        .filter(predicate.clone())
+        .unwrap()
+        .build()
+        .unwrap(),
+      scan().distinct().unwrap().build().unwrap(),
+      scan()
+        .sort(vec![col("id").sort(true, false)])
+        .unwrap()
+        .build()
+        .unwrap(),
+      LogicalPlanBuilder::empty(true).build().unwrap(),
+    ];
+    for plan in refused {
+      let err = SqlEngine::dml_filter(&plan).unwrap_err();
+      assert!(matches!(err, SqlError::UnsupportedCommand(_)), "{plan}");
+    }
+
+    let limited = scan()
+      .filter(predicate.clone())
+      .unwrap()
+      .limit(0, Some(1))
+      .unwrap()
+      .build()
+      .unwrap();
+    let err = SqlEngine::dml_filter(&limited).unwrap_err();
+    assert!(
+      matches!(err, SqlError::UnsupportedCommand(ref msg) if msg.contains("LIMIT")),
+      "{err:?}"
+    );
+
+    let err = SqlEngine::update_plan_single_pass(&scan().build().unwrap()).unwrap_err();
+    assert!(matches!(err, SqlError::UnsupportedCommand(_)), "{err:?}");
+  }
+
   fn nullable_path() -> DataPath {
     DataPath::new(vec!["test".to_string(), "n".to_string()])
   }
@@ -6475,13 +5836,13 @@ mod tests {
     );
   }
 
-  /// Put `test.m` with nullable Int64 `columns` and `rows`, and return an
-  /// engine over it.
-  async fn create_upsert_engine(
+  /// Put `test.<name>` with nullable Int64 `columns` and `rows`.
+  async fn put_int_table(
+    store: &Arc<dyn Store>,
+    name: &str,
     columns: &[&str],
     rows: Vec<Vec<Option<i64>>>,
-  ) -> (Arc<dyn Store>, SqlEngine) {
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+  ) {
     let schema = Arc::new(Schema::new(
       columns
         .iter()
@@ -6496,20 +5857,22 @@ mod tests {
       })
       .collect();
     let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    store.put(upsert_path(), schema, vec![batch]).await.unwrap();
-    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
-    (store, engine)
+    store
+      .put(
+        DataPath::new(vec!["test".to_string(), name.to_string()]),
+        schema,
+        vec![batch],
+      )
+      .await
+      .unwrap();
   }
 
-  fn upsert_path() -> DataPath {
-    DataPath::new(vec!["test".to_string(), "m".to_string()])
-  }
-
-  /// Read `test.m` back as sorted rows.
-  async fn read_upsert_rows(store: &Arc<dyn Store>) -> Vec<Vec<Option<i64>>> {
+  /// Read `test.<name>`, whose columns are all Int64, as sorted rows.
+  async fn read_int_table(store: &Arc<dyn Store>, name: &str) -> Vec<Vec<Option<i64>>> {
     use arrow_array::Array;
     use futures::TryStreamExt;
-    let stream = store.get_batches(&upsert_path()).await.unwrap();
+    let path = DataPath::new(vec!["test".to_string(), name.to_string()]);
+    let stream = store.get_batches(&path).await.unwrap();
     let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
     let mut rows = Vec::new();
     for batch in batches {
@@ -6529,6 +5892,22 @@ mod tests {
     }
     rows.sort();
     rows
+  }
+
+  /// Put `test.m` with nullable Int64 `columns` and `rows`, and return an
+  /// engine over it.
+  async fn create_upsert_engine(
+    columns: &[&str],
+    rows: Vec<Vec<Option<i64>>>,
+  ) -> (Arc<dyn Store>, SqlEngine) {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(&store, "m", columns, rows).await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    (store, engine)
+  }
+
+  async fn read_upsert_rows(store: &Arc<dyn Store>) -> Vec<Vec<Option<i64>>> {
+    read_int_table(store, "m").await
   }
 
   async fn try_upsert(engine: &SqlEngine, query: &str) -> SqlResult<i64> {
@@ -7156,160 +6535,6 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_begin_transaction() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    assert!(!transaction_id.is_empty());
-    // Transaction IDs should be unique
-    let transaction_id2 = engine.begin_transaction().await.unwrap();
-    assert_ne!(transaction_id, transaction_id2);
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_commit() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_rollback() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Rollback)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_not_found() {
-    let engine = create_test_engine().await;
-
-    let result = engine
-      .end_transaction(&bytes::Bytes::from("nonexistent"), EndTransaction::Commit)
-      .await;
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_unspecified_fails() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    let result = engine
-      .end_transaction(&transaction_id, EndTransaction::Unspecified)
-      .await;
-    assert!(matches!(result, Err(SqlError::InvalidTransactionAction(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_transaction_twice_fails() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-
-    // Ending the same transaction again should fail (transaction removed)
-    let result = engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await;
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_transaction_buffers_update() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-
-    // Execute an update within the transaction
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (4, 40)".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    let result = engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(result.record_count, 1);
-
-    // Check pending operations count
-    let pending = engine.get_pending_operation_count(&transaction_id).unwrap();
-    assert_eq!(pending, 1);
-
-    // Execute another update
-    let cmd2 = CommandStatementUpdate {
-      query: "UPDATE test.table SET value = 100".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    engine.execute_statement_update(&cmd2).await.unwrap();
-
-    // Check pending operations count increased
-    let pending = engine.get_pending_operation_count(&transaction_id).unwrap();
-    assert_eq!(pending, 2);
-
-    // Commit should succeed
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-  }
-
-  #[tokio::test]
-  async fn test_transaction_rollback_discards_operations() {
-    let engine = create_test_engine().await;
-
-    let transaction_id = engine.begin_transaction().await.unwrap();
-
-    // Execute updates within the transaction
-    let cmd1 = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (5, 50)".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    engine.execute_statement_update(&cmd1).await.unwrap();
-
-    let cmd2 = CommandStatementUpdate {
-      query: "DELETE FROM test.table WHERE id = 1".to_string(),
-      transaction_id: Some(transaction_id.clone()),
-    };
-    engine.execute_statement_update(&cmd2).await.unwrap();
-
-    // Check pending operations count
-    let pending = engine.get_pending_operation_count(&transaction_id).unwrap();
-    assert_eq!(pending, 2);
-
-    // Rollback discards operations
-    engine
-      .end_transaction(&transaction_id, EndTransaction::Rollback)
-      .await
-      .unwrap();
-
-    // Transaction is gone
-    let result = engine.get_pending_operation_count(&transaction_id);
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_transaction_update_fails_for_invalid_transaction() {
-    let engine = create_test_engine().await;
-
-    // Try to execute update with non-existent transaction ID
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (6, 60)".to_string(),
-      transaction_id: Some(bytes::Bytes::from("nonexistent_txn")),
-    };
-    let result = engine.execute_statement_update(&cmd).await;
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
   async fn test_auto_commit_without_transaction_id() {
     let engine = create_test_engine().await;
 
@@ -7321,6 +6546,114 @@ mod tests {
     let result = engine.execute_statement_update(&cmd).await.unwrap();
     assert_eq!(result.record_count, 1);
     // No transaction to check - this is auto-committed
+  }
+
+  /// The `(id, value)` rows of `test.table`, ordered by id.
+  async fn table_rows(engine: &SqlEngine) -> Vec<(i64, i64)> {
+    let cmd = CommandStatementQuery {
+      query: "SELECT id, value FROM test.\"table\" ORDER BY id".to_string(),
+      transaction_id: None,
+    };
+    let handle = engine.execute_statement_query(&cmd).await.unwrap().handle;
+    let (_, batches) = engine
+      .get_statement_query_data(&TicketStatementQuery {
+        statement_handle: handle,
+      })
+      .await
+      .unwrap();
+    let column = |batch: &RecordBatch, i: usize| {
+      batch
+        .column(i)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .values()
+        .to_vec()
+    };
+    batches
+      .iter()
+      .flat_map(|batch| column(batch, 0).into_iter().zip(column(batch, 1)))
+      .collect()
+  }
+
+  const INITIAL_ROWS: [(i64, i64); 3] = [(1, 10), (2, 20), (3, 30)];
+
+  #[tokio::test]
+  async fn test_update_with_unknown_transaction_writes_nothing() {
+    let engine = create_test_engine().await;
+    let cmd = CommandStatementUpdate {
+      query: "DELETE FROM test.\"table\" WHERE id = 1".to_string(),
+      transaction_id: Some(Bytes::from("nope")),
+    };
+
+    let err = engine.execute_statement_update(&cmd).await.unwrap_err();
+
+    assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
+    assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_dml_in_a_transaction_is_refused_before_it_writes() {
+    let engine = create_test_engine().await;
+    for query in [
+      "INSERT INTO test.\"table\" VALUES (4, 40)",
+      "UPDATE test.\"table\" SET value = 0 WHERE id = 2",
+      "DELETE FROM test.\"table\" WHERE id = 3",
+      "TRUNCATE TABLE test.\"table\"",
+    ] {
+      let cmd = CommandStatementUpdate {
+        query: query.to_string(),
+        transaction_id: Some(Bytes::from("tx_00000000000000000000000000000000")),
+      };
+
+      let err = engine
+        .execute_statement_update_with_context(&cmd, &as_user("alice"))
+        .await
+        .unwrap_err();
+
+      assert_eq!(table_rows(&engine).await, INITIAL_ROWS, "{query}");
+      let status = tonic::Status::from(err);
+      assert_eq!(status.code(), tonic::Code::Unimplemented, "{query}");
+      assert_eq!(status.message(), "transactions are not supported");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_prepared_dml_in_a_transaction_is_refused() {
+    let engine = create_test_engine().await;
+    let request = ActionCreatePreparedStatementRequest {
+      query: "DELETE FROM test.\"table\" WHERE id = 1".to_string(),
+      transaction_id: Some(Bytes::from("tx_00000000000000000000000000000000")),
+    };
+
+    let err = engine
+      .create_prepared_statement(&request)
+      .await
+      .unwrap_err();
+
+    assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+    assert!(
+      engine
+        .handles
+        .prepared_statements
+        .read()
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
+  }
+
+  #[tokio::test]
+  async fn test_query_in_a_transaction_is_refused() {
+    let engine = create_test_engine().await;
+    let cmd = CommandStatementQuery {
+      query: "SELECT id FROM test.\"table\"".to_string(),
+      transaction_id: Some(Bytes::from("tx_00000000000000000000000000000000")),
+    };
+
+    let err = engine.execute_statement_query(&cmd).await.unwrap_err();
+
+    assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
   }
 
   // ===== DDL Tests =====
@@ -8709,25 +8042,240 @@ mod tests {
 
   #[tokio::test]
   async fn test_merge_basic() {
-    let engine = create_fixture_engine().await;
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::with_test_fixtures());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
 
-    // Execute a MERGE statement
-    let cmd = CommandStatementUpdate {
-      query: r#"
+    let count = run_update(
+      &engine,
+      r#"
                 MERGE INTO test.integers AS t
                 USING test.strings AS s
                 ON t.id = s.id
                 WHEN MATCHED THEN UPDATE SET value = s.id * 100
                 WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.id * 100)
-            "#
-      .to_string(),
-      transaction_id: None,
-    };
-    let result = engine.execute_statement_update(&cmd).await;
+            "#,
+    )
+    .await;
 
-    // MERGE is simulated, should succeed
-    assert!(result.is_ok());
-    assert!(result.unwrap().record_count >= 0);
+    assert_eq!(count, 100);
+    let expected: Vec<Vec<Option<i64>>> = (0..100).map(|i| vec![Some(i), Some(i * 100)]).collect();
+    assert_eq!(read_int_table(&store, "integers").await, expected);
+  }
+
+  /// `test.tg` = {(1,10),(2,20),(3,30)} and `test.sr` = {(3,300),(4,400)}.
+  async fn create_merge_engine() -> (Arc<dyn Store>, SqlEngine) {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(
+      &store,
+      "tg",
+      &["id", "val"],
+      vec![
+        vec![Some(1), Some(10)],
+        vec![Some(2), Some(20)],
+        vec![Some(3), Some(30)],
+      ],
+    )
+    .await;
+    put_int_table(
+      &store,
+      "sr",
+      &["id", "val"],
+      vec![vec![Some(3), Some(300)], vec![Some(4), Some(400)]],
+    )
+    .await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    (store, engine)
+  }
+
+  fn merge_target_rows() -> Vec<Vec<Option<i64>>> {
+    vec![
+      vec![Some(1), Some(10)],
+      vec![Some(2), Some(20)],
+      vec![Some(3), Some(30)],
+    ]
+  }
+
+  #[tokio::test]
+  async fn test_merge_insert_only_keeps_matched_rows() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), Some(400)]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_matched_and_condition_picks_the_first_true_clause() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED AND s.val > 1000 THEN UPDATE SET val = 0",
+    )
+    .await;
+    assert_eq!(count, 0);
+    assert_eq!(read_int_table(&store, "tg").await, merge_target_rows());
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED AND s.val > 1000 THEN UPDATE SET val = 0 \
+       WHEN MATCHED THEN UPDATE SET val = s.val + t.val",
+    )
+    .await;
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_int_table(&store, "tg").await,
+      vec![
+        vec![Some(1), Some(10)],
+        vec![Some(2), Some(20)],
+        vec![Some(3), Some(330)],
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_merge_multiple_source_matches_fail_and_leave_table_unchanged() {
+    let (store, engine) = create_merge_engine().await;
+    put_int_table(
+      &store,
+      "dup",
+      &["id", "val"],
+      vec![vec![Some(1), Some(1)], vec![Some(1), Some(2)]],
+    )
+    .await;
+    engine.refresh_tables().await;
+
+    let result = try_upsert(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.dup AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET val = s.val",
+    )
+    .await;
+
+    assert!(
+      matches!(result, Err(SqlError::InvalidCommand(_))),
+      "{result:?}"
+    );
+    assert_eq!(read_int_table(&store, "tg").await, merge_target_rows());
+  }
+
+  #[tokio::test]
+  async fn test_merge_without_aliases_deletes_matched_rows() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg USING test.sr ON tg.id = sr.id WHEN MATCHED THEN DELETE",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    assert_eq!(
+      read_int_table(&store, "tg").await,
+      vec![vec![Some(1), Some(10)], vec![Some(2), Some(20)]]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_merge_literal_with_keywords_does_not_misparse() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) \
+       VALUES (s.id, length(' when matched then delete using '))",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), Some(32)]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_subquery_source_and_insert_without_columns() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING (SELECT id, val * 2 AS val FROM test.sr) AS s \
+       ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.val)",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), Some(800)]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_do_nothing_clauses_leave_rows_alone() {
+    let (store, engine) = create_merge_engine().await;
+
+    let count = run_update(
+      &engine,
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED THEN DO NOTHING \
+       WHEN NOT MATCHED AND s.val > 1000 THEN DO NOTHING \
+       WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+    )
+    .await;
+
+    assert_eq!(count, 1);
+    let mut expected = merge_target_rows();
+    expected.push(vec![Some(4), None]);
+    assert_eq!(read_int_table(&store, "tg").await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_merge_rejects_unsupported_forms() {
+    let (store, engine) = create_merge_engine().await;
+
+    let cases = [
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED BY SOURCE THEN DELETE",
+      "MERGE INTO test.tg AS t USING (SELECT id FROM test.sr) ON t.id = 1 \
+       WHEN MATCHED THEN DELETE",
+      "MERGE INTO test.tg USING test.tg ON tg.id = tg.id WHEN MATCHED THEN DELETE",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET nope = 1",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id)",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, val) VALUES (1, 1), (2, 2)",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN DELETE",
+      "MERGE INTO test.tg AS t USING test.sr TABLESAMPLE BERNOULLI (50) AS s ON t.id = s.id \
+       WHEN MATCHED THEN DELETE",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET val = 1, val = 2",
+      "MERGE INTO test.tg AS t USING test.sr AS s ON t.id = s.id \
+       WHEN NOT MATCHED THEN INSERT (id, id) VALUES (s.id, s.id)",
+    ];
+    for query in cases {
+      let result = try_upsert(&engine, query).await;
+      assert!(
+        matches!(
+          result,
+          Err(SqlError::SyntaxError(_) | SqlError::UnsupportedCommand(_))
+        ),
+        "{query}: {result:?}"
+      );
+    }
+    assert_eq!(read_int_table(&store, "tg").await, merge_target_rows());
   }
 
   #[tokio::test]
@@ -8946,245 +8494,6 @@ mod tests {
     assert_eq!(total_rows, 10); // ids 0-9
   }
 
-  // ===== Transaction Isolation Level Tests =====
-
-  #[test]
-  fn test_isolation_level_default() {
-    assert_eq!(IsolationLevel::default(), IsolationLevel::ReadCommitted);
-  }
-
-  #[test]
-  fn test_isolation_level_display() {
-    assert_eq!(
-      IsolationLevel::ReadUncommitted.to_string(),
-      "READ UNCOMMITTED"
-    );
-    assert_eq!(IsolationLevel::ReadCommitted.to_string(), "READ COMMITTED");
-    assert_eq!(
-      IsolationLevel::RepeatableRead.to_string(),
-      "REPEATABLE READ"
-    );
-    assert_eq!(IsolationLevel::Serializable.to_string(), "SERIALIZABLE");
-  }
-
-  #[tokio::test]
-  async fn test_begin_transaction_with_isolation_level() {
-    let engine = create_test_engine().await;
-
-    // Test each isolation level
-    let txn1 = engine
-      .begin_transaction_with_isolation(IsolationLevel::ReadUncommitted)
-      .await
-      .unwrap();
-    assert_eq!(
-      engine.get_transaction_isolation_level(&txn1).unwrap(),
-      IsolationLevel::ReadUncommitted
-    );
-
-    let txn2 = engine
-      .begin_transaction_with_isolation(IsolationLevel::Serializable)
-      .await
-      .unwrap();
-    assert_eq!(
-      engine.get_transaction_isolation_level(&txn2).unwrap(),
-      IsolationLevel::Serializable
-    );
-
-    // Default transaction uses ReadCommitted
-    let txn3 = engine.begin_transaction().await.unwrap();
-    assert_eq!(
-      engine.get_transaction_isolation_level(&txn3).unwrap(),
-      IsolationLevel::ReadCommitted
-    );
-  }
-
-  // ===== Savepoint Tests =====
-
-  #[tokio::test]
-  async fn test_begin_savepoint() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-
-    // Create a savepoint
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-    assert!(!savepoint_id.is_empty());
-
-    // Check savepoint count
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 1);
-
-    // Create another savepoint
-    let _savepoint_id2 = engine.begin_savepoint(&txn_id, "sp2".to_string()).unwrap();
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 2);
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_in_inactive_transaction() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    engine
-      .end_transaction(&txn_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-
-    // Try to create savepoint in ended transaction
-    let result = engine.begin_savepoint(&txn_id, "sp1".to_string());
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_release() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Release savepoint (keeps operations)
-    engine
-      .end_savepoint(&savepoint_id, EndSavepoint::Release)
-      .unwrap();
-
-    // Savepoint should be removed
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 0);
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_rollback() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-
-    // Add an operation
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (1, 10)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 1);
-
-    // Create savepoint
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Add more operations
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (2, 20)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 2);
-
-    // Rollback to savepoint - should discard the second insert
-    engine
-      .end_savepoint(&savepoint_id, EndSavepoint::Rollback)
-      .unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 1);
-  }
-
-  #[tokio::test]
-  async fn test_savepoint_rollback_nested() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-
-    // Add operation 1 (using existing table from test fixtures)
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (100, 1000)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-
-    // Create savepoint 1
-    let sp1 = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Add operation 2
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (200, 2000)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-
-    // Create savepoint 2
-    let sp2 = engine.begin_savepoint(&txn_id, "sp2".to_string()).unwrap();
-
-    // Add operation 3
-    let cmd = CommandStatementUpdate {
-      query: "INSERT INTO test.table (id, value) VALUES (300, 3000)".to_string(),
-      transaction_id: Some(txn_id.clone()),
-    };
-    engine.execute_statement_update(&cmd).await.unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 3);
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 2);
-
-    // Rollback to sp1 - should discard operations 2 and 3, and invalidate sp2
-    engine.end_savepoint(&sp1, EndSavepoint::Rollback).unwrap();
-    assert_eq!(engine.get_pending_operation_count(&txn_id).unwrap(), 1);
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 0); // sp1 is gone, sp2 was invalidated
-
-    // sp2 should now be invalid
-    let result = engine.end_savepoint(&sp2, EndSavepoint::Release);
-    assert!(matches!(result, Err(SqlError::SavepointNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_savepoint_invalid_savepoint() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let _savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Try to end a non-existent savepoint
-    let result = engine.end_savepoint(&bytes::Bytes::from("invalid"), EndSavepoint::Release);
-    assert!(matches!(result, Err(SqlError::SavepointNotFound(_))));
-  }
-
-  #[tokio::test]
-  async fn test_end_savepoint_unspecified_action() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let savepoint_id = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-
-    // Unspecified action should fail
-    let result = engine.end_savepoint(&savepoint_id, EndSavepoint::Unspecified);
-    assert!(matches!(result, Err(SqlError::InvalidTransactionAction(_))));
-
-    // Savepoint should still exist after failed action
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 1);
-  }
-
-  #[test]
-  fn test_end_savepoint_try_from() {
-    assert_eq!(
-      EndSavepoint::try_from(0).unwrap(),
-      EndSavepoint::Unspecified
-    );
-    assert_eq!(EndSavepoint::try_from(1).unwrap(), EndSavepoint::Release);
-    assert_eq!(EndSavepoint::try_from(2).unwrap(), EndSavepoint::Rollback);
-    assert!(EndSavepoint::try_from(3).is_err());
-    assert!(EndSavepoint::try_from(-1).is_err());
-  }
-
-  #[tokio::test]
-  async fn test_transaction_commit_clears_savepoints() {
-    let engine = create_test_engine().await;
-
-    let txn_id = engine.begin_transaction().await.unwrap();
-    let _sp1 = engine.begin_savepoint(&txn_id, "sp1".to_string()).unwrap();
-    let _sp2 = engine.begin_savepoint(&txn_id, "sp2".to_string()).unwrap();
-    assert_eq!(engine.get_savepoint_count(&txn_id).unwrap(), 2);
-
-    // Commit transaction
-    engine
-      .end_transaction(&txn_id, EndTransaction::Commit)
-      .await
-      .unwrap();
-
-    // Transaction is gone
-    let result = engine.get_savepoint_count(&txn_id);
-    assert!(matches!(result, Err(SqlError::TransactionNotFound(_))));
-  }
-
   // ===== Additional schema/view error path tests =====
 
   #[tokio::test]
@@ -9293,16 +8602,8 @@ mod tests {
         tonic::Code::NotFound,
       ),
       (
-        SqlError::TransactionNotFound("x".into()),
-        tonic::Code::NotFound,
-      ),
-      (
-        SqlError::SavepointNotFound("x".into()),
-        tonic::Code::NotFound,
-      ),
-      (
-        SqlError::InvalidTransactionAction("x".into()),
-        tonic::Code::InvalidArgument,
+        SqlError::TransactionsUnsupported,
+        tonic::Code::Unimplemented,
       ),
       (SqlError::Internal("x".into()), tonic::Code::Internal),
       (SqlError::QueryExecution("q".into()), tonic::Code::Internal),

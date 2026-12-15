@@ -15,11 +15,9 @@ use arrow_flight::{
   error::FlightError,
   flight_service_server::FlightService as FlightServiceTrait,
   sql::{
-    ActionBeginSavepointRequest, ActionBeginSavepointResult, ActionBeginTransactionRequest,
-    ActionBeginTransactionResult, ActionClosePreparedStatementRequest,
-    ActionCreatePreparedStatementRequest, ActionEndSavepointRequest, ActionEndTransactionRequest,
-    Any, Command, CommandPreparedStatementQuery, DoPutPreparedStatementResult, DoPutUpdateResult,
-    EndTransaction, TicketStatementQuery,
+    ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, Any, Command,
+    CommandPreparedStatementQuery, DoPutPreparedStatementResult, DoPutUpdateResult,
+    TicketStatementQuery,
   },
 };
 use arrow_ipc::writer::IpcWriteOptions;
@@ -34,9 +32,7 @@ use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
 use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, MetadataQuery};
-use crate::sql::{
-  EndSavepoint, HandleLimits, IsolationLevel, SqlEngine, create_prepared_statement_result,
-};
+use crate::sql::{HandleLimits, SqlEngine, SqlError, create_prepared_statement_result};
 use crate::ticket::{PathTicket, TicketKind, decode_ticket, ticket};
 
 type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -475,7 +471,7 @@ impl SagittaService {
     self
   }
 
-  /// Set the per-principal limits on open prepared statements and transactions.
+  /// Set the per-principal limits on open prepared statements.
   /// Returns `self` for chaining.
   #[must_use]
   pub fn with_handle_limits(mut self, limits: HandleLimits) -> Self {
@@ -1816,154 +1812,10 @@ impl FlightServiceTrait for SagittaService {
         let stream = futures::stream::empty();
         Ok(Response::new(Box::pin(stream)))
       }
-      "BeginTransaction" => {
-        debug!("BeginTransaction action");
-        require_write(&ctx)?;
-
-        // Decode the request from Any wrapper (empty message, but must be valid)
-        let any = Any::decode(action.body.as_ref())
-          .map_err(|e| Status::invalid_argument(format!("failed to decode Any: {e}")))?;
-        let _request: ActionBeginTransactionRequest = any
-          .unpack()
-          .map_err(|e| {
-            Status::invalid_argument(format!("failed to decode BeginTransaction request: {e}"))
-          })?
-          .ok_or_else(|| Status::invalid_argument("action body is not BeginTransaction request"))?;
-
-        // Begin the transaction
-        let transaction_id = self
-          .sql_engine
-          .begin_transaction_with_context(IsolationLevel::default(), &ctx)
-          .await?;
-
-        // Encode the response
-        let response = ActionBeginTransactionResult {
-          transaction_id: transaction_id.clone(),
-        };
-        let response_any = Any::pack(&response)
-          .map_err(|e| crate::error::internal_status(format!("failed to encode response: {e}")))?;
-
-        info!(
-            transaction_id = %String::from_utf8_lossy(&transaction_id),
-            "transaction started"
-        );
-
-        let result = arrow_flight::Result {
-          body: response_any.encode_to_vec().into(),
-        };
-        let stream = futures::stream::once(async { Ok(result) });
-        Ok(Response::new(Box::pin(stream)))
-      }
-      "EndTransaction" => {
-        debug!("EndTransaction action");
-        require_write(&ctx)?;
-
-        // Decode the request from Any wrapper
-        let any = Any::decode(action.body.as_ref())
-          .map_err(|e| Status::invalid_argument(format!("failed to decode Any: {e}")))?;
-        let request: ActionEndTransactionRequest = any
-          .unpack()
-          .map_err(|e| {
-            Status::invalid_argument(format!("failed to decode EndTransaction request: {e}"))
-          })?
-          .ok_or_else(|| Status::invalid_argument("action body is not EndTransaction request"))?;
-
-        // Convert the action enum
-        let action = EndTransaction::try_from(request.action).map_err(|_| {
-          Status::invalid_argument(format!(
-            "invalid EndTransaction action value: {}",
-            request.action
-          ))
-        })?;
-
-        // End the transaction
-        self
-          .sql_engine
-          .end_transaction_with_context(&request.transaction_id, action, &ctx)
-          .await?;
-
-        info!(
-            transaction_id = %String::from_utf8_lossy(&request.transaction_id),
-            action = request.action,
-            "transaction ended"
-        );
-
-        // Return empty result per Flight SQL spec
-        let stream = futures::stream::empty();
-        Ok(Response::new(Box::pin(stream)))
-      }
-      "BeginSavepoint" => {
-        debug!("BeginSavepoint action");
-        require_write(&ctx)?;
-
-        // Decode the request from Any wrapper
-        let any = Any::decode(action.body.as_ref())
-          .map_err(|e| Status::invalid_argument(format!("failed to decode Any: {e}")))?;
-        let request: ActionBeginSavepointRequest = any
-          .unpack()
-          .map_err(|e| {
-            Status::invalid_argument(format!("failed to decode BeginSavepoint request: {e}"))
-          })?
-          .ok_or_else(|| Status::invalid_argument("action body is not BeginSavepoint request"))?;
-
-        // Create the savepoint
-        let savepoint_id = self.sql_engine.begin_savepoint_with_context(
-          &request.transaction_id,
-          request.name.clone(),
-          &ctx,
-        )?;
-
-        // Encode the response
-        let response = ActionBeginSavepointResult {
-          savepoint_id: savepoint_id.clone(),
-        };
-        let response_any = Any::pack(&response)
-          .map_err(|e| crate::error::internal_status(format!("failed to encode response: {e}")))?;
-
-        info!(
-            transaction_id = %String::from_utf8_lossy(&request.transaction_id),
-            savepoint_id = %String::from_utf8_lossy(&savepoint_id),
-            savepoint_name = %request.name,
-            "savepoint created"
-        );
-
-        let result = arrow_flight::Result {
-          body: response_any.encode_to_vec().into(),
-        };
-        let stream = futures::stream::once(async { Ok(result) });
-        Ok(Response::new(Box::pin(stream)))
-      }
-      "EndSavepoint" => {
-        debug!("EndSavepoint action");
-        require_write(&ctx)?;
-
-        // Decode the request from Any wrapper
-        let any = Any::decode(action.body.as_ref())
-          .map_err(|e| Status::invalid_argument(format!("failed to decode Any: {e}")))?;
-        let request: ActionEndSavepointRequest = any
-          .unpack()
-          .map_err(|e| {
-            Status::invalid_argument(format!("failed to decode EndSavepoint request: {e}"))
-          })?
-          .ok_or_else(|| Status::invalid_argument("action body is not EndSavepoint request"))?;
-
-        // Convert the action enum
-        let action = EndSavepoint::try_from(request.action)?;
-
-        // End the savepoint
-        self
-          .sql_engine
-          .end_savepoint_with_context(&request.savepoint_id, action, &ctx)?;
-
-        info!(
-            savepoint_id = %String::from_utf8_lossy(&request.savepoint_id),
-            action = request.action,
-            "savepoint ended"
-        );
-
-        // Return empty result per Flight SQL spec
-        let stream = futures::stream::empty();
-        Ok(Response::new(Box::pin(stream)))
+      "BeginTransaction" | "EndTransaction" | "BeginSavepoint" | "EndSavepoint" => {
+        // Every statement commits on its own, so a transaction could not undo it.
+        debug!(action_type = %action.r#type, "transaction_action_refused");
+        Err(SqlError::TransactionsUnsupported.into())
       }
       "CancelFlightInfo" => {
         debug!("CancelFlightInfo action");
@@ -2049,25 +1901,6 @@ impl FlightServiceTrait for SagittaService {
           .to_string(),
       },
       ActionType {
-        r#type: "BeginTransaction".to_string(),
-        description: "Begin a new transaction. Body: ActionBeginTransactionRequest.".to_string(),
-      },
-      ActionType {
-        r#type: "EndTransaction".to_string(),
-        description: "End a transaction (commit or rollback). Body: ActionEndTransactionRequest."
-          .to_string(),
-      },
-      ActionType {
-        r#type: "BeginSavepoint".to_string(),
-        description: "Create a savepoint within a transaction. Body: ActionBeginSavepointRequest."
-          .to_string(),
-      },
-      ActionType {
-        r#type: "EndSavepoint".to_string(),
-        description: "End a savepoint (release or rollback). Body: ActionEndSavepointRequest."
-          .to_string(),
-      },
-      ActionType {
         r#type: "CancelFlightInfo".to_string(),
         description: "Cancel a running query. Body: CancelFlightInfoRequest.".to_string(),
       },
@@ -2104,6 +1937,11 @@ mod tests {
   use crate::AccessLevel;
   use crate::auth::{TestUsers, random_password};
   use arrow_flight::BasicAuth;
+  use arrow_flight::sql::{
+    ActionBeginSavepointRequest, ActionBeginSavepointResult, ActionBeginTransactionRequest,
+    ActionBeginTransactionResult, ActionEndSavepointRequest, ActionEndTransactionRequest,
+    EndTransaction,
+  };
   use prost::Message;
 
   /// The ticket that streams the dataset at `segments`.
@@ -3175,6 +3013,183 @@ mod tests {
     }
     assert_eq!(rows[1], 1);
     assert!(rows[0] > rows[1]);
+  }
+
+  /// Run `cmd` through GetFlightInfo, check its ticket carries `cmd` unchanged, then DoGet the
+  /// ticket and return the reported total and the streamed batches.
+  async fn metadata_round_trip<C>(
+    service: &SagittaService,
+    token: &crate::AuthToken,
+    cmd: C,
+  ) -> (i64, Vec<arrow_array::RecordBatch>)
+  where
+    C: arrow_flight::sql::ProstMessageExt + Clone,
+  {
+    let info = service
+      .get_flight_info(token_request(cmd_descriptor(cmd.clone()), token))
+      .await
+      .unwrap()
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let TicketKind::MetadataCmd(carried) = decode_ticket(&ticket.ticket).unwrap() else {
+      panic!("not a metadata ticket");
+    };
+    assert_eq!(
+      SqlEngine::parse_command(&carried).unwrap().into_any(),
+      cmd.as_any()
+    );
+    let batches = do_get_batches(service, ticket, token).await;
+    let streamed: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(streamed as i64, info.total_records);
+    (info.total_records, batches)
+  }
+
+  #[tokio::test]
+  async fn test_metadata_do_get_runs_the_request_get_flight_info_ran() {
+    use arrow_flight::sql::{
+      CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
+      CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTables,
+      CommandGetXdbcTypeInfo, XdbcDataType,
+    };
+
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+    let tables = |catalog: Option<&str>, table_types: &[&str]| CommandGetTables {
+      catalog: catalog.map(str::to_string),
+      db_schema_filter_pattern: None,
+      table_name_filter_pattern: None,
+      table_types: table_types.iter().map(|t| t.to_string()).collect(),
+      include_schema: false,
+    };
+
+    // GetTables: an unknown catalog and a type no dataset has stream nothing.
+    let (total, _) = metadata_round_trip(&service, &token, tables(Some("nope"), &[])).await;
+    assert_eq!(total, 0);
+    let (total, _) = metadata_round_trip(&service, &token, tables(None, &["VIEW"])).await;
+    assert_eq!(total, 0);
+    let (all, _) = metadata_round_trip(&service, &token, tables(None, &[])).await;
+    assert!(all > 0);
+    let (total, batches) =
+      metadata_round_trip(&service, &token, tables(Some(DEFAULT_CATALOG), &["TABLE"])).await;
+    assert_eq!(total, all);
+    assert!(
+      string_column(&batches, 0)
+        .iter()
+        .all(|c| c == DEFAULT_CATALOG)
+    );
+    // The schema and table patterns reach DoGet in the ticket.
+    let patterned = CommandGetTables {
+      db_schema_filter_pattern: Some("test".to_string()),
+      table_name_filter_pattern: Some("integers".to_string()),
+      include_schema: true,
+      ..tables(None, &[])
+    };
+    metadata_round_trip(&service, &token, patterned).await;
+
+    // GetDbSchemas.
+    let schemas = |catalog: &str| CommandGetDbSchemas {
+      catalog: Some(catalog.to_string()),
+      db_schema_filter_pattern: Some("test".to_string()),
+    };
+    let (total, _) = metadata_round_trip(&service, &token, schemas("nope")).await;
+    assert_eq!(total, 0);
+    let (total, _) = metadata_round_trip(&service, &token, schemas(DEFAULT_CATALOG)).await;
+    assert!(total > 0);
+
+    // GetSqlInfo: one code streams one row.
+    let (total, _) =
+      metadata_round_trip(&service, &token, CommandGetSqlInfo { info: vec![0] }).await;
+    assert_eq!(total, 1);
+
+    // GetXdbcTypeInfo: a data type streams only rows of that type.
+    let (every, _) =
+      metadata_round_trip(&service, &token, CommandGetXdbcTypeInfo { data_type: None }).await;
+    let integer = XdbcDataType::XdbcInteger as i32;
+    let (total, batches) = metadata_round_trip(
+      &service,
+      &token,
+      CommandGetXdbcTypeInfo {
+        data_type: Some(integer),
+      },
+    )
+    .await;
+    assert!(total > 0 && total < every, "{total} of {every}");
+    for batch in &batches {
+      let types = batch
+        .column_by_name("data_type")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::Int32Array>()
+        .unwrap();
+      assert!(types.iter().all(|t| t == Some(integer)));
+    }
+
+    // Key commands: DoGet runs on the table the request names.
+    let named = || (Some("test".to_string()), "integers".to_string());
+    let (db_schema, table) = named();
+    let primary = CommandGetPrimaryKeys {
+      catalog: Some(DEFAULT_CATALOG.to_string()),
+      db_schema,
+      table,
+    };
+    metadata_round_trip(&service, &token, primary).await;
+    let (db_schema, table) = named();
+    let exported = CommandGetExportedKeys {
+      catalog: Some(DEFAULT_CATALOG.to_string()),
+      db_schema,
+      table,
+    };
+    metadata_round_trip(&service, &token, exported).await;
+    let (db_schema, table) = named();
+    let imported = CommandGetImportedKeys {
+      catalog: Some(DEFAULT_CATALOG.to_string()),
+      db_schema,
+      table,
+    };
+    metadata_round_trip(&service, &token, imported).await;
+    let cross = CommandGetCrossReference {
+      pk_catalog: Some(DEFAULT_CATALOG.to_string()),
+      pk_db_schema: Some("test".to_string()),
+      pk_table: "customers".to_string(),
+      fk_catalog: Some(DEFAULT_CATALOG.to_string()),
+      fk_db_schema: Some("test".to_string()),
+      fk_table: "orders".to_string(),
+    };
+    metadata_round_trip(&service, &token, cross).await;
+  }
+
+  #[tokio::test]
+  async fn test_malformed_metadata_ticket_is_invalid_argument() {
+    use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt};
+
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+    let full = CommandGetTables {
+      catalog: Some("nope".to_string()),
+      db_schema_filter_pattern: None,
+      table_name_filter_pattern: None,
+      table_types: vec![],
+      include_schema: false,
+    }
+    .as_any()
+    .encode_to_vec();
+    let not_metadata = CommandStatementQuery {
+      query: "SELECT 1".to_string(),
+      transaction_id: None,
+    }
+    .as_any()
+    .encode_to_vec();
+    let bodies: [&[u8]; 4] = [
+      &full[..full.len() / 2],
+      &full[..1],
+      &[0xff; 8],
+      &not_metadata,
+    ];
+    for body in bodies {
+      let ticket = ticket(TicketKind::MetadataCmd(bytes::Bytes::copy_from_slice(body)));
+      let err = do_get_rows(&service, ticket, &token).await.unwrap_err();
+      assert_eq!(err.code(), tonic::Code::InvalidArgument, "{body:?}");
+    }
   }
 
   struct EchoIngestStore {
@@ -4810,7 +4825,7 @@ mod tests {
       .map(|r| r.unwrap())
       .collect();
 
-    assert_eq!(actions.len(), 10);
+    assert_eq!(actions.len(), 6);
 
     let types: Vec<&str> = actions.iter().map(|a| a.r#type.as_str()).collect();
     assert!(types.contains(&"healthcheck"));
@@ -4818,10 +4833,14 @@ mod tests {
     assert!(types.contains(&"error"));
     assert!(types.contains(&"CreatePreparedStatement"));
     assert!(types.contains(&"ClosePreparedStatement"));
-    assert!(types.contains(&"BeginTransaction"));
-    assert!(types.contains(&"EndTransaction"));
-    assert!(types.contains(&"BeginSavepoint"));
-    assert!(types.contains(&"EndSavepoint"));
+    for refused in [
+      "BeginTransaction",
+      "EndTransaction",
+      "BeginSavepoint",
+      "EndSavepoint",
+    ] {
+      assert!(!types.contains(&refused), "{refused}");
+    }
     assert!(types.contains(&"CancelFlightInfo"));
   }
 
@@ -5009,7 +5028,7 @@ mod tests {
       .await
       .unwrap();
     assert!(advertised.iter().any(|a| a == "probe"));
-    assert_eq!(advertised.len(), 11);
+    assert_eq!(advertised.len(), 7);
 
     let mut rpcs: Vec<String> = [
       "Handshake",
@@ -5026,6 +5045,16 @@ mod tests {
     .map(|s| s.to_string())
     .collect();
     rpcs.append(&mut advertised);
+    // Refused, so not advertised, but still behind authentication.
+    rpcs.extend(
+      [
+        "BeginTransaction",
+        "EndTransaction",
+        "BeginSavepoint",
+        "EndSavepoint",
+      ]
+      .map(String::from),
+    );
     let anonymous_allowed = ["Handshake", "healthcheck"];
 
     for rpc in &rpcs {
@@ -5827,7 +5856,7 @@ mod tests {
     }
   }
 
-  /// No event, at any level, on the query, stream, update, transaction, prepared statement
+  /// No event, at any level, on the query, stream, update, prepared statement
   /// or DoExchange paths carries a literal from the SQL or data.
   #[tokio::test]
   async fn test_statement_events_never_carry_sql_literals() {
@@ -5847,10 +5876,10 @@ mod tests {
     let (service, _, token) =
       service_with_auth(Arc::new(crate::MemoryStore::with_test_fixtures())).await;
     let admin = caller("admin");
-    let update = |query: String, transaction_id: Option<bytes::Bytes>| -> bytes::Bytes {
+    let update = |query: String| -> bytes::Bytes {
       CommandStatementUpdate {
         query,
-        transaction_id,
+        transaction_id: None,
       }
       .as_any()
       .encode_to_vec()
@@ -5881,29 +5910,9 @@ mod tests {
       .unwrap();
     assert!(!frames.is_empty());
 
-    // An update outside a transaction, then one inside a committed transaction.
+    // An update.
     let insert = format!("INSERT INTO test.strings VALUES (1000, '{sentinel}')");
-    service
-      .do_put_cmd(update(insert, None), &admin)
-      .await
-      .unwrap();
-    let transaction_id = begin_transaction(&service, &token).await.unwrap();
-    let in_transaction = format!("UPDATE test.strings SET name = '{sentinel}' WHERE id = 1");
-    service
-      .do_put_cmd(update(in_transaction, Some(transaction_id.clone())), &admin)
-      .await
-      .unwrap();
-    run_action(
-      &service,
-      "EndTransaction",
-      ActionEndTransactionRequest {
-        transaction_id,
-        action: EndTransaction::Commit as i32,
-      },
-      &token,
-    )
-    .await
-    .unwrap();
+    service.do_put_cmd(update(insert), &admin).await.unwrap();
 
     // Prepared query and update.
     let query = prepare(
@@ -5970,8 +5979,6 @@ mod tests {
       "query_validated",
       "query_stream_started",
       "update_executed",
-      "update_buffered",
-      "pending_update_committed",
       "prepared_statement_created",
       "prepared_statement_stream_started",
       "prepared_statement_update_executed",
@@ -6200,58 +6207,85 @@ mod tests {
     }
   }
 
+  /// Begin, delete in the transaction, roll back: the delete must never report success and
+  /// keep its rows deleted.
   #[tokio::test]
-  async fn test_read_only_user_is_refused_transaction_actions() {
-    let (service, admin, _, reader) = service_with_principals(HandleLimits::default()).await;
-    let transaction_id = begin_transaction(&service, &admin).await.unwrap();
-    let savepoint_id = begin_savepoint(&service, &transaction_id, &admin)
-      .await
-      .unwrap();
+  async fn test_rolled_back_delete_never_keeps_its_write() {
+    use arrow_flight::sql::{CommandStatementUpdate, ProstMessageExt};
 
-    let refusals = [
-      begin_transaction(&service, &reader).await.map(|_| ()),
-      run_action(
-        &service,
-        "EndTransaction",
-        ActionEndTransactionRequest {
-          transaction_id: transaction_id.clone(),
-          action: EndTransaction::Rollback as i32,
-        },
-        &reader,
-      )
-      .await
-      .map(|_| ()),
-      begin_savepoint(&service, &transaction_id, &reader)
-        .await
-        .map(|_| ()),
-      run_action(
-        &service,
-        "EndSavepoint",
-        ActionEndSavepointRequest {
-          savepoint_id: savepoint_id.clone(),
-          action: EndSavepoint::Release as i32,
-        },
-        &reader,
-      )
-      .await
-      .map(|_| ()),
-    ];
-    for refusal in refusals {
-      assert_eq!(refusal.unwrap_err().code(), tonic::Code::PermissionDenied);
-    }
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let path = DataPath::from(vec!["test", "strings"]);
+    let rows = store.get(&path).await.unwrap().total_records;
+    assert!(rows > 0);
+    let (service, _, token) = service_with_auth(store.clone()).await;
 
-    // The owner's transaction is untouched.
-    run_action(
+    let begun = begin_transaction(&service, &token).await;
+    let transaction_id = begun
+      .clone()
+      .unwrap_or_else(|_| bytes::Bytes::from("tx_00000000000000000000000000000000"));
+    let delete = CommandStatementUpdate {
+      query: "DELETE FROM test.strings WHERE id > 0".to_string(),
+      transaction_id: Some(transaction_id.clone()),
+    };
+    let deleted = service
+      .do_put_cmd(delete.as_any().encode_to_vec().into(), &caller("admin"))
+      .await;
+    let _ = run_action(
       &service,
       "EndTransaction",
       ActionEndTransactionRequest {
         transaction_id,
-        action: EndTransaction::Commit as i32,
+        action: EndTransaction::Rollback as i32,
       },
-      &admin,
+      &token,
     )
-    .await
-    .unwrap();
+    .await;
+
+    assert_eq!(store.get(&path).await.unwrap().total_records, rows);
+    let refusal = deleted.unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::Unimplemented);
+    assert_eq!(refusal.message(), "transactions are not supported");
+    assert_eq!(begun.unwrap_err().code(), tonic::Code::Unimplemented);
+  }
+
+  #[tokio::test]
+  async fn test_transaction_and_savepoint_actions_are_refused() {
+    let (service, admin, _, reader) = service_with_principals(HandleLimits::default()).await;
+    let id = bytes::Bytes::from("tx_00000000000000000000000000000000");
+
+    for token in [&admin, &reader] {
+      let refusals = [
+        begin_transaction(&service, token).await.map(|_| ()),
+        run_action(
+          &service,
+          "EndTransaction",
+          ActionEndTransactionRequest {
+            transaction_id: id.clone(),
+            action: EndTransaction::Commit as i32,
+          },
+          token,
+        )
+        .await
+        .map(|_| ()),
+        begin_savepoint(&service, &id, token).await.map(|_| ()),
+        run_action(
+          &service,
+          "EndSavepoint",
+          ActionEndSavepointRequest {
+            savepoint_id: id.clone(),
+            action: 1,
+          },
+          token,
+        )
+        .await
+        .map(|_| ()),
+      ];
+      for refusal in refusals {
+        let status = refusal.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert_eq!(status.message(), "transactions are not supported");
+      }
+    }
   }
 
   #[tokio::test]
@@ -6260,10 +6294,6 @@ mod tests {
 
     let (service, admin, bob, _) = service_with_principals(HandleLimits::default()).await;
     let statement = prepare(&service, "SELECT 1 AS p", &admin).await.unwrap();
-    let transaction_id = begin_transaction(&service, &admin).await.unwrap();
-    let savepoint_id = begin_savepoint(&service, &transaction_id, &admin)
-      .await
-      .unwrap();
 
     // Closing another principal's statement succeeds and changes nothing.
     run_action(
@@ -6278,31 +6308,6 @@ mod tests {
     .unwrap();
 
     let attempts = [
-      run_action(
-        &service,
-        "EndTransaction",
-        ActionEndTransactionRequest {
-          transaction_id: transaction_id.clone(),
-          action: EndTransaction::Rollback as i32,
-        },
-        &bob,
-      )
-      .await
-      .map(|_| ()),
-      begin_savepoint(&service, &transaction_id, &bob)
-        .await
-        .map(|_| ()),
-      run_action(
-        &service,
-        "EndSavepoint",
-        ActionEndSavepointRequest {
-          savepoint_id: savepoint_id.clone(),
-          action: EndSavepoint::Rollback as i32,
-        },
-        &bob,
-      )
-      .await
-      .map(|_| ()),
       do_get_prepared(&service, &statement, &bob)
         .await
         .map(|_| ()),
@@ -6344,28 +6349,6 @@ mod tests {
       .await
       .unwrap();
     assert!(do_get_prepared(&service, &statement, &admin).await.unwrap() > 0);
-    run_action(
-      &service,
-      "EndSavepoint",
-      ActionEndSavepointRequest {
-        savepoint_id,
-        action: EndSavepoint::Release as i32,
-      },
-      &admin,
-    )
-    .await
-    .unwrap();
-    run_action(
-      &service,
-      "EndTransaction",
-      ActionEndTransactionRequest {
-        transaction_id,
-        action: EndTransaction::Commit as i32,
-      },
-      &admin,
-    )
-    .await
-    .unwrap();
     run_action(
       &service,
       "ClosePreparedStatement",
@@ -6493,7 +6476,6 @@ mod tests {
   async fn test_handle_caps_return_resource_exhausted() {
     let limits = HandleLimits {
       max_prepared_statements_per_principal: 1,
-      max_transactions_per_principal: 1,
       ..HandleLimits::default()
     };
     let (service, admin, bob, _) = service_with_principals(limits).await;
@@ -6502,13 +6484,8 @@ mod tests {
     let err = prepare(&service, "SELECT 1", &admin).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
 
-    begin_transaction(&service, &admin).await.unwrap();
-    let err = begin_transaction(&service, &admin).await.unwrap_err();
-    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
-
     // The cap is per principal.
     prepare(&service, "SELECT 1", &bob).await.unwrap();
-    begin_transaction(&service, &bob).await.unwrap();
   }
 
   /// Custom action that changes state and reports its caller.

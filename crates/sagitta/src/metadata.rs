@@ -5,11 +5,11 @@
 use std::sync::{Arc, LazyLock};
 
 use crate::Store;
-use arrow_array::{ArrayRef, BinaryArray, Int32Array, RecordBatch, StringArray, UInt8Array};
+use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray, UInt8Array};
 use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder};
-use arrow_flight::sql::{Command, Nullable, Searchable, SqlInfo, XdbcDataType};
-use arrow_flight::{IpcMessage, SchemaAsIpc};
-use arrow_ipc::writer::IpcWriteOptions;
+use arrow_flight::sql::{
+  Command, CommandGetDbSchemas, CommandGetTables, Nullable, Searchable, SqlInfo, XdbcDataType,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use tracing::{debug, info};
 
@@ -167,12 +167,13 @@ static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyL
   // Server capabilities
   builder.append(SqlInfo::FlightSqlServerReadOnly, false);
   builder.append(SqlInfo::FlightSqlServerSql, true);
-  builder.append(SqlInfo::FlightSqlServerTransaction, 2i32); // Transaction support with savepoints
+  // Every statement commits on its own; transactions and savepoints are refused.
+  builder.append(SqlInfo::FlightSqlServerTransaction, 0i32);
   builder.append(SqlInfo::FlightSqlServerCancel, false);
 
   // SQL features
   builder.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
-  builder.append(SqlInfo::SqlTransactionsSupported, true);
+  builder.append(SqlInfo::SqlTransactionsSupported, false);
 
   builder.build().expect("valid sql info data")
 });
@@ -456,63 +457,43 @@ impl MetadataEngine {
   pub async fn get_db_schemas(
     &self,
     catalog: &Option<String>,
-    _schema_filter_pattern: &Option<String>,
+    schema_filter_pattern: &Option<String>,
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
     debug!(catalog = ?catalog, "executing get_db_schemas");
 
-    let schema = Self::db_schemas_schema();
-
-    // Check catalog filter
-    if let Some(cat) = catalog
-      && cat != &self.catalog_name
-    {
-      // Return empty result for unknown catalog
-      let catalog_names: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
-      let schema_names: ArrayRef = Arc::new(StringArray::from(Vec::<&str>::new()));
-
-      let batch = RecordBatch::try_new(schema.clone(), vec![catalog_names, schema_names])
-        .map_err(|e| SqlError::Internal(format!("failed to create schemas batch: {e}")))?;
-
-      return Ok((schema, vec![Arc::new(batch)]));
+    let mut builder = CommandGetDbSchemas {
+      catalog: catalog.clone(),
+      db_schema_filter_pattern: schema_filter_pattern.clone(),
     }
+    .into_builder();
 
-    // Build schema list: always include the default schema, plus any explicitly created schemas
-    // and schemas derived from table paths.
-    let mut schema_set = std::collections::HashSet::new();
-    schema_set.insert(self.default_schema.clone());
-
-    // Add schemas from table paths
-    let datasets = self.store.list(None).await.map_err(store_error)?;
-    for dataset in &datasets {
-      if let Some((_, schema_name, _)) = crate::catalog::StoreCatalog::path_to_catalog_schema_table(
-        &dataset.path,
-        &self.catalog_name,
-        &self.default_schema,
-      ) {
-        schema_set.insert(schema_name);
+    // An unknown catalog has no schemas, so the store is not read.
+    if catalog.as_ref().is_none_or(|c| c == &self.catalog_name) {
+      // The default schema, plus schemas derived from table paths and explicitly created ones.
+      let mut schema_set = std::collections::HashSet::new();
+      schema_set.insert(self.default_schema.clone());
+      let datasets = self.store.list(None).await.map_err(store_error)?;
+      for dataset in &datasets {
+        if let Some((_, schema_name, _)) = StoreCatalog::path_to_catalog_schema_table(
+          &dataset.path,
+          &self.catalog_name,
+          &self.default_schema,
+        ) {
+          schema_set.insert(schema_name);
+        }
+      }
+      schema_set.extend(self.store.list_schemas().await.map_err(store_error)?);
+      for schema_name in &schema_set {
+        builder.append(&self.catalog_name, schema_name);
       }
     }
 
-    // Add explicitly stored schemas
-    schema_set.extend(self.store.list_schemas().await.map_err(store_error)?);
-
-    let mut schema_list: Vec<String> = schema_set.into_iter().collect();
-    schema_list.sort();
-
-    let catalog_names: ArrayRef = Arc::new(StringArray::from(
-      schema_list
-        .iter()
-        .map(|_| Some(self.catalog_name.as_str()))
-        .collect::<Vec<_>>(),
-    ));
-    let schema_names: ArrayRef = Arc::new(StringArray::from(
-      schema_list.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-    ));
-
-    let batch = RecordBatch::try_new(schema.clone(), vec![catalog_names, schema_names])
+    let schema = builder.schema();
+    let batch = builder
+      .build()
       .map_err(|e| SqlError::Internal(format!("failed to create schemas batch: {e}")))?;
 
-    info!(schema_count = schema_list.len(), "returning db schemas");
+    info!(schema_count = batch.num_rows(), "returning db schemas");
 
     Ok((schema, vec![Arc::new(batch)]))
   }
@@ -522,8 +503,8 @@ impl MetadataEngine {
   pub async fn get_tables(
     &self,
     catalog: &Option<String>,
-    _db_schema_filter_pattern: &Option<String>,
-    _table_name_filter_pattern: &Option<String>,
+    db_schema_filter_pattern: &Option<String>,
+    table_name_filter_pattern: &Option<String>,
     table_types: &[String],
     include_schema: bool,
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
@@ -533,104 +514,44 @@ impl MetadataEngine {
         "executing get_tables"
     );
 
-    let result_schema = Self::tables_schema(include_schema);
-
-    // Check catalog filter
-    if let Some(cat) = catalog
-      && cat != &self.catalog_name
-    {
-      // Return empty result for unknown catalog
-      return self.empty_tables_result(include_schema);
+    let mut builder = CommandGetTables {
+      catalog: catalog.clone(),
+      db_schema_filter_pattern: db_schema_filter_pattern.clone(),
+      table_name_filter_pattern: table_name_filter_pattern.clone(),
+      table_types: table_types.to_vec(),
+      include_schema,
     }
+    .into_builder();
 
-    // Get all datasets from store
-    let datasets = self.store.list(None).await.map_err(store_error)?;
-
-    // Filter by table type if specified
-    let table_type = "TABLE"; // All our datasets are tables
-    if !table_types.is_empty() && !table_types.iter().any(|t| t == table_type) {
-      return self.empty_tables_result(include_schema);
-    }
-
-    // Build result arrays
-    let mut catalog_names: Vec<Option<String>> = Vec::new();
-    let mut schema_names: Vec<Option<String>> = Vec::new();
-    let mut table_names: Vec<String> = Vec::new();
-    let mut table_types_col: Vec<&str> = Vec::new();
-    let mut table_schemas: Vec<Vec<u8>> = Vec::new();
-
-    for dataset in &datasets {
-      let Some((cat, schema, table)) = StoreCatalog::path_to_catalog_schema_table(
-        &dataset.path,
-        &self.catalog_name,
-        &self.default_schema,
-      ) else {
-        continue;
-      };
-      catalog_names.push(Some(cat));
-      schema_names.push(Some(schema));
-      table_names.push(table);
-      table_types_col.push(table_type);
-
-      if include_schema {
-        // Encode schema to IPC format
-        let schema_bytes = Self::encode_schema_to_ipc(&dataset.schema)?;
-        table_schemas.push(schema_bytes);
+    // Every dataset is a TABLE. An unknown catalog or a type filter without TABLE matches
+    // nothing, so the store is not read.
+    let table_type = "TABLE";
+    let catalog_matches = catalog.as_ref().is_none_or(|c| c == &self.catalog_name);
+    let type_matches = table_types.is_empty() || table_types.iter().any(|t| t == table_type);
+    if catalog_matches && type_matches {
+      let datasets = self.store.list(None).await.map_err(store_error)?;
+      for dataset in &datasets {
+        let Some((cat, schema, table)) = StoreCatalog::path_to_catalog_schema_table(
+          &dataset.path,
+          &self.catalog_name,
+          &self.default_schema,
+        ) else {
+          continue;
+        };
+        builder
+          .append(cat, schema, table, table_type, &dataset.schema)
+          .map_err(|e| SqlError::Internal(format!("failed to encode schema: {e}")))?;
       }
     }
 
-    let mut columns: Vec<ArrayRef> = vec![
-      Arc::new(StringArray::from(catalog_names)),
-      Arc::new(StringArray::from(schema_names)),
-      Arc::new(StringArray::from(table_names)),
-      Arc::new(StringArray::from(table_types_col)),
-    ];
-
-    if include_schema {
-      columns.push(Arc::new(BinaryArray::from_vec(
-        table_schemas.iter().map(|s| s.as_slice()).collect(),
-      )));
-    }
-
-    let batch = RecordBatch::try_new(result_schema.clone(), columns)
+    let result_schema = builder.schema();
+    let batch = builder
+      .build()
       .map_err(|e| SqlError::Internal(format!("failed to create tables batch: {e}")))?;
 
-    info!(table_count = datasets.len(), "returning tables");
+    info!(table_count = batch.num_rows(), "returning tables");
 
     Ok((result_schema, vec![Arc::new(batch)]))
-  }
-
-  /// Return an empty tables result.
-  fn empty_tables_result(
-    &self,
-    include_schema: bool,
-  ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
-    let schema = Self::tables_schema(include_schema);
-    let mut columns: Vec<ArrayRef> = vec![
-      Arc::new(StringArray::from(Vec::<Option<&str>>::new())),
-      Arc::new(StringArray::from(Vec::<Option<&str>>::new())),
-      Arc::new(StringArray::from(Vec::<&str>::new())),
-      Arc::new(StringArray::from(Vec::<&str>::new())),
-    ];
-    if include_schema {
-      columns.push(Arc::new(BinaryArray::from_vec(Vec::<&[u8]>::new())));
-    }
-    let batch = RecordBatch::try_new(schema.clone(), columns)
-      .map_err(|e| SqlError::Internal(format!("failed to create empty tables batch: {e}")))?;
-    Ok((schema, vec![Arc::new(batch)]))
-  }
-
-  /// Encode a schema to IPC format.
-  fn encode_schema_to_ipc(schema: &SchemaRef) -> SqlResult<Vec<u8>> {
-    let options = IpcWriteOptions::default();
-    let schema_ipc = SchemaAsIpc::new(schema, &options);
-    let ipc_message: IpcMessage =
-      schema_ipc
-        .try_into()
-        .map_err(|e: arrow_schema::ArrowError| {
-          SqlError::Internal(format!("failed to encode schema: {e}"))
-        })?;
-    Ok(ipc_message.to_vec())
   }
 
   /// Execute CommandGetTableTypes and return the result data.
@@ -874,6 +795,7 @@ impl MetadataEngine {
 mod tests {
   use super::*;
   use crate::MemoryStore;
+  use arrow_array::{Array, BinaryArray};
 
   fn create_test_store() -> Arc<dyn Store> {
     Arc::new(MemoryStore::new())
@@ -1201,6 +1123,286 @@ mod tests {
     assert_eq!(batches[0].num_rows(), 1);
   }
 
+  /// A store that lists its datasets in reverse path order.
+  struct ReverseListStore {
+    inner: MemoryStore,
+  }
+
+  #[async_trait::async_trait]
+  impl Store for ReverseListStore {
+    async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<crate::Dataset>> {
+      let mut datasets = self.inner.list(schema_filter).await?;
+      datasets.sort_by_key(|d| std::cmp::Reverse(d.path.to_string()));
+      Ok(datasets)
+    }
+    async fn get(&self, path: &crate::DataPath) -> crate::Result<crate::Dataset> {
+      self.inner.get(path).await
+    }
+    async fn get_schema(&self, path: &crate::DataPath) -> crate::Result<SchemaRef> {
+      self.inner.get_schema(path).await
+    }
+    async fn get_batches(
+      &self,
+      path: &crate::DataPath,
+    ) -> crate::Result<datafusion::execution::SendableRecordBatchStream> {
+      self.inner.get_batches(path).await
+    }
+    async fn put(
+      &self,
+      path: crate::DataPath,
+      schema: SchemaRef,
+      batches: Vec<RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.put(path, schema, batches).await
+    }
+    async fn append_batches(
+      &self,
+      path: &crate::DataPath,
+      batches: Vec<RecordBatch>,
+    ) -> crate::Result<()> {
+      self.inner.append_batches(path, batches).await
+    }
+    async fn truncate(&self, path: &crate::DataPath) -> crate::Result<()> {
+      self.inner.truncate(path).await
+    }
+    async fn update_schema(&self, path: &crate::DataPath, schema: SchemaRef) -> crate::Result<()> {
+      self.inner.update_schema(path, schema).await
+    }
+    async fn contains(&self, path: &crate::DataPath) -> crate::Result<bool> {
+      self.inner.contains(path).await
+    }
+    async fn remove(&self, path: &crate::DataPath) -> crate::Result<()> {
+      self.inner.remove(path).await
+    }
+    async fn copy(&self, src: &crate::DataPath, dst: crate::DataPath) -> crate::Result<()> {
+      self.inner.copy(src, dst).await
+    }
+    async fn rename(&self, src: &crate::DataPath, dst: crate::DataPath) -> crate::Result<()> {
+      self.inner.rename(src, dst).await
+    }
+    async fn create_schema(&self, name: &str) -> crate::Result<()> {
+      self.inner.create_schema(name).await
+    }
+    async fn drop_schema(&self, name: &str) -> crate::Result<bool> {
+      self.inner.drop_schema(name).await
+    }
+    async fn list_schemas(&self) -> crate::Result<Vec<String>> {
+      self.inner.list_schemas().await
+    }
+    async fn schema_exists(&self, name: &str) -> crate::Result<bool> {
+      self.inner.schema_exists(name).await
+    }
+  }
+
+  /// An engine over tables in the `sales` and `test` schemas, listed out of order, plus an empty
+  /// `staging` schema.
+  async fn create_engine_with_two_schemas() -> MetadataEngine {
+    let inner = MemoryStore::new();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    for (db_schema, table) in [
+      ("test", "users"),
+      ("test", "user1"),
+      ("test", "orders"),
+      ("sales", "users"),
+      ("sales", "accounts"),
+    ] {
+      inner
+        .put(
+          crate::DataPath::new(vec![db_schema.to_string(), table.to_string()]),
+          schema.clone(),
+          vec![],
+        )
+        .await
+        .unwrap();
+    }
+    inner.create_schema("staging").await.unwrap();
+    let store: Arc<dyn Store> = Arc::new(ReverseListStore { inner });
+    MetadataEngine::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA)
+  }
+
+  /// The rows of string column `column`, in result order.
+  fn column_values(batches: &[Arc<RecordBatch>], column: usize) -> Vec<String> {
+    batches
+      .iter()
+      .flat_map(|batch| {
+        let values = batch
+          .column(column)
+          .as_any()
+          .downcast_ref::<StringArray>()
+          .unwrap();
+        values
+          .iter()
+          .map(|v| v.unwrap().to_string())
+          .collect::<Vec<_>>()
+      })
+      .collect()
+  }
+
+  /// `schema.table` for each GetTables row, in result order.
+  async fn qualified_tables(
+    engine: &MetadataEngine,
+    schema_pattern: Option<&str>,
+    table_pattern: Option<&str>,
+  ) -> Vec<String> {
+    let (_, batches) = engine
+      .get_tables(
+        &None,
+        &schema_pattern.map(str::to_string),
+        &table_pattern.map(str::to_string),
+        &[],
+        false,
+      )
+      .await
+      .unwrap();
+    column_values(&batches, 1)
+      .into_iter()
+      .zip(column_values(&batches, 2))
+      .map(|(schema, table)| format!("{schema}.{table}"))
+      .collect()
+  }
+
+  #[tokio::test]
+  async fn test_get_tables_table_name_patterns() {
+    let engine = create_engine_with_two_schemas().await;
+    let cases: [(&str, &[&str]); 5] = [
+      (
+        "%",
+        &[
+          "sales.accounts",
+          "sales.users",
+          "test.orders",
+          "test.user1",
+          "test.users",
+        ],
+      ),
+      ("user_", &["test.user1", "test.users", "sales.users"]),
+      ("users", &["sales.users", "test.users"]),
+      ("u%", &["sales.users", "test.user1", "test.users"]),
+      ("zzz%", &[]),
+    ];
+    for (pattern, expected) in cases {
+      let mut expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+      expected.sort();
+      assert_eq!(
+        qualified_tables(&engine, None, Some(pattern)).await,
+        expected,
+        "{pattern}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_get_tables_schema_patterns() {
+    let engine = create_engine_with_two_schemas().await;
+    let cases: [(&str, &[&str]); 5] = [
+      (
+        "%",
+        &[
+          "sales.accounts",
+          "sales.users",
+          "test.orders",
+          "test.user1",
+          "test.users",
+        ],
+      ),
+      ("sale_", &["sales.accounts", "sales.users"]),
+      ("test", &["test.orders", "test.user1", "test.users"]),
+      ("t%", &["test.orders", "test.user1", "test.users"]),
+      ("nomatch", &[]),
+    ];
+    for (pattern, expected) in cases {
+      assert_eq!(
+        qualified_tables(&engine, Some(pattern), None).await,
+        expected,
+        "{pattern}"
+      );
+    }
+    assert_eq!(
+      qualified_tables(&engine, Some("nomatch"), Some("zzz%")).await,
+      Vec::<String>::new()
+    );
+    assert_eq!(
+      qualified_tables(&engine, Some("test"), Some("user_")).await,
+      ["test.user1", "test.users"]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_get_tables_rows_are_sorted() {
+    let engine = create_engine_with_two_schemas().await;
+    let listed: Vec<String> = engine
+      .store
+      .list(None)
+      .await
+      .unwrap()
+      .iter()
+      .map(|d| d.path.to_string())
+      .collect();
+    let mut sorted = listed.clone();
+    sorted.sort();
+    assert_ne!(listed, sorted, "the store must list out of order");
+
+    let (_, batches) = engine
+      .get_tables(&None, &None, &None, &[], false)
+      .await
+      .unwrap();
+    let columns: Vec<Vec<String>> = (0..4).map(|c| column_values(&batches, c)).collect();
+    let rows: Vec<[&String; 4]> = (0..columns[0].len())
+      .map(|r| {
+        [
+          &columns[0][r],
+          &columns[1][r],
+          &columns[2][r],
+          &columns[3][r],
+        ]
+      })
+      .collect();
+    let mut expected = rows.clone();
+    expected.sort();
+    assert_eq!(rows, expected);
+    assert_eq!(rows.len(), 5);
+  }
+
+  #[tokio::test]
+  async fn test_get_tables_include_schema_per_matching_row() {
+    let engine = create_engine_with_two_schemas().await;
+    let (schema, batches) = engine
+      .get_tables(&None, &None, &Some("user%".to_string()), &[], true)
+      .await
+      .unwrap();
+    assert_eq!(schema.fields().len(), 5);
+    let schemas = batches[0]
+      .column(4)
+      .as_any()
+      .downcast_ref::<BinaryArray>()
+      .unwrap();
+    assert_eq!(schemas.len(), 3);
+    for row in 0..schemas.len() {
+      let decoded = arrow_ipc::convert::try_schema_from_ipc_buffer(schemas.value(row)).unwrap();
+      assert_eq!(decoded.field(0).name(), "id");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_get_db_schemas_patterns() {
+    let engine = create_engine_with_two_schemas().await;
+    let cases: [(&str, &[&str]); 6] = [
+      ("%", &["public", "sales", "staging", "test"]),
+      ("s%", &["sales", "staging"]),
+      ("sale_", &["sales"]),
+      ("test", &["test"]),
+      ("nomatch", &[]),
+      ("_", &[]),
+    ];
+    for (pattern, expected) in cases {
+      let (_, batches) = engine
+        .get_db_schemas(&None, &Some(pattern.to_string()))
+        .await
+        .unwrap();
+      assert_eq!(column_values(&batches, 1), expected, "{pattern}");
+    }
+  }
+
   #[test]
   fn test_get_table_types() {
     let engine = create_test_engine();
@@ -1251,6 +1453,42 @@ mod tests {
     let (schema, batches) = engine.get_sql_info(&[]).unwrap();
     assert!(!schema.fields().is_empty());
     assert!(!batches.is_empty());
+  }
+
+  #[test]
+  fn test_sql_info_advertises_no_transactions() {
+    use arrow_array::{Array, BooleanArray, UInt32Array, UnionArray};
+
+    let engine = create_test_engine();
+    let (_, batches) = engine
+      .get_sql_info(&[
+        SqlInfo::FlightSqlServerTransaction as u32,
+        SqlInfo::SqlTransactionsSupported as u32,
+      ])
+      .unwrap();
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 2);
+    let names = batch
+      .column(0)
+      .as_any()
+      .downcast_ref::<UInt32Array>()
+      .unwrap();
+    let values = batch
+      .column(1)
+      .as_any()
+      .downcast_ref::<UnionArray>()
+      .unwrap();
+    for row in 0..batch.num_rows() {
+      let value = values.value(row);
+      if names.value(row) == SqlInfo::FlightSqlServerTransaction as u32 {
+        let level = value.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(level.value(0), 0, "FlightSqlServerTransaction");
+      } else {
+        assert_eq!(names.value(row), SqlInfo::SqlTransactionsSupported as u32);
+        let supported = value.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert!(!supported.value(0), "SqlTransactionsSupported");
+      }
+    }
   }
 
   #[test]

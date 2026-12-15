@@ -42,22 +42,26 @@ enum LimitedIncomingState {
   },
 }
 
-/// A TCP incoming stream that limits the number of concurrent connections.
+/// The plaintext TCP incoming stream: sets the socket options from [`tune_accepted`] on each
+/// accepted connection and, with a connection limit, holds it back until a permit is free.
 ///
 /// When the active connection count reaches `max_connections`, new TCP
 /// connections are accepted from the OS but held until a permit becomes
 /// available, providing back-pressure without closing connections.
 struct LimitedIncoming {
   listener: TcpListener,
-  semaphore: Arc<Semaphore>,
+  semaphore: Option<Arc<Semaphore>>,
+  keepalive: Option<Duration>,
   state: LimitedIncomingState,
 }
 
 impl LimitedIncoming {
-  fn new(listener: TcpListener, max_connections: usize) -> Self {
+  /// `max_connections` of 0 is no limit; `keepalive` is the TCP keepalive idle time, if any.
+  fn new(listener: TcpListener, max_connections: usize, keepalive: Option<Duration>) -> Self {
     Self {
       listener,
-      semaphore: Arc::new(Semaphore::new(max_connections)),
+      semaphore: (max_connections > 0).then(|| Arc::new(Semaphore::new(max_connections))),
+      keepalive,
       state: LimitedIncomingState::Idle,
     }
   }
@@ -131,8 +135,12 @@ impl Stream for LimitedIncoming {
         LimitedIncomingState::Idle => {
           // Accept the next TCP connection.
           match this.listener.poll_accept(cx) {
-            Poll::Ready(Ok((stream, _))) => {
-              let sem = Arc::clone(&this.semaphore);
+            Poll::Ready(Ok((stream, peer_addr))) => {
+              tune_accepted(&stream, peer_addr, this.keepalive);
+              let Some(semaphore) = &this.semaphore else {
+                return Poll::Ready(Some(Ok(LimitedStream::unlimited(stream))));
+              };
+              let sem = Arc::clone(semaphore);
               this.state = LimitedIncomingState::Accepted {
                 stream,
                 acquiring: Box::pin(async move { sem.acquire_owned().await }),
@@ -372,21 +380,16 @@ impl Sagitta {
 
     if max_connections > 0 {
       info!(max_connections, "connection limit active");
-      let listener = bind(listener, addr).await?;
-      let incoming = LimitedIncoming::new(listener, max_connections);
-      router
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await?;
-    } else if let Some(listener) = listener {
-      router
-        .serve_with_incoming_shutdown(
-          tokio_stream::wrappers::TcpListenerStream::new(listener),
-          shutdown,
-        )
-        .await?;
-    } else {
-      router.serve_with_shutdown(addr, shutdown).await?;
     }
+    let listener = bind(listener, addr).await?;
+    let incoming = LimitedIncoming::new(
+      listener,
+      max_connections,
+      tcp_keepalive_time(&config.server),
+    );
+    router
+      .serve_with_incoming_shutdown(incoming, shutdown)
+      .await?;
     Ok(())
   }
 }
@@ -596,18 +599,26 @@ where
   }
 }
 
-/// The tonic transport for `server`: TCP keepalive, a connection age after which the server
-/// sends GOAWAY so clients reconnect and spread over replicas behind a per-connection balancer,
-/// and the HTTP/2 stream limits. tonic's own defaults leave streams per connection uncapped and
-/// h2's reset-flood guards off, so every limit is set explicitly; [`Admitted`] limits the calls.
+/// The tonic transport for `server`: HTTP/2 keepalive PINGs, a connection age after which the
+/// server sends GOAWAY so clients reconnect and spread over replicas behind a per-connection
+/// balancer, and the HTTP/2 stream limits. tonic's own defaults leave streams per connection
+/// uncapped and h2's reset-flood guards off, so every limit is set explicitly; [`Admitted`] limits
+/// the calls. Socket options are set at accept by [`tune_accepted`], since tonic sets none on an
+/// incoming stream it is handed.
 fn transport(server: &ServerConfig) -> Server {
   let admission = Admission::new(server);
   let mut builder = Server::builder()
     .max_concurrent_streams(admission.max_concurrent_streams)
     .http2_max_pending_accept_reset_streams(admission.http2_max_pending_accept_reset_streams)
     .http2_max_local_error_reset_streams(admission.http2_max_local_error_reset_streams);
-  if server.tcp_keepalive_secs > 0 {
-    builder = builder.tcp_keepalive(Some(Duration::from_secs(server.tcp_keepalive_secs)));
+  if server.http2_keepalive_interval_secs > 0 {
+    builder = builder
+      .http2_keepalive_interval(Some(Duration::from_secs(
+        server.http2_keepalive_interval_secs,
+      )))
+      .http2_keepalive_timeout(Some(Duration::from_secs(
+        server.http2_keepalive_timeout_secs,
+      )));
   }
   // No age grace: with one, tonic skips the GOAWAY and force-closes at age plus grace. Without
   // one, the aged connection's calls in flight finish before it closes.
@@ -615,6 +626,37 @@ fn transport(server: &ServerConfig) -> Server {
     builder = builder.max_connection_age(Duration::from_secs(server.max_connection_age_secs));
   }
   builder
+}
+
+/// The gap between TCP keepalive probes once a connection has been idle for the keepalive time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Unanswered TCP keepalive probes before the kernel drops the connection.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+/// The TCP keepalive idle time `server` sets, if any.
+fn tcp_keepalive_time(server: &ServerConfig) -> Option<Duration> {
+  (server.tcp_keepalive_secs > 0).then(|| Duration::from_secs(server.tcp_keepalive_secs))
+}
+
+/// Turn off Nagle's algorithm on an accepted socket and, with `keepalive`, turn on TCP keepalive
+/// after that idle time, so a peer that vanished without FIN or RST is found. A failure is logged
+/// and the connection kept.
+fn tune_accepted(stream: &TcpStream, peer_addr: SocketAddr, keepalive: Option<Duration>) {
+  if let Err(error) = stream.set_nodelay(true) {
+    tracing::debug!(%peer_addr, %error, "tcp_nodelay_failed");
+  }
+  let Some(time) = keepalive else { return };
+  let params = socket2::TcpKeepalive::new().with_time(time);
+  #[cfg(any(target_os = "linux", target_os = "macos"))]
+  let params = params
+    .with_interval(TCP_KEEPALIVE_INTERVAL)
+    .with_retries(TCP_KEEPALIVE_RETRIES);
+  if let Err(error) = socket2::SockRef::from(stream).set_tcp_keepalive(&params) {
+    tracing::debug!(%peer_addr, %error, "tcp_keepalive_failed");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -687,8 +729,7 @@ impl TlsListenerOptions {
       max_connections: server.max_connections,
       max_pending_handshakes: tls.tls_max_pending_handshakes,
       handshake_timeout: Duration::from_millis(tls.tls_handshake_timeout_ms),
-      keepalive: (server.tcp_keepalive_secs > 0)
-        .then(|| Duration::from_secs(server.tcp_keepalive_secs)),
+      keepalive: tcp_keepalive_time(server),
     }
   }
 }
@@ -759,12 +800,7 @@ impl<L: Accept> TlsIncoming<L> {
         }
       },
     };
-    if let Some(keepalive) = self.options.keepalive
-      && let Err(error) = socket2::SockRef::from(&stream.inner)
-        .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(keepalive))
-    {
-      tracing::debug!(%peer_addr, %error, "tcp_keepalive_failed");
-    }
+    tune_accepted(&stream.inner, peer_addr, self.options.keepalive);
     let acceptor = self.acceptor.clone();
     let timeout = self.options.handshake_timeout;
     self.handshakes.push(HandshakeTask(tokio::spawn(async move {
@@ -1903,12 +1939,46 @@ mod tests {
     }
   }
 
+  /// The socket options [`tune_accepted`] sets, read back from a socket.
+  #[derive(Debug, PartialEq, Eq)]
+  struct SocketOptions {
+    nodelay: bool,
+    keepalive: bool,
+    keepalive_time: Duration,
+    keepalive_interval: Duration,
+    keepalive_retries: u32,
+  }
+
+  impl SocketOptions {
+    fn of(stream: &TcpStream) -> Self {
+      let socket = socket2::SockRef::from(stream);
+      Self {
+        nodelay: socket.tcp_nodelay().unwrap(),
+        keepalive: socket.keepalive().unwrap(),
+        keepalive_time: socket.tcp_keepalive_time().unwrap(),
+        keepalive_interval: socket.tcp_keepalive_interval().unwrap(),
+        keepalive_retries: socket.tcp_keepalive_retries().unwrap(),
+      }
+    }
+
+    /// What [`tune_accepted`] sets for a keepalive idle time of `time`.
+    fn tuned(time: Duration) -> Self {
+      Self {
+        nodelay: true,
+        keepalive: true,
+        keepalive_time: time,
+        keepalive_interval: TCP_KEEPALIVE_INTERVAL,
+        keepalive_retries: TCP_KEEPALIVE_RETRIES,
+      }
+    }
+  }
+
   /// A listener on an ephemeral port with a self-signed `first` identity, whose accepted
-  /// connections report whether TCP keepalive is on and are then drained.
+  /// connections report their socket options and are then drained.
   struct TlsListener {
     addr: SocketAddr,
     cert_path: std::path::PathBuf,
-    keepalive_rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
+    keepalive_rx: tokio::sync::mpsc::UnboundedReceiver<SocketOptions>,
     server: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
   }
@@ -1944,10 +2014,9 @@ mod tests {
     let server = tokio::spawn(async move {
       while let Some(conn) = incoming.next().await {
         let Ok(mut stream) = conn else { continue };
-        let keepalive = socket2::SockRef::from(&stream.get_ref().0.inner)
-          .keepalive()
+        keepalive_tx
+          .send(SocketOptions::of(&stream.get_ref().0.inner))
           .unwrap();
-        keepalive_tx.send(keepalive).unwrap();
         let mut buf = [0u8; 256];
         let _ = stream.read(&mut buf).await;
         let _ = stream.shutdown().await;
@@ -1980,7 +2049,7 @@ mod tests {
   }
 
   /// A connection that never sends a ClientHello is closed once the handshake timeout passes,
-  /// and the listener keeps serving, with TCP keepalive on the accepted socket.
+  /// and the listener keeps serving, with TCP keepalive and no Nagle on the accepted socket.
   #[tokio::test]
   async fn test_silent_connection_closed_after_handshake_timeout() {
     let mut listener = spawn_tls_listener(|l| l, test_options(Duration::from_millis(200), 0)).await;
@@ -1989,9 +2058,9 @@ mod tests {
     assert!(time_until_closed(&mut silent).await >= Duration::from_millis(150));
 
     presented_cert(listener.addr, &listener.cert_path, "first").await;
-    assert!(
+    assert_eq!(
       listener.keepalive_rx.recv().await.unwrap(),
-      "accepted socket has no keepalive"
+      SocketOptions::tuned(Duration::from_secs(60))
     );
     listener.server.abort();
   }
@@ -2137,6 +2206,97 @@ mod tests {
     .expect("a per-connection accept error paused accepting");
     assert_eq!(returned.load(Ordering::SeqCst), 3);
     listener.server.abort();
+  }
+
+  /// The plaintext listener sets keepalive and no Nagle on each accepted socket, with and without
+  /// a connection limit, and no keepalive when it is off.
+  #[tokio::test]
+  async fn test_plaintext_listener_tunes_accepted_sockets() {
+    use futures::StreamExt;
+
+    for max_connections in [0, 4] {
+      for keepalive in [Some(Duration::from_secs(45)), None] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = LimitedIncoming::new(listener, max_connections, keepalive);
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let accepted = incoming.next().await.unwrap().unwrap();
+
+        let options = SocketOptions::of(&accepted.inner);
+        match keepalive {
+          Some(time) => assert_eq!(options, SocketOptions::tuned(time)),
+          None => {
+            assert!(options.nodelay);
+            assert!(!options.keepalive);
+          }
+        }
+        assert_eq!(accepted._permit.is_some(), max_connections > 0);
+      }
+    }
+  }
+
+  /// Open an HTTP/2 connection to `addr` that settles SETTINGS but never answers a PING, and
+  /// return how long the server took to close it, or `None` if it was still open after `wait`.
+  async fn time_until_unanswered_pings_close(addr: SocketAddr, wait: Duration) -> Option<Duration> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SETTINGS: u8 = 0x4;
+    const ACK: u8 = 0x1;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+      .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+      .await
+      .unwrap();
+    stream
+      .write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0])
+      .await
+      .unwrap();
+    let started = std::time::Instant::now();
+    let read_frames = async {
+      loop {
+        let mut header = [0u8; 9];
+        if stream.read_exact(&mut header).await.is_err() {
+          return started.elapsed();
+        }
+        let length =
+          (usize::from(header[0]) << 16) | (usize::from(header[1]) << 8) | usize::from(header[2]);
+        let mut payload = vec![0u8; length];
+        if stream.read_exact(&mut payload).await.is_err() {
+          return started.elapsed();
+        }
+        if header[3] == SETTINGS && header[4] & ACK == 0 {
+          let _ = stream
+            .write_all(&[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0])
+            .await;
+        }
+      }
+    };
+    tokio::time::timeout(wait, read_frames).await.ok()
+  }
+
+  /// With HTTP/2 keepalive on, the server closes a connection whose client stops answering PINGs
+  /// within the interval plus the timeout; with it off, the connection stays open.
+  #[tokio::test]
+  async fn test_unanswered_http2_pings_close_the_connection() {
+    let mut config = Config::default();
+    config.server.http2_keepalive_interval_secs = 1;
+    config.server.http2_keepalive_timeout_secs = 1;
+    let addr = serve_config(config).await;
+    let closed_after = time_until_unanswered_pings_close(addr, Duration::from_secs(10))
+      .await
+      .expect("the server kept a connection that never answered a PING");
+    assert!(closed_after >= Duration::from_secs(1), "{closed_after:?}");
+    assert!(closed_after < Duration::from_secs(5), "{closed_after:?}");
+
+    let mut config = Config::default();
+    config.server.http2_keepalive_interval_secs = 0;
+    let addr = serve_config(config).await;
+    assert_eq!(
+      time_until_unanswered_pings_close(addr, Duration::from_secs(3)).await,
+      None,
+      "the server closed a connection with HTTP/2 keepalive off"
+    );
   }
 
   /// `Sagitta::run` without TLS serves Flight on the given listener, with and without a

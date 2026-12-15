@@ -28,8 +28,12 @@ format = "pretty"
 [server]
 # Graceful shutdown timeout in seconds
 shutdown_timeout_secs = 30
-# TCP keepalive interval in seconds (0 to disable)
+# Idle seconds before TCP keepalive probes start (0 to disable)
 tcp_keepalive_secs = 60
+# Seconds between HTTP/2 PINGs to each client, so a dead peer's connection closes (0 to disable)
+http2_keepalive_interval_secs = 30
+# Seconds to wait for a PING answer before closing the connection
+http2_keepalive_timeout_secs = 10
 # Maximum concurrent connections (0 for unlimited); under TLS a connection counts from accept, so
 # one still handshaking holds a slot until it finishes or times out
 max_connections = 0
@@ -62,13 +66,11 @@ max_decoded_stream_bytes = 0
 # treated as 1)
 # http2_max_local_error_reset_streams = 1024
 
-# Per-principal limits on open prepared statements and transactions
+# Per-principal limits on open prepared statements
 [sessions]
 # Most prepared statements one principal may hold open (0 for no limit)
 max_prepared_statements_per_principal = 128
-# Most transactions one principal may hold open (0 for no limit)
-max_transactions_per_principal = 16
-# Milliseconds a prepared statement or transaction may sit unused before it expires (0 for never)
+# Milliseconds a prepared statement may sit unused before it expires (0 for never)
 handle_idle_timeout_ms = 900000
 
 # TLS configuration (optional)
