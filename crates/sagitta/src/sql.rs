@@ -5358,7 +5358,8 @@ mod tests {
       "MERGE INTO test.c AS t USING (SELECT 1 AS id, 5 AS y) AS s ON t.id = s.id \
        WHEN MATCHED THEN UPDATE SET y = s.y",
       "INSERT INTO test.c (id, y) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y",
-      "ALTER TABLE test.c RENAME COLUMN y TO w",
+      // Adds a nullable column, so appends planned before it still conform.
+      "ALTER TABLE test.c ADD COLUMN z BIGINT",
     ] {
       assert_eq!(
         ids_after_concurrent_appends(statement).await,
