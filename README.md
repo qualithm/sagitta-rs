@@ -21,7 +21,10 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
   basic auth and bearer tokens. A request without a bearer token that presents an mTLS client
   certificate gets the user `UserStore::user_for_certificate` returns, or is refused; the default
   recognises no certificate, so `ca_path` alone only gates the transport. Handshake still needs
-  credentials, so a client that always handshakes first cannot use certificate-only auth
+  credentials, so a client that always handshakes first cannot use certificate-only auth.
+  Handshake checks credentials through `UserStore::authenticate_from`, which also receives the
+  caller's socket address (`None` without one, such as over a Unix socket), so a store can key
+  failure backoff on the peer; the default ignores it and calls `authenticate`
 - **Custom actions** — extend `DoAction`/`ListActions` with application-specific handlers via the
   `CustomAction` trait
 - **TLS & mTLS** — optional transport security with configurable client certificate requirements
@@ -110,6 +113,11 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `max_decompressed_message_bytes`        | `268435456`     | Most one compressed Arrow IPC message may decompress to                            |
 | `[server]`   | `max_decoded_stream_bytes`              | `0`             | Most one DoPut, DoExchange or parameter stream may decode to (0 = unlimited)       |
 | `[server]`   | `max_concurrent_authentications`        | CPU count       | Most handshakes checking passwords at once; the rest wait                          |
+| `[server]`   | `max_concurrent_streams`                | `200`           | Most HTTP/2 streams per connection; the client holds further calls (0 = 1)         |
+| `[server]`   | `max_concurrent_requests_per_connection` | `200`           | Calls per connection whose handler has not returned (0 = 1); keep ≥ `max_concurrent_streams` |
+| `[server]`   | `load_shed`                             | `true`          | Refuse a call over that limit at once with `RESOURCE_EXHAUSTED` (not retried)      |
+| `[server]`   | `http2_max_pending_accept_reset_streams` | `20`            | Most client-reset streams pending accept before the connection closes (0 = 1)      |
+| `[server]`   | `http2_max_local_error_reset_streams`   | `1024`          | Most streams the server resets for errors before closing the connection (0 = 1)    |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `max_transactions_per_principal`        | `16`            | Most transactions one principal may hold open (0 = unlimited)                      |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement or transaction may sit unused (0 = never expire) |
