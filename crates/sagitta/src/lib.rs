@@ -13,6 +13,7 @@ mod interceptor;
 mod ipc_guard;
 mod memory;
 mod metadata;
+mod observed;
 mod provider;
 mod rpc_metrics;
 mod server;
@@ -40,6 +41,10 @@ pub use interceptor::{
 };
 pub use ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 pub use memory::MemoryStore;
+pub use rpc_metrics::{
+  FLIGHT_RPC_DURATION_SECONDS, FLIGHT_RPC_ERRORS_TOTAL, FLIGHT_RPC_HANDSHAKES_TOTAL,
+  FLIGHT_RPC_REQUESTS_TOTAL, FLIGHT_RPC_SHED_TOTAL, describe_metrics,
+};
 pub use server::Sagitta;
 pub use service::{
   CustomAction, ExchangeHandler, ExchangeInput, ExchangeOutput, SagittaService,

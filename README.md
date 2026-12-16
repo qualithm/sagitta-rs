@@ -211,17 +211,32 @@ Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and au
 ### Metrics
 
 sagitta records metrics through the [`metrics`](https://docs.rs/metrics) facade. Install a recorder,
-such as a Prometheus exporter, to collect them.
+such as a Prometheus exporter, then call `sagitta::describe_metrics()` to give it their descriptions
+and units. `Sagitta` records them for every RPC it serves, including one refused before its handler.
 
-| Metric                                         | Type    | Counts                                                                      |
-| ---------------------------------------------- | ------- | --------------------------------------------------------------------------- |
-| `sagitta_interception_cache_hits_total`        | counter | Intercepted queries whose `DoGet` streamed the held result                  |
-| `sagitta_interception_cache_misses_total`      | counter | Intercepted queries whose `DoGet` ran the interceptor again                 |
-| `sagitta_interception_cache_evictions_total`   | counter | Held results released early to make room                                    |
-| `sagitta_interception_cache_expirations_total` | counter | Held results released because no `DoGet` came in time                       |
-| `sagitta_interception_cache_oversize_total`    | counter | Results not held because they did not fit                                   |
-| `sagitta_interception_cache_bytes`             | gauge   | Arrow memory held for intercepted queries, in bytes                         |
-| `sagitta_interception_cache_entries`           | gauge   | Results held for intercepted queries                                        |
+| Metric                                         | Type      | Labels           | Unit    | Records                                                            |
+| ---------------------------------------------- | --------- | ---------------- | ------- | ------------------------------------------------------------------ |
+| `sagitta_flight_rpc_requests_total`            | counter   | `method`         | calls   | Flight RPCs                                                        |
+| `sagitta_flight_rpc_duration_seconds`          | histogram | `method`, `code` | seconds | Time to the end of the response stream                             |
+| `sagitta_flight_rpc_errors_total`              | counter   | `method`, `code` | calls   | RPCs that did not end in `Ok`; a dropped stream counts `Cancelled` |
+| `sagitta_flight_rpc_handshakes_total`          | counter   | `outcome`        | calls   | Handshakes                                                         |
+| `sagitta_flight_rpc_shed_total`                | counter   | `method`         | calls   | Calls refused at the per-connection request limit                  |
+| `sagitta_interception_cache_hits_total`        | counter   |                  | results | Intercepted queries whose `DoGet` streamed the held result         |
+| `sagitta_interception_cache_misses_total`      | counter   |                  | results | Intercepted queries whose `DoGet` ran the interceptor again        |
+| `sagitta_interception_cache_evictions_total`   | counter   |                  | results | Held results released early to make room                           |
+| `sagitta_interception_cache_expirations_total` | counter   |                  | results | Held results released because no `DoGet` came in time              |
+| `sagitta_interception_cache_oversize_total`    | counter   |                  | results | Results not held because they did not fit                          |
+| `sagitta_interception_cache_bytes`             | gauge     |                  | bytes   | Arrow memory held for intercepted queries, in bytes                |
+| `sagitta_interception_cache_entries`           | gauge     |                  | results | Results held for intercepted queries                               |
+
+`method` is the RPC in snake case, such as `do_get`, and `code` the gRPC code's name, such as
+`NotFound`.
+
+### Request ids
+
+Send `x-request-id` to name a request; without one sagitta makes one up. It comes back on every
+response, is in the message of an `INTERNAL` error, and is on the server's log events for the call:
+one `rpc_failed` at warn for a server fault, or one `rpc_refused` or `rpc_completed` at debug.
 
 ## API Reference
 

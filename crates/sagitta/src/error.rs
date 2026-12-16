@@ -74,11 +74,11 @@ impl From<FlightError> for Error {
   }
 }
 
-/// An `INTERNAL` status for a client: a generic message naming a request id.
+/// An `INTERNAL` status for a client: a generic message naming the request's id.
 /// The detail, which may quote a statement or stored values, goes only to the
 /// server log under the same id.
 pub(crate) fn internal_status(detail: impl std::fmt::Display) -> Status {
-  let request_id = format!("{:016x}", rand::random::<u64>());
+  let request_id = crate::observed::current_request_id();
   tracing::error!(request_id = %request_id, error = %detail, "internal_error");
   Status::internal(format!("internal error (request id {request_id})"))
 }
