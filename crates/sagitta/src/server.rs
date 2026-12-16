@@ -16,12 +16,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::Stream;
+use tonic::codec::CompressionEncoding;
 use tonic::codegen::http;
 use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::{info, warn};
 
-use crate::config::{Config, ServerConfig, TlsConfig};
+use crate::config::{Config, GrpcCompression, ServerConfig, TlsConfig};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::SharedInterceptor;
 use crate::observed::Observed;
@@ -387,7 +388,8 @@ impl Sagitta {
 
     service = service
       .with_ipc_limits(config.server.ipc_limits())
-      .with_canonical_types(config.server.canonical_types);
+      .with_canonical_types(config.server.canonical_types)
+      .with_ipc_compression(config.server.ipc_compression);
 
     let mut server = transport(&config.server);
     let max_connections = config.server.max_connections;
@@ -516,9 +518,16 @@ fn flight_service(
     0 => usize::MAX,
     limit => bytes(limit),
   };
-  let service = FlightServiceServer::new(service)
+  let mut service = FlightServiceServer::new(service)
     .max_decoding_message_size(bytes(server.max_decoding_message_size_bytes))
-    .max_encoding_message_size(encoding);
+    .max_encoding_message_size(encoding)
+    .accept_compressed(CompressionEncoding::Gzip)
+    .accept_compressed(CompressionEncoding::Zstd);
+  match server.grpc_compression {
+    GrpcCompression::None => {}
+    GrpcCompression::Gzip => service = service.send_compressed(CompressionEncoding::Gzip),
+    GrpcCompression::Zstd => service = service.send_compressed(CompressionEncoding::Zstd),
+  }
   Observed::new(Admitted::new(service, Admission::new(server)))
 }
 
@@ -692,6 +701,14 @@ fn transport(server: &ServerConfig) -> Server {
     .max_concurrent_streams(admission.max_concurrent_streams)
     .http2_max_pending_accept_reset_streams(admission.http2_max_pending_accept_reset_streams)
     .http2_max_local_error_reset_streams(admission.http2_max_local_error_reset_streams);
+  let window = |bytes: u32| (bytes > 0).then_some(bytes);
+  builder = builder
+    .initial_stream_window_size(window(server.http2_stream_window_bytes))
+    .initial_connection_window_size(window(server.http2_connection_window_bytes))
+    .http2_adaptive_window(Some(server.http2_adaptive_window));
+  if server.request_timeout_secs > 0 {
+    builder = builder.timeout(Duration::from_secs(server.request_timeout_secs));
+  }
   if server.http2_keepalive_interval_secs > 0 {
     builder = builder
       .http2_keepalive_interval(Some(Duration::from_secs(
@@ -1460,6 +1477,82 @@ mod tests {
     let mut response = client.do_put(request).await?.into_inner();
     while response.message().await?.is_some() {}
     Ok(())
+  }
+
+  /// A client that compresses, and accepts compressed answers, puts and gets the same rows
+  /// whatever the server compresses with.
+  #[tokio::test]
+  async fn test_a_compressing_client_puts_and_gets() {
+    use arrow_flight::decode::FlightRecordBatchStream;
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use futures::TryStreamExt;
+
+    let ids = Arc::new(arrow_array::Int64Array::from(vec![7; 4096]));
+    let batch = arrow_array::RecordBatch::try_from_iter([("id", ids as _)]).unwrap();
+    let path = arrow_flight::FlightDescriptor::new_path(vec!["zipped".to_string()]);
+    for compression in [
+      GrpcCompression::None,
+      GrpcCompression::Gzip,
+      GrpcCompression::Zstd,
+    ] {
+      let server = ServerConfig {
+        grpc_compression: compression,
+        ..ServerConfig::default()
+      };
+      let (client, token) = serve_authorized(&server).await;
+      let mut client = client
+        .send_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Zstd);
+      let bearer: tonic::metadata::MetadataValue<_> = format!("Bearer {token}").parse().unwrap();
+
+      let data: Vec<_> = FlightDataEncoderBuilder::new()
+        .with_flight_descriptor(Some(path.clone()))
+        .build(futures::stream::iter([Ok(batch.clone())]))
+        .try_collect()
+        .await
+        .unwrap();
+      let mut put = tonic::Request::new(futures::stream::iter(data));
+      put.metadata_mut().insert("authorization", bearer.clone());
+      let mut stored = client.do_put(put).await.unwrap().into_inner();
+      while stored.message().await.unwrap().is_some() {}
+
+      let mut info = tonic::Request::new(path.clone());
+      info.metadata_mut().insert("authorization", bearer.clone());
+      let info = client.get_flight_info(info).await.unwrap().into_inner();
+      let mut get = tonic::Request::new(info.endpoint[0].ticket.clone().unwrap());
+      get.metadata_mut().insert("authorization", bearer);
+      let response = client.do_get(get).await.unwrap();
+      let encoding = response.metadata().get("grpc-encoding");
+      let encoding = encoding.map(|e| e.to_str().unwrap().to_string());
+      let expected = match compression {
+        GrpcCompression::None => None,
+        GrpcCompression::Gzip => Some("gzip"),
+        GrpcCompression::Zstd => Some("zstd"),
+      };
+      assert_eq!(encoding.as_deref(), expected);
+      let stream = response
+        .into_inner()
+        .map_err(|e| arrow_flight::error::FlightError::Tonic(Box::new(e)));
+      let read: Vec<_> = FlightRecordBatchStream::new_from_flight_data(stream)
+        .try_collect()
+        .await
+        .unwrap();
+      assert_eq!(read, std::slice::from_ref(&batch));
+    }
+  }
+
+  /// A call still in its handler at the request timeout fails, and one that returned does not.
+  #[tokio::test]
+  async fn test_a_call_over_the_request_timeout_is_cancelled() {
+    let server = ServerConfig {
+      request_timeout_secs: 1,
+      ..ServerConfig::default()
+    };
+    let (mut client, token) = serve_held(&server, HeldAction::new()).await;
+    let held = tokio::time::timeout(Duration::from_secs(10), call_held(client.clone(), token));
+    assert_eq!(held.await.unwrap(), tonic::Code::Cancelled);
+    healthcheck(&mut client).await;
   }
 
   /// A DoPut message over tonic's default 4 MiB limit is accepted under a raised decoding limit.

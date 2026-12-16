@@ -7165,6 +7165,35 @@ mod tests {
     assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
   }
 
+  /// An interceptor acts at once, so an update the client may later roll back must never reach one.
+  #[tokio::test]
+  async fn test_update_in_a_transaction_never_reaches_the_interceptor() {
+    let interceptor = Arc::new(RecordingInterceptor::default());
+    let mut engine = create_test_engine().await;
+    engine.set_interceptor(interceptor.clone());
+    let query = "DELETE FROM test.\"table\" WHERE id = 1".to_string();
+
+    for id in ["unknown", "tx_00000000000000000000000000000000"] {
+      let transaction_id = Some(Bytes::from(id));
+      let cmd = CommandStatementUpdate {
+        query: query.clone(),
+        transaction_id: transaction_id.clone(),
+      };
+      let err = engine.execute_statement_update(&cmd).await.unwrap_err();
+      assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+
+      let request = ActionCreatePreparedStatementRequest {
+        query: query.clone(),
+        transaction_id,
+      };
+      let result = engine.create_prepared_statement(&request).await;
+      let err = result.unwrap_err();
+      assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+    }
+    assert!(interceptor.seen.lock().unwrap().is_empty());
+    assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
+  }
+
   #[tokio::test]
   async fn test_query_in_a_transaction_is_refused() {
     let engine = create_test_engine().await;

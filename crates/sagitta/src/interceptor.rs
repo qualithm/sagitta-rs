@@ -185,6 +185,11 @@ pub struct InterceptContext {
 ///
 /// A prepared statement reaches an interceptor with its placeholders numbered
 /// `$1`, `$2`, …; parameter values are never written into the SQL text.
+///
+/// # Transactions
+///
+/// The engine has no transactions: a statement that names one is refused before
+/// any interceptor sees it, so a claimed update may take effect at once.
 #[async_trait]
 pub trait StatementInterceptor: Send + Sync {
   /// Consulted before default update (DML/DDL) handling.
