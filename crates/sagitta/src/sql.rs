@@ -26,16 +26,17 @@ use datafusion::datasource::source_as_provider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::object_store::{
   DefaultObjectStoreRegistry, ObjectStoreRegistry, ObjectStoreUrl,
 };
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
   CreateCatalogSchema, CreateView, DdlStatement, DmlStatement, DropCatalogSchema, DropTable,
   DropView, LogicalPlan, TableSource, WriteOp,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::planner::object_name_to_table_reference;
@@ -471,6 +472,101 @@ impl QueryDataStream {
   }
 }
 
+/// Limits on the queries an engine runs.
+///
+/// Each applies to a query from `GetFlightInfo` or `DoGet`, ad-hoc or prepared,
+/// whether the engine or an interceptor answers it. The memory limit applies to
+/// SQL writes too; the others do not, since a write must not stop halfway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QueryLimits {
+  /// The most memory sorts, joins and aggregates of every query may hold at once, in bytes.
+  /// Past it one spills to disk, or fails with `RESOURCE_EXHAUSTED` if it cannot
+  /// (0 for no limit).
+  pub memory_bytes: usize,
+  /// The longest a query may take, its wait for a slot and its result stream included, before it
+  /// is stopped with `DEADLINE_EXCEEDED` (zero for no limit). The client is answered at once; a
+  /// large join may compute a little longer before it notices.
+  pub timeout: Duration,
+  /// The most queries that run at once; one more waits until a result stream ends (0 for no
+  /// limit).
+  pub max_concurrent: usize,
+}
+
+/// Default most memory queries hold at once.
+pub const DEFAULT_QUERY_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+
+impl Default for QueryLimits {
+  fn default() -> Self {
+    Self {
+      memory_bytes: DEFAULT_QUERY_MEMORY_BYTES,
+      timeout: Duration::ZERO,
+      max_concurrent: 0,
+    }
+  }
+}
+
+/// A query let in under the engine's [`QueryLimits`]. It holds its slot until dropped.
+struct Admitted {
+  deadline: Option<tokio::time::Instant>,
+  slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Admitted {
+  /// `work`, or an error once the query's time is up.
+  async fn within<T>(&self, work: impl Future<Output = T>) -> SqlResult<T> {
+    let Some(deadline) = self.deadline else {
+      return Ok(work.await);
+    };
+    let done = tokio::time::timeout_at(deadline, work).await;
+    done.map_err(|_| {
+      SqlError::Store(crate::Error::DeadlineExceeded(
+        "the query ran past the server's time limit".to_string(),
+      ))
+    })
+  }
+}
+
+/// `batches`, read in a task of its own that is aborted when the stream returned is dropped. A join
+/// can compute for seconds without yielding, and would hold up a timer in the same task.
+fn in_its_own_task(mut batches: SendableRecordBatchStream) -> SendableRecordBatchStream {
+  let mut task = RecordBatchReceiverStream::builder(batches.schema(), 1);
+  let sender = task.tx();
+  task.spawn(crate::observed::carry_request(async move {
+    while let Some(batch) = futures::StreamExt::next(&mut batches).await {
+      if sender.send(batch).await.is_err() {
+        break;
+      }
+    }
+    Ok(())
+  }));
+  task.build()
+}
+
+impl QueryDataStream {
+  /// This stream, stopped once `admitted`'s time is up, and holding its slot until it ends.
+  fn admitted(self, admitted: Admitted) -> Self {
+    if admitted.deadline.is_none() && admitted.slot.is_none() {
+      return self;
+    }
+    let schema = self.inner.schema();
+    let inner = if admitted.deadline.is_some() {
+      in_its_own_task(self.inner)
+    } else {
+      self.inner
+    };
+    let batches = futures::stream::unfold(Some((inner, admitted)), |state| async move {
+      let (mut inner, admitted) = state?;
+      let next = futures::StreamExt::next(&mut inner);
+      match admitted.within(next).await {
+        Ok(batch) => Some((batch?, Some((inner, admitted)))),
+        Err(e) => Some((Err(DataFusionError::External(Box::new(e))), None)),
+      }
+    });
+    Self::new(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+  }
+}
+
 impl Stream for QueryDataStream {
   type Item = Result<RecordBatch, FlightError>;
 
@@ -512,9 +608,6 @@ struct PreparedStatement {
   query: String,
   /// Whether this is a query (SELECT) or update (INSERT/UPDATE/DELETE).
   is_query: bool,
-  /// Result schema for queries.
-  #[allow(dead_code)]
-  dataset_schema: Option<SchemaRef>,
   /// How many parameters the statement takes.
   parameter_count: usize,
   /// The parameter values bound through `DoPut`, each under its own handle.
@@ -750,11 +843,13 @@ pub struct SqlEngine {
   catalog_name: String,
   default_schema: String,
   catalog: Arc<StoreCatalog>,
-  ctx: RwLock<SessionContext>,
+  ctx: SessionContext,
   handles: Arc<Handles>,
   sweeper: Option<tokio::task::JoinHandle<()>>,
   interceptor: Option<SharedInterceptor>,
   statements: StatementCache,
+  query_timeout: Duration,
+  query_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Drop for SqlEngine {
@@ -784,12 +879,43 @@ impl SqlEngine {
       catalog_name: catalog_name.to_string(),
       default_schema: default_schema.to_string(),
       catalog,
-      ctx: RwLock::new(ctx),
+      ctx,
       handles,
       sweeper,
       interceptor: None,
       statements: StatementCache::default(),
+      query_timeout: Duration::ZERO,
+      query_slots: None,
     }
+  }
+
+  /// Set the limits on queries, and run them in `runtime` instead of one that holds
+  /// [`QueryLimits::memory_bytes`] and reaches no file, when it is given. Call it before
+  /// [`set_session_extension`](Self::set_session_extension): it replaces the
+  /// [`SessionContext`].
+  pub fn set_query_limits(&mut self, limits: QueryLimits, runtime: Option<Arc<RuntimeEnv>>) {
+    let runtime = runtime.unwrap_or_else(|| restricted_runtime(limits.memory_bytes));
+    let state = SessionStateBuilder::new_from_existing(self.ctx.state())
+      .with_runtime_env(runtime)
+      .build();
+    self.ctx = SessionContext::new_with_state(state);
+    self.query_timeout = limits.timeout;
+    self.query_slots = (limits.max_concurrent > 0)
+      .then(|| Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent)));
+  }
+
+  /// Wait for a slot to run a query in, for no longer than the query may take.
+  async fn admit(&self) -> SqlResult<Admitted> {
+    let timeout = Some(self.query_timeout).filter(|timeout| !timeout.is_zero());
+    let mut admitted = Admitted {
+      deadline: timeout.map(|timeout| tokio::time::Instant::now() + timeout),
+      slot: None,
+    };
+    if let Some(slots) = &self.query_slots {
+      let slot = admitted.within(slots.clone().acquire_owned()).await?;
+      admitted.slot = slot.ok();
+    }
+    Ok(admitted)
   }
 
   /// Register a [`StatementInterceptor`](crate::StatementInterceptor) consulted
@@ -836,7 +962,7 @@ impl SqlEngine {
   ///
   /// [`refresh_tables`]: Self::refresh_tables
   pub fn set_session_extension(&mut self, extension: SharedSessionExtension) {
-    extension.apply(&self.ctx.read().unwrap());
+    extension.apply(&self.ctx);
   }
 
   /// Create a new SessionContext with our catalog configured as the default.
@@ -848,7 +974,10 @@ impl SqlEngine {
     let config = SessionConfig::new()
       .with_default_catalog_and_schema(catalog_name, default_schema)
       .with_information_schema(true);
-    let ctx = SessionContext::new_with_state(restricted_session_state(config));
+    let state = SessionStateBuilder::new_from_existing(restricted_session_state(config))
+      .with_runtime_env(restricted_runtime(DEFAULT_QUERY_MEMORY_BYTES))
+      .build();
+    let ctx = SessionContext::new_with_state(state);
 
     ctx.register_catalog(catalog_name, catalog.clone());
 
@@ -871,38 +1000,6 @@ impl SqlEngine {
     debug!("refreshed DataFusion tables from store");
   }
 
-  /// Convert a DataPath to a DataFusion table name.
-  ///
-  /// Returns the qualified name: `schema.table` or just `table` for default schema.
-  #[allow(dead_code)]
-  fn path_to_table_name(&self, path: &DataPath) -> Option<String> {
-    let (_, schema, table) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)?;
-    if schema == self.default_schema {
-      Some(table)
-    } else {
-      Some(format!("{schema}.{table}"))
-    }
-  }
-
-  /// Convert a table name back to a DataPath.
-  ///
-  /// Handles both underscore-separated and dot-separated names.
-  #[allow(dead_code)]
-  fn table_name_to_path(name: &str) -> DataPath {
-    // First try dot-separated (SQL standard)
-    if name.contains('.') {
-      let segments: Vec<String> = name
-        .split('.')
-        .map(|s| s.trim_matches('"').to_string())
-        .collect();
-      return DataPath::new(segments);
-    }
-    // Fall back to underscore-separated
-    let segments: Vec<String> = name.split('_').map(|s| s.to_string()).collect();
-    DataPath::new(segments)
-  }
-
   /// The catalog the engine's statements plan over, with its views.
   pub(crate) fn catalog(&self) -> Arc<StoreCatalog> {
     self.catalog.clone()
@@ -913,7 +1010,7 @@ impl SqlEngine {
   /// Clones share the engine's state. Run client SQL on it only through
   /// [`read_only_sql_options`].
   pub fn session_ctx(&self) -> SessionContext {
-    self.ctx.read().unwrap().clone()
+    self.ctx.clone()
   }
 
   /// The context a statement plans and runs on: the engine's own when `store` is the engine's
@@ -925,7 +1022,7 @@ impl SqlEngine {
   ///
   /// Returns the store's error when `store` refuses to list its tables or schemas.
   async fn statement_context(&self, store: &Arc<dyn Store>) -> SqlResult<SessionContext> {
-    let shared = self.ctx.read().unwrap().clone();
+    let shared = self.ctx.clone();
     if std::ptr::addr_eq(Arc::as_ptr(store), Arc::as_ptr(&self.store)) {
       return Ok(shared);
     }
@@ -981,6 +1078,15 @@ impl SqlEngine {
   /// Identical to [`execute_statement_query`](Self::execute_statement_query),
   /// but forwards `ctx` (the authenticated caller) to a registered interceptor.
   pub async fn execute_statement_query_with_context(
+    &self,
+    cmd: &CommandStatementQuery,
+    ctx: &InterceptContext,
+  ) -> SqlResult<QueryResult> {
+    let admitted = self.admit().await?;
+    admitted.within(self.plan_statement(cmd, ctx)).await?
+  }
+
+  async fn plan_statement(
     &self,
     cmd: &CommandStatementQuery,
     ctx: &InterceptContext,
@@ -1081,6 +1187,16 @@ impl SqlEngine {
   /// [`get_statement_query_data_stream`](Self::get_statement_query_data_stream),
   /// but forwards `ctx` (the authenticated caller) to a registered interceptor.
   pub async fn get_statement_query_data_stream_with_context(
+    &self,
+    ticket: &TicketStatementQuery,
+    ctx: &InterceptContext,
+  ) -> SqlResult<(SchemaRef, QueryDataStream)> {
+    let admitted = self.admit().await?;
+    let (schema, stream) = admitted.within(self.open_statement(ticket, ctx)).await??;
+    Ok((schema, stream.admitted(admitted)))
+  }
+
+  async fn open_statement(
     &self,
     ticket: &TicketStatementQuery,
     ctx: &InterceptContext,
@@ -1616,7 +1732,7 @@ impl SqlEngine {
         let view_name = name.to_string();
 
         // Register the view with DataFusion
-        let ctx = self.ctx.read().unwrap().clone();
+        let ctx = self.ctx.clone();
 
         // A view may be replaced, a table may not
         if ctx.table_provider(name.clone()).await.is_ok() {
@@ -1649,7 +1765,7 @@ impl SqlEngine {
         name, if_exists, ..
       }) => {
         let view_name = name.to_string();
-        let ctx = self.ctx.read().unwrap().clone();
+        let ctx = self.ctx.clone();
 
         if !self.is_view(name) {
           if ctx.table_provider(name.clone()).await.is_ok() {
@@ -1967,86 +2083,6 @@ impl SqlEngine {
       .map_err(sql_error)
   }
 
-  /// Parse a simple SELECT query to extract table path.
-  #[cfg(test)]
-  fn parse_select_query(&self, query: &str) -> SqlResult<DataPath> {
-    let query = query.trim().to_lowercase();
-
-    // Simple parser for: SELECT * FROM table_name
-    // or: SELECT * FROM schema.table_name
-    if !query.starts_with("select") {
-      return Err(SqlError::SyntaxError(
-        "only SELECT queries are supported".to_string(),
-      ));
-    }
-
-    // Find FROM clause
-    let from_pos = query
-      .find(" from ")
-      .ok_or_else(|| SqlError::SyntaxError("missing FROM clause".to_string()))?;
-
-    let after_from = &query[from_pos + 6..];
-    let table_name = after_from
-      .split_whitespace()
-      .next()
-      .ok_or_else(|| SqlError::SyntaxError("missing table name".to_string()))?;
-
-    // Handle schema.table format
-    let segments: Vec<String> = table_name
-      .split('.')
-      .map(|s| s.trim_matches('"').to_string())
-      .collect();
-
-    if segments.is_empty() {
-      return Err(SqlError::SyntaxError("empty table name".to_string()));
-    }
-
-    Ok(DataPath::new(segments))
-  }
-
-  /// Parse LIMIT clause from a query, returning None if not present.
-  #[cfg(test)]
-  fn parse_limit(&self, query: &str) -> Option<usize> {
-    let query_lower = query.trim().to_lowercase();
-
-    // Find "LIMIT" keyword
-    if let Some(limit_pos) = query_lower.find(" limit ") {
-      let after_limit = &query_lower[limit_pos + 7..];
-      // Take the first token which should be the number
-      if let Some(num_str) = after_limit.split_whitespace().next() {
-        return num_str.parse::<usize>().ok();
-      }
-    }
-    None
-  }
-
-  /// Apply a row limit to record batches.
-  #[cfg(test)]
-  fn apply_limit(&self, batches: Vec<Arc<RecordBatch>>, limit: usize) -> Vec<Arc<RecordBatch>> {
-    let mut result = Vec::new();
-    let mut remaining = limit;
-
-    for batch in batches {
-      if remaining == 0 {
-        break;
-      }
-
-      let batch_rows = batch.num_rows();
-      if batch_rows <= remaining {
-        // Take the whole batch
-        result.push(batch);
-        remaining -= batch_rows;
-      } else {
-        // Slice the batch to get only `remaining` rows
-        let sliced = batch.slice(0, remaining);
-        result.push(Arc::new(sliced));
-        remaining = 0;
-      }
-    }
-
-    result
-  }
-
   /// Run `f` on the caller's live prepared statement that `handle` (a
   /// statement or binding handle) belongs to, marking it used.
   ///
@@ -2101,6 +2137,17 @@ impl SqlEngine {
   /// most prepared statements [`HandleLimits`] allows, or
   /// [`SqlError::TransactionsUnsupported`] when the request names a transaction.
   pub async fn create_prepared_statement_with_context(
+    &self,
+    request: &ActionCreatePreparedStatementRequest,
+    ctx: &InterceptContext,
+  ) -> SqlResult<CreatePreparedStatementResult> {
+    let admitted = self.admit().await?;
+    admitted
+      .within(self.prepare_statement(request, ctx))
+      .await?
+  }
+
+  async fn prepare_statement(
     &self,
     request: &ActionCreatePreparedStatementRequest,
     ctx: &InterceptContext,
@@ -2171,7 +2218,6 @@ impl SqlEngine {
     let stmt = PreparedStatement {
       query: query.clone(),
       is_query,
-      dataset_schema: dataset_schema.clone(),
       parameter_count,
       bindings: Bindings::default(),
       owner: ctx.principal.clone(),
@@ -2362,6 +2408,17 @@ impl SqlEngine {
     cmd: &CommandPreparedStatementQuery,
     ctx: &InterceptContext,
   ) -> SqlResult<QueryResult> {
+    let admitted = self.admit().await?;
+    admitted
+      .within(self.plan_prepared_statement(cmd, ctx))
+      .await?
+  }
+
+  async fn plan_prepared_statement(
+    &self,
+    cmd: &CommandPreparedStatementQuery,
+    ctx: &InterceptContext,
+  ) -> SqlResult<QueryResult> {
     let handle = cmd.prepared_statement_handle.clone();
     debug!(handle = %String::from_utf8_lossy(&handle), "prepared_statement_query_started");
 
@@ -2470,6 +2527,18 @@ impl SqlEngine {
   /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
   /// statement with that handle.
   pub async fn get_prepared_statement_data_stream_with_context(
+    &self,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<(SchemaRef, QueryDataStream)> {
+    let admitted = self.admit().await?;
+    let (schema, stream) = admitted
+      .within(self.open_prepared_statement(handle, ctx))
+      .await??;
+    Ok((schema, stream.admitted(admitted)))
+  }
+
+  async fn open_prepared_statement(
     &self,
     handle: &Bytes,
     ctx: &InterceptContext,
@@ -2821,18 +2890,24 @@ pub fn read_only_sql_options() -> SQLOptions {
 /// `file://` object store, so SQL cannot read or write the server's files. An
 /// embedder that needs a file store registers one on the context.
 pub fn restricted_session_state(config: SessionConfig) -> datafusion::execution::SessionState {
-  let registry = DefaultObjectStoreRegistry::new();
-  let _ = registry.deregister_store(ObjectStoreUrl::local_filesystem().as_ref());
-  let runtime = RuntimeEnvBuilder::new()
-    .with_object_store_registry(Arc::new(registry))
-    .build_arc()
-    .expect("runtime env builds");
   SessionStateBuilder::new()
     .with_config(config)
-    .with_runtime_env(runtime)
+    .with_runtime_env(restricted_runtime(0))
     .with_default_features()
     .with_table_factories(HashMap::new())
     .build()
+}
+
+/// A runtime with no `file://` object store whose queries together hold at most `memory_bytes`
+/// (0 for no limit), each taking an even share before it spills.
+fn restricted_runtime(memory_bytes: usize) -> Arc<RuntimeEnv> {
+  let registry = DefaultObjectStoreRegistry::new();
+  let _ = registry.deregister_store(ObjectStoreUrl::local_filesystem().as_ref());
+  let mut runtime = RuntimeEnvBuilder::new().with_object_store_registry(Arc::new(registry));
+  if memory_bytes > 0 {
+    runtime = runtime.with_memory_pool(Arc::new(FairSpillPool::new(memory_bytes)));
+  }
+  runtime.build_arc().expect("runtime env builds")
 }
 
 /// Encode schema to IPC format for ActionCreatePreparedStatementResult.
@@ -3025,6 +3100,119 @@ mod tests {
     }
 
     assert_untouched(&engine, dir.path(), batch_size).await;
+  }
+
+  async fn limited_engine(limits: QueryLimits) -> SqlEngine {
+    let mut engine = create_test_engine().await;
+    engine.set_query_limits(limits, None);
+    engine
+  }
+
+  /// Plan `query` and open its result stream.
+  async fn open_query(engine: &SqlEngine, query: &str) -> SqlResult<QueryDataStream> {
+    let cmd = CommandStatementQuery {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let statement_handle = engine.execute_statement_query(&cmd).await?.handle;
+    let ticket = TicketStatementQuery { statement_handle };
+    let (_, stream) = engine.get_statement_query_data_stream(&ticket).await?;
+    Ok(stream)
+  }
+
+  /// The rows `query` returns, or the code it fails with.
+  async fn count_rows(engine: &SqlEngine, query: &str) -> Result<usize, tonic::Code> {
+    use futures::TryStreamExt;
+
+    let stream = open_query(engine, query).await;
+    let stream = stream.map_err(|e| tonic::Status::from(e).code())?;
+    let batches: Vec<RecordBatch> = stream
+      .try_collect()
+      .await
+      .map_err(|e| status_from_flight_error(e).code())?;
+    Ok(batches.iter().map(RecordBatch::num_rows).sum())
+  }
+
+  #[tokio::test]
+  async fn test_query_memory_is_bounded() {
+    use datafusion::execution::memory_pool::MemoryLimit;
+
+    let limit = |engine: &SqlEngine| {
+      let runtime = engine.session_ctx().runtime_env();
+      match runtime.memory_pool.memory_limit() {
+        MemoryLimit::Finite(bytes) => Some(bytes),
+        _ => None,
+      }
+    };
+    let engine = create_test_engine().await;
+    assert_eq!(limit(&engine), Some(DEFAULT_QUERY_MEMORY_BYTES));
+
+    let engine = limited_engine(QueryLimits {
+      memory_bytes: 2 * 1024 * 1024,
+      ..QueryLimits::default()
+    })
+    .await;
+    assert_eq!(limit(&engine), Some(2 * 1024 * 1024));
+    // Far more than fits: it spills, or is refused.
+    let rows = 2_000_000;
+    let sort = format!("SELECT value FROM generate_series(1, {rows}) ORDER BY value % 1000, value");
+    match count_rows(&engine, &sort).await {
+      Ok(count) => assert_eq!(count, rows),
+      Err(code) => assert_eq!(code, tonic::Code::ResourceExhausted),
+    }
+    let small = count_rows(&engine, "SELECT * FROM test.\"table\"").await;
+    assert_eq!(small, Ok(3));
+  }
+
+  #[tokio::test]
+  async fn test_an_embedder_brings_its_own_runtime() {
+    let runtime = restricted_runtime(4096);
+    let mut engine = create_test_engine().await;
+    engine.set_query_limits(QueryLimits::default(), Some(runtime.clone()));
+    assert!(Arc::ptr_eq(&engine.session_ctx().runtime_env(), &runtime));
+    assert_eq!(
+      count_rows(&engine, "SELECT id FROM test.\"table\"").await,
+      Ok(3)
+    );
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn test_a_query_past_its_time_is_stopped() {
+    let engine = limited_engine(QueryLimits {
+      timeout: Duration::from_millis(300),
+      max_concurrent: 1,
+      ..QueryLimits::default()
+    })
+    .await;
+    let endless = "SELECT sum((a.value + b.value) % 7) \
+      FROM generate_series(1, 100000) AS a CROSS JOIN generate_series(1, 100000) AS b";
+    let started = Instant::now();
+    let stopped = count_rows(&engine, endless).await;
+    assert_eq!(stopped, Err(tonic::Code::DeadlineExceeded));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    // Its slot is free again.
+    assert_eq!(count_rows(&engine, "SELECT 1").await, Ok(1));
+  }
+
+  #[tokio::test]
+  async fn test_a_query_over_the_limit_waits_for_a_slot() {
+    let engine = limited_engine(QueryLimits {
+      timeout: Duration::from_millis(300),
+      max_concurrent: 1,
+      ..QueryLimits::default()
+    })
+    .await;
+    let running = open_query(&engine, "SELECT id FROM test.\"table\"")
+      .await
+      .unwrap();
+    let waited = count_rows(&engine, "SELECT 1").await;
+    assert_eq!(waited, Err(tonic::Code::DeadlineExceeded));
+
+    let (count, ()) = tokio::join!(count_rows(&engine, "SELECT 1"), async {
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      drop(running);
+    });
+    assert_eq!(count, Ok(1));
   }
 
   #[tokio::test]
@@ -4247,97 +4435,6 @@ mod tests {
 
     let result = engine.execute_statement_query(&cmd).await.unwrap();
     assert_eq!(result.schema.fields().len(), 2);
-  }
-
-  #[tokio::test]
-  async fn test_parse_simple_select() {
-    let engine = create_test_engine().await;
-
-    let path = engine
-      .parse_select_query("SELECT * FROM test.table")
-      .unwrap();
-    assert_eq!(path.segments(), &["test", "table"]);
-  }
-
-  #[tokio::test]
-  async fn test_parse_select_single_table() {
-    let engine = create_test_engine().await;
-
-    let path = engine.parse_select_query("SELECT * FROM users").unwrap();
-    assert_eq!(path.segments(), &["users"]);
-  }
-
-  #[tokio::test]
-  async fn test_parse_select_with_limit() {
-    let engine = create_test_engine().await;
-
-    // LIMIT should not affect table path extraction
-    let path = engine
-      .parse_select_query("SELECT * FROM test.table LIMIT 5")
-      .unwrap();
-    assert_eq!(path.segments(), &["test", "table"]);
-  }
-
-  #[tokio::test]
-  async fn test_parse_limit_clause() {
-    let engine = create_test_engine().await;
-
-    assert_eq!(engine.parse_limit("SELECT * FROM users LIMIT 10"), Some(10));
-    assert_eq!(engine.parse_limit("SELECT * FROM users LIMIT 5"), Some(5));
-    assert_eq!(engine.parse_limit("SELECT * FROM users LIMIT 0"), Some(0));
-    assert_eq!(engine.parse_limit("SELECT * FROM users"), None);
-    assert_eq!(engine.parse_limit("SELECT * FROM users WHERE id > 5"), None);
-  }
-
-  #[tokio::test]
-  async fn test_apply_limit() {
-    let engine = create_test_engine().await;
-
-    // Create test batches
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-
-    let batch1 = Arc::new(
-      RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-      )
-      .unwrap(),
-    );
-    let batch2 = Arc::new(
-      RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int64Array::from(vec![4, 5, 6]))],
-      )
-      .unwrap(),
-    );
-
-    let batches = vec![batch1, batch2];
-
-    // Limit less than first batch
-    let limited = engine.apply_limit(batches.clone(), 2);
-    assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].num_rows(), 2);
-
-    // Limit exactly first batch
-    let limited = engine.apply_limit(batches.clone(), 3);
-    assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].num_rows(), 3);
-
-    // Limit spans both batches
-    let limited = engine.apply_limit(batches.clone(), 4);
-    assert_eq!(limited.len(), 2);
-    assert_eq!(limited[0].num_rows(), 3);
-    assert_eq!(limited[1].num_rows(), 1);
-
-    // Limit all rows
-    let limited = engine.apply_limit(batches.clone(), 6);
-    assert_eq!(limited.len(), 2);
-    assert_eq!(limited[0].num_rows(), 3);
-    assert_eq!(limited[1].num_rows(), 3);
-
-    // Limit more than available
-    let limited = engine.apply_limit(batches.clone(), 100);
-    assert_eq!(limited.len(), 2);
   }
 
   #[tokio::test]

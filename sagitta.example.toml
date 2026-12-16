@@ -84,6 +84,12 @@ request_timeout_secs = 0
 grpc_compression = "none"
 # Compress record batches in DoGet, for clients that can decompress them: none, lz4 or zstd
 ipc_compression = "none"
+# Most memory queries hold at once, in bytes, before one spills to disk or fails (0 for no limit)
+query_memory_limit_bytes = 1073741824
+# Seconds a query may take, its result stream included (0 for no limit)
+query_timeout_secs = 0
+# Most queries running at once; more wait (0 for no limit)
+max_concurrent_queries = 0
 
 # Per-principal limits on open prepared statements
 [sessions]

@@ -131,6 +131,9 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `request_timeout_secs`                  | `0`             | Seconds a call has to return its response (0 = no limit)                           |
 | `[server]`   | `grpc_compression`                      | `none`          | Compress gRPC messages: `none`, `gzip` or `zstd`                                   |
 | `[server]`   | `ipc_compression`                       | `none`          | Compress record batches in `DoGet`: `none`, `lz4` or `zstd`                        |
+| `[server]`   | `query_memory_limit_bytes`              | `1073741824`    | Most memory queries hold at once before one spills or fails (0 = no limit)         |
+| `[server]`   | `query_timeout_secs`                    | `0`             | Seconds a query may take, its result stream included (0 = no limit)                |
+| `[server]`   | `max_concurrent_queries`                | `0`             | Most queries running at once; more wait (0 = no limit)                             |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement may sit unused (0 = never expire)                |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
