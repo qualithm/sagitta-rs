@@ -26,7 +26,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
@@ -759,6 +759,13 @@ impl SagittaService {
   /// over mTLS goes to [`UserStore::user_for_certificate`], which assigns the access.
   #[allow(clippy::result_large_err)]
   fn authenticate_request<T>(&self, request: &Request<T>) -> Result<User, Status> {
+    let user = self.authenticated_user(request)?;
+    crate::observed::record_user(&user.username);
+    Ok(user)
+  }
+
+  #[allow(clippy::result_large_err)]
+  fn authenticated_user<T>(&self, request: &Request<T>) -> Result<User, Status> {
     if request.metadata().contains_key("authorization") {
       let token = Self::extract_bearer_token(request)
         .ok_or_else(|| Status::unauthenticated("authorization header is not a bearer token"))?;
@@ -860,7 +867,7 @@ impl SagittaService {
   where
     S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
   {
-    crate::rpc_metrics::measure("do_exchange", self.do_exchange_impl(stream, ctx)).await
+    self.do_exchange_impl(stream, ctx).await
   }
 
   #[allow(clippy::result_large_err)]
@@ -1065,7 +1072,7 @@ impl SagittaService {
   where
     S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
   {
-    crate::rpc_metrics::measure("do_put", self.do_put_impl(stream, ctx)).await
+    self.do_put_impl(stream, ctx).await
   }
 
   #[allow(clippy::result_large_err)]
@@ -1566,10 +1573,7 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Streaming<HandshakeRequest>>,
   ) -> Result<Response<Self::HandshakeStream>, Status> {
-    let start = Instant::now();
-    let result = self.handshake_impl(request).await;
-    crate::rpc_metrics::record_rpc("handshake", start, result.is_ok());
-    result
+    self.handshake_impl(request).await
   }
 
   type ListFlightsStream = BoxedFlightStream<FlightInfo>;
@@ -1617,37 +1621,31 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<FlightDescriptor>,
   ) -> Result<Response<FlightInfo>, Status> {
-    let start = Instant::now();
-    let result = async move {
-      let user = self.authenticate_request(&request)?;
-      let descriptor = request.into_inner();
+    let user = self.authenticate_request(&request)?;
+    let descriptor = request.into_inner();
 
-      // Handle CMD descriptors (Flight SQL commands)
-      if let Some(cmd_bytes) = descriptor.command_bytes() {
-        let ctx = Self::intercept_context(&user);
-        return self.get_flight_info_cmd(cmd_bytes.clone(), &ctx).await;
-      }
-
-      // Handle PATH descriptors (regular datasets)
-      let path = descriptor
-        .to_data_path()?
-        .ok_or_else(|| Status::invalid_argument("descriptor must have path or cmd"))?;
-
-      debug!(path = %path, "get_flight_info");
-
-      // Look up dataset in the caller's store
-      let store = self.caller_store(&Self::intercept_context(&user)).await?;
-      let stored = store.get(&path).await.map_err(Status::from)?;
-
-      let info = self.dataset_to_info(stored)?;
-
-      info!(path = %path, "returning dataset info");
-
-      Ok(Response::new(info))
+    // Handle CMD descriptors (Flight SQL commands)
+    if let Some(cmd_bytes) = descriptor.command_bytes() {
+      let ctx = Self::intercept_context(&user);
+      return self.get_flight_info_cmd(cmd_bytes.clone(), &ctx).await;
     }
-    .await;
-    crate::rpc_metrics::record_rpc("get_flight_info", start, result.is_ok());
-    result
+
+    // Handle PATH descriptors (regular datasets)
+    let path = descriptor
+      .to_data_path()?
+      .ok_or_else(|| Status::invalid_argument("descriptor must have path or cmd"))?;
+
+    debug!(path = %path, "get_flight_info");
+
+    // Look up dataset in the caller's store
+    let store = self.caller_store(&Self::intercept_context(&user)).await?;
+    let stored = store.get(&path).await.map_err(Status::from)?;
+
+    let info = self.dataset_to_info(stored)?;
+
+    info!(path = %path, "returning dataset info");
+
+    Ok(Response::new(info))
   }
 
   async fn poll_flight_info(
@@ -1724,19 +1722,13 @@ impl FlightServiceTrait for SagittaService {
   type DoGetStream = BoxedFlightStream<FlightData>;
 
   async fn do_get(&self, request: Request<Ticket>) -> Result<Response<Self::DoGetStream>, Status> {
-    let start = Instant::now();
-    let result = async move {
-      let user = self.authenticate_request(&request)?;
-      let ticket = request.into_inner();
+    let user = self.authenticate_request(&request)?;
+    let ticket = request.into_inner();
 
-      let kind = decode_ticket(&ticket.ticket)?;
-      let ctx = Self::intercept_context(&user);
-      let stream = self.do_get_ticket(kind, &ctx).await?;
-      Ok(Response::new(stream))
-    }
-    .await;
-    crate::rpc_metrics::record_rpc("do_get", start, result.is_ok());
-    result
+    let kind = decode_ticket(&ticket.ticket)?;
+    let ctx = Self::intercept_context(&user);
+    let stream = self.do_get_ticket(kind, &ctx).await?;
+    Ok(Response::new(stream))
   }
 
   type DoPutStream = BoxedFlightStream<PutResult>;
@@ -1789,9 +1781,7 @@ impl FlightServiceTrait for SagittaService {
       if handler.requires_write() && !user.can_write() {
         return Err(Status::permission_denied("write access required"));
       }
-      let output =
-        crate::rpc_metrics::measure("do_exchange", handler.exchange(&ctx, descriptor, input))
-          .await?;
+      let output = handler.exchange(&ctx, descriptor, input).await?;
       return Ok(Response::new(output));
     }
 
@@ -1827,7 +1817,7 @@ impl FlightServiceTrait for SagittaService {
 
     match action.r#type.as_str() {
       "healthcheck" => {
-        info!("healthcheck action");
+        trace!("healthcheck");
         let result = arrow_flight::Result {
           body: bytes::Bytes::from(r#"{"status": "ok"}"#),
         };
@@ -4863,6 +4853,46 @@ mod tests {
       body = &body[5 + length..];
     }
     messages
+  }
+
+  /// Every checked-in put seed is stored whole or refused as the client's fault, and never panics.
+  #[tokio::test]
+  async fn test_put_seeds_are_stored_whole_or_refused() {
+    use crate::{MemoryStore, Store};
+
+    let seeds = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(seeds.join("do_put_ingest")).unwrap() {
+      let entry = entry.unwrap();
+      let name = entry.file_name().into_string().unwrap();
+      let messages = grpc_frames(&std::fs::read(entry.path()).unwrap());
+      let descriptor = messages[0].flight_descriptor.clone().unwrap();
+      let store = Arc::new(MemoryStore::new());
+      let service = SagittaService::builder(store.clone()).build().await;
+      let stream = futures::stream::iter(messages.clone().into_iter().map(Ok)).boxed();
+      let result = service
+        .do_put_inner(stream, &InterceptContext::default())
+        .await;
+      match result {
+        Ok(_) => {
+          let sent = futures::stream::iter(messages.into_iter().map(Ok));
+          let mut decoder = FlightRecordBatchStream::new_from_flight_data(sent);
+          let mut rows = 0;
+          while let Some(batch) = decoder.try_next().await.unwrap() {
+            rows += batch.num_rows();
+          }
+          let stored = store.get(&DataPath::new(descriptor.path)).await.unwrap();
+          assert_eq!(stored.total_records, rows, "{name}");
+          let schema = decoder.schema().unwrap();
+          assert_eq!(stored.schema.fields(), schema.fields(), "{name}");
+        }
+        Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}"),
+      }
+      names.push(name);
+    }
+    for name in ["malformed_buffer_offset_overflow", "misaligned_buffer"] {
+      assert!(names.iter().any(|n| n == name), "seed {name} is missing");
+    }
   }
 
   #[tokio::test]

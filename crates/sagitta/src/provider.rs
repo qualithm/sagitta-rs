@@ -8,13 +8,16 @@ use crate::store::ScanRequest;
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result as DfResult, Statistics, internal_err};
+use datafusion::common::{Result as DfResult, ScalarValue, Statistics, internal_err};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::TableProviderFilterPushDown;
+use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{
@@ -72,6 +75,7 @@ impl PartitionStream for StoreScan {
 #[derive(Debug)]
 struct StatisticsExec {
   inner: Arc<dyn ExecutionPlan>,
+  /// Statistics for `inner`'s output columns, before its fetch limit.
   statistics: Arc<Statistics>,
 }
 
@@ -129,32 +133,78 @@ impl ExecutionPlan for StatisticsExec {
     self.inner.fetch()
   }
 
+  fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+    let inner = self.inner.with_fetch(limit)?;
+    Some(Arc::new(Self {
+      inner,
+      statistics: self.statistics.clone(),
+    }))
+  }
+
+  fn try_swapping_with_projection(
+    &self,
+    projection: &ProjectionExec,
+  ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(columns) = projection
+      .expr()
+      .iter()
+      .map(|e| e.expr.downcast_ref::<Column>().map(Column::index))
+      .collect::<Option<Vec<usize>>>()
+    else {
+      return Ok(None);
+    };
+    let Some(inner) = self.inner.try_swapping_with_projection(projection)? else {
+      return Ok(None);
+    };
+    let statistics = self.statistics.as_ref().clone().project(Some(&columns));
+    Ok(Some(Arc::new(Self {
+      inner,
+      statistics: Arc::new(statistics),
+    })))
+  }
+
   fn statistics_from_inputs(
     &self,
     _input_stats: &[Arc<Statistics>],
     _args: &StatisticsArgs,
   ) -> DfResult<Arc<Statistics>> {
-    Ok(self.statistics.clone())
+    match self.inner.fetch() {
+      None => Ok(self.statistics.clone()),
+      fetch => Ok(Arc::new(
+        self.statistics.as_ref().clone().with_fetch(fetch, 0, 1)?,
+      )),
+    }
   }
 }
 
-/// Fit table-wide `statistics` to a scan's `projection` and `limit`. Column
-/// statistics that do not match `schema` are dropped as unknown.
-fn scan_statistics(
+/// Fit table-wide `statistics` to a scan's `projection`. Column statistics
+/// that do not match `schema` are dropped as unknown, and so is a min or max
+/// whose type is not its column's.
+fn fit_statistics(
   mut statistics: Statistics,
   schema: &Schema,
   projection: Option<&[usize]>,
-  limit: Option<usize>,
-) -> DfResult<Statistics> {
+) -> Statistics {
   if statistics.column_statistics.len() != schema.fields().len() {
     statistics.column_statistics = Statistics::unknown_column(schema);
+  }
+  for (column, field) in statistics.column_statistics.iter_mut().zip(schema.fields()) {
+    let fits = |value: &Precision<ScalarValue>| {
+      value
+        .get_value()
+        .is_none_or(|v| v.data_type() == *field.data_type())
+    };
+    if !fits(&column.min_value) {
+      column.min_value = Precision::Absent;
+    }
+    if !fits(&column.max_value) {
+      column.max_value = Precision::Absent;
+    }
   }
   if projection.is_some() {
     statistics.total_byte_size = statistics.total_byte_size.to_inexact();
   }
-  statistics
-    .project(projection.as_ref())
-    .with_fetch(limit, 0, 1)
+  statistics.project(projection.as_ref())
 }
 
 /// A DataFusion `TableProvider` backed by a [`Store`] entry.
@@ -223,7 +273,7 @@ impl TableProvider for StoreTableProvider {
   /// the projected columns, through [`Store::scan_stream`]. An empty
   /// projection, as `COUNT(*)` sends, reaches the store as row counts only.
   /// Statistics from [`Store::scan_statistics`] are read now and reported on
-  /// the plan.
+  /// the plan; a store that fails to give them plans without.
   async fn scan(
     &self,
     _state: &dyn Session,
@@ -251,15 +301,17 @@ impl TableProvider for StoreTableProvider {
       false,
       limit,
     )?);
-    let statistics = self
-      .store
-      .scan_statistics(&self.path, filters)
-      .await
-      .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let statistics = match self.store.scan_statistics(&self.path, filters).await {
+      Ok(statistics) => statistics,
+      Err(error) => {
+        tracing::warn!(path = %self.path, error = %error, "scan_statistics_failed");
+        None
+      }
+    };
     let Some(statistics) = statistics else {
       return Ok(exec);
     };
-    let statistics = scan_statistics(statistics, &self.schema, projection, limit)?;
+    let statistics = fit_statistics(statistics, &self.schema, projection);
     Ok(Arc::new(StatisticsExec {
       inner: exec,
       statistics: Arc::new(statistics),
@@ -424,14 +476,16 @@ mod tests {
 
   /// A store over [`MemoryStore`] that streams lazily and counts the batches
   /// pulled from it, the `scan_stream` calls, and the projections asked for.
-  /// With `statistics`, it reports them as given when no filter is pushed and
-  /// as inexact otherwise, recording the filter count of each request.
+  /// With `statistics`, it reports them when no filter is pushed and
+  /// `filtered_statistics` otherwise, recording the filter count of each
+  /// request.
   struct CountingStore {
     inner: MemoryStore,
     pulled: Arc<AtomicUsize>,
     opened: AtomicUsize,
     projections: StdMutex<Vec<Option<Vec<usize>>>>,
     statistics: Option<Statistics>,
+    filtered_statistics: Option<Statistics>,
     statistics_filters: StdMutex<Vec<usize>>,
   }
 
@@ -450,7 +504,7 @@ mod tests {
       if filters.is_empty() {
         Ok(Some(statistics.clone()))
       } else {
-        Ok(Some(statistics.clone().to_inexact()))
+        Ok(self.filtered_statistics.clone())
       }
     }
     async fn scan_stream(
@@ -534,12 +588,14 @@ mod tests {
 
   /// A context over a counting store holding four batches of three rows.
   async fn counting_context() -> (SessionContext, Arc<CountingStore>) {
-    counting_context_with(None).await
+    counting_context_with(None, None).await
   }
 
-  /// [`counting_context`] over a store that reports `statistics`.
+  /// [`counting_context`] over a store that reports `statistics`, and
+  /// `filtered_statistics` for a filtered scan.
   async fn counting_context_with(
     statistics: Option<Statistics>,
+    filtered_statistics: Option<Statistics>,
   ) -> (SessionContext, Arc<CountingStore>) {
     let schema = Arc::new(Schema::new(vec![
       Field::new("id", DataType::Int64, false),
@@ -567,6 +623,7 @@ mod tests {
       opened: AtomicUsize::new(0),
       projections: StdMutex::default(),
       statistics,
+      filtered_statistics,
       statistics_filters: StdMutex::default(),
     });
     let path = DataPath::from(vec!["test", "data"]);
@@ -710,7 +767,8 @@ mod tests {
 
   #[tokio::test]
   async fn test_exact_statistics_answer_count_and_max_without_a_scan() {
-    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+    let (ctx, store) =
+      counting_context_with(Some(counting_statistics(Precision::Exact)), None).await;
     assert_eq!(
       one_row(&ctx, "SELECT COUNT(*) FROM test_data").await,
       vec![12]
@@ -736,7 +794,7 @@ mod tests {
     let mut statistics = counting_statistics(Precision::Inexact);
     statistics.num_rows = Precision::Inexact(99);
     statistics.column_statistics[0].max_value = Precision::Inexact(ScalarValue::Int64(Some(500)));
-    let (ctx, store) = counting_context_with(Some(statistics)).await;
+    let (ctx, store) = counting_context_with(Some(statistics), None).await;
     assert_eq!(
       one_row(&ctx, "SELECT COUNT(*), MAX(id) FROM test_data").await,
       vec![12, 11]
@@ -745,19 +803,25 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_filtered_statistics_reach_the_store_and_still_scan() {
-    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+  async fn test_exact_filtered_statistics_reach_the_store_and_count_right() {
+    // Exact for `id > 5`: as if only files wholly inside the filter survive.
+    let mut filtered = counting_statistics(Precision::Exact);
+    filtered.num_rows = Precision::Exact(6);
+    filtered.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int64(Some(6)));
+    filtered.column_statistics[1].min_value = Precision::Exact(ScalarValue::Int64(Some(2)));
+    let (ctx, store) =
+      counting_context_with(Some(counting_statistics(Precision::Exact)), Some(filtered)).await;
     assert_eq!(
       one_row(&ctx, "SELECT COUNT(*) FROM test_data WHERE id > 5").await,
       vec![6]
     );
-    assert_eq!(store.opened.load(Ordering::SeqCst), 1);
     assert_eq!(*store.statistics_filters.lock().unwrap(), vec![1]);
   }
 
   #[tokio::test]
   async fn test_statistics_scan_returns_rows_and_shows_in_explain() {
-    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+    let (ctx, store) =
+      counting_context_with(Some(counting_statistics(Precision::Exact)), None).await;
     assert_eq!(
       one_row(&ctx, "SELECT SUM(value) FROM test_data").await,
       vec![18]
@@ -777,30 +841,50 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_statistics_error_fails_planning() {
-    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+  async fn test_statistics_error_plans_without_statistics() {
+    let (ctx, store) =
+      counting_context_with(Some(counting_statistics(Precision::Exact)), None).await;
     store
       .remove(&DataPath::from(vec!["test", "data"]))
       .await
       .unwrap();
     let df = ctx.sql("SELECT id FROM test_data").await.unwrap();
-    let err = df.create_physical_plan().await.unwrap_err();
+    let plan = df.clone().create_physical_plan().await.unwrap();
+    let shown = datafusion::physical_plan::displayable(plan.as_ref())
+      .indent(true)
+      .to_string();
+    assert!(!shown.contains("store_statistics"), "{shown}");
+    let err = df.collect().await.unwrap_err();
     assert!(err.to_string().contains("test"), "{err}");
   }
 
-  #[test]
-  fn test_scan_statistics_fits_projection_and_limit() {
-    let schema = Schema::new(vec![
+  #[tokio::test]
+  async fn test_limit_reaches_the_scan_with_statistics() {
+    let (ctx, store) =
+      counting_context_with(Some(counting_statistics(Precision::Exact)), None).await;
+    let df = ctx.sql("SELECT * FROM test_data LIMIT 1").await.unwrap();
+    let plan = df.clone().create_physical_plan().await.unwrap();
+    let shown = datafusion::physical_plan::displayable(plan.as_ref())
+      .indent(true)
+      .to_string();
+    assert!(shown.contains("fetch=1"), "{shown}");
+    assert!(shown.contains("store_statistics=true"), "{shown}");
+    let batches = df.collect().await.unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(store.pulled.load(Ordering::SeqCst), 1);
+  }
+
+  fn two_column_schema() -> Schema {
+    Schema::new(vec![
       Field::new("id", DataType::Int64, false),
       Field::new("value", DataType::Int64, false),
-    ]);
-    let fitted = scan_statistics(
-      counting_statistics(Precision::Exact),
-      &schema,
-      Some(&[1]),
-      None,
-    )
-    .unwrap();
+    ])
+  }
+
+  #[test]
+  fn test_fit_statistics_projects_and_drops_misfits() {
+    let schema = two_column_schema();
+    let fitted = fit_statistics(counting_statistics(Precision::Exact), &schema, Some(&[1]));
     assert_eq!(fitted.num_rows, Precision::Exact(12));
     assert_eq!(fitted.column_statistics.len(), 1);
     assert_eq!(
@@ -810,38 +894,103 @@ mod tests {
 
     // Column statistics that do not match the schema are dropped.
     let mismatched = Statistics::new_unknown(&Schema::empty()).with_num_rows(Precision::Exact(12));
-    let fitted = scan_statistics(mismatched, &schema, None, Some(5)).unwrap();
-    assert_eq!(fitted.num_rows, Precision::Exact(5));
+    let fitted = fit_statistics(mismatched, &schema, None);
+    assert_eq!(fitted.num_rows, Precision::Exact(12));
     assert_eq!(fitted.column_statistics.len(), 2);
     assert_eq!(fitted.column_statistics[0].max_value, Precision::Absent);
   }
 
-  #[tokio::test]
-  async fn test_statistics_exec_delegates_to_its_scan() {
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+  #[test]
+  fn test_fit_statistics_drops_a_min_or_max_of_the_wrong_type() {
+    let mut statistics = counting_statistics(Precision::Exact);
+    statistics.column_statistics[0].min_value =
+      Precision::Exact(ScalarValue::Utf8(Some("0".to_string())));
+    statistics.column_statistics[1].max_value = Precision::Exact(ScalarValue::Int32(Some(3)));
+    let fitted = fit_statistics(statistics, &two_column_schema(), None);
+    assert_eq!(fitted.column_statistics[0].min_value, Precision::Absent);
+    assert_eq!(
+      fitted.column_statistics[0].max_value,
+      Precision::Exact(ScalarValue::Int64(Some(11)))
+    );
+    assert_eq!(
+      fitted.column_statistics[1].min_value,
+      Precision::Exact(ScalarValue::Int64(Some(0)))
+    );
+    assert_eq!(fitted.column_statistics[1].max_value, Precision::Absent);
+  }
+
+  /// A [`StatisticsExec`] over a two-column store scan with `limit`.
+  fn statistics_exec(limit: Option<usize>) -> Arc<StatisticsExec> {
+    let schema = Arc::new(two_column_schema());
     let scan = StoreScan {
       store: Arc::new(MemoryStore::new()),
       path: DataPath::from(vec!["test", "data"]),
       schema: schema.clone(),
       projection: None,
       filters: vec![],
-      limit: Some(3),
+      limit,
     };
     let inner = Arc::new(
-      StreamingTableExec::try_new(
-        schema.clone(),
-        vec![Arc::new(scan)],
-        None,
-        [],
-        false,
-        Some(3),
-      )
-      .unwrap(),
+      StreamingTableExec::try_new(schema, vec![Arc::new(scan)], None, [], false, limit).unwrap(),
     );
-    let exec = Arc::new(StatisticsExec {
+    Arc::new(StatisticsExec {
       inner,
-      statistics: Arc::new(Statistics::new_unknown(&schema)),
-    });
+      statistics: Arc::new(counting_statistics(Precision::Exact)),
+    })
+  }
+
+  #[test]
+  fn test_statistics_exec_with_fetch_keeps_statistics() {
+    let exec = statistics_exec(None);
+    let stats = exec
+      .statistics_from_inputs(&[], &StatisticsArgs::new())
+      .unwrap();
+    assert_eq!(stats.num_rows, Precision::Exact(12));
+    let fetched = exec.with_fetch(Some(2)).unwrap();
+    assert_eq!(fetched.name(), "StatisticsExec");
+    assert_eq!(fetched.fetch(), Some(2));
+    let stats = fetched
+      .statistics_from_inputs(&[], &StatisticsArgs::new())
+      .unwrap();
+    assert_eq!(stats.num_rows, Precision::Exact(2));
+  }
+
+  #[test]
+  fn test_statistics_exec_swaps_with_a_column_projection() {
+    let exec = statistics_exec(None);
+    let input: Arc<dyn ExecutionPlan> = exec.clone();
+    let value: Arc<dyn PhysicalExpr> = Arc::new(Column::new("value", 1));
+    let projection =
+      ProjectionExec::try_new(vec![(value, "value".to_string())], input.clone()).unwrap();
+    let swapped = exec
+      .try_swapping_with_projection(&projection)
+      .unwrap()
+      .unwrap();
+    assert_eq!(swapped.name(), "StatisticsExec");
+    assert_eq!(swapped.schema().field(0).name(), "value");
+    let stats = swapped
+      .statistics_from_inputs(&[], &StatisticsArgs::new())
+      .unwrap();
+    assert_eq!(stats.column_statistics.len(), 1);
+    assert_eq!(
+      stats.column_statistics[0].max_value,
+      Precision::Exact(ScalarValue::Int64(Some(3)))
+    );
+
+    // A computed column cannot move below the scan.
+    let one = datafusion::physical_plan::expressions::lit(ScalarValue::Int64(Some(1)));
+    let projection = ProjectionExec::try_new(vec![(one, "one".to_string())], input).unwrap();
+    assert!(
+      exec
+        .try_swapping_with_projection(&projection)
+        .unwrap()
+        .is_none()
+    );
+  }
+
+  #[tokio::test]
+  async fn test_statistics_exec_delegates_to_its_scan() {
+    let exec = statistics_exec(Some(3));
     assert_eq!(exec.name(), "StatisticsExec");
     assert_eq!(exec.fetch(), Some(3));
     assert!(exec.children().is_empty());

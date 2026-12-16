@@ -3505,6 +3505,7 @@ dependencies = [
  "criterion",
  "datafusion",
  "futures",
+ "http-body",
  "metrics",
  "metrics-util",
  "prost",

@@ -10,7 +10,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 sagitta = { path = "../crates/sagitta" }
-arrow-flight = "60"
 bytes = "1"
 futures = "0.3"
 http-body-util = "0.1"

@@ -8,10 +8,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Sagitta error types.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
   /// Dataset not found.
   #[error("dataset not found: {0}")]
   NotFound(String),
+
+  /// What the call would create is already there.
+  #[error("already exists: {0}")]
+  AlreadyExists(String),
 
   /// Invalid request from client.
   #[error("invalid request: {0}")]
@@ -74,11 +79,11 @@ impl From<FlightError> for Error {
   }
 }
 
-/// An `INTERNAL` status for a client: a generic message naming a request id.
+/// An `INTERNAL` status for a client: a generic message naming the request's id.
 /// The detail, which may quote a statement or stored values, goes only to the
 /// server log under the same id.
 pub(crate) fn internal_status(detail: impl std::fmt::Display) -> Status {
-  let request_id = format!("{:016x}", rand::random::<u64>());
+  let request_id = crate::observed::current_request_id();
   tracing::error!(request_id = %request_id, error = %detail, "internal_error");
   Status::internal(format!("internal error (request id {request_id})"))
 }
@@ -87,6 +92,7 @@ impl From<Error> for Status {
   fn from(err: Error) -> Self {
     match err {
       Error::NotFound(msg) => Status::not_found(msg),
+      Error::AlreadyExists(msg) => Status::already_exists(msg),
       Error::InvalidRequest(msg) => Status::invalid_argument(msg),
       Error::Unauthenticated(msg) => Status::unauthenticated(msg),
       Error::PermissionDenied(msg) => Status::permission_denied(msg),
@@ -113,6 +119,13 @@ mod tests {
     let err = Error::NotFound("table".to_string());
     let status: Status = err.into();
     assert_eq!(status.code(), Code::NotFound);
+  }
+
+  #[test]
+  fn test_already_exists_maps_to_grpc_already_exists() {
+    let err = Error::AlreadyExists("schema s".to_string());
+    let status: Status = err.into();
+    assert_eq!(status.code(), Code::AlreadyExists);
   }
 
   #[test]

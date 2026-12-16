@@ -708,9 +708,7 @@ impl Store for MemoryStore {
       .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
 
     if !schemas.insert(name.to_string()) {
-      return Err(Error::InvalidRequest(format!(
-        "schema already exists: {name}"
-      )));
+      return Err(Error::AlreadyExists(format!("schema {name}")));
     }
 
     Ok(())
@@ -1301,8 +1299,8 @@ mod tests {
   async fn test_create_schema_duplicate_error() {
     let store = MemoryStore::new();
     store.create_schema("duplicate").await.unwrap();
-    let result = store.create_schema("duplicate").await;
-    assert!(result.is_err());
+    let err = store.create_schema("duplicate").await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyExists(_)), "{err}");
   }
 
   #[tokio::test]

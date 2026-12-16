@@ -4,12 +4,18 @@
 
 use std::sync::{Arc, OnceLock};
 
-use arrow_flight::FlightData;
-use arrow_flight::flight_service_server::FlightService;
 use bytes::Bytes;
+use futures::TryStreamExt;
 use http_body_util::Full;
 use libfuzzer_sys::fuzz_target;
-use sagitta::{AccessLevel, AuthToken, MemoryStore, SagittaService, User, UserStore};
+use sagitta::arrow_flight::decode::FlightRecordBatchStream;
+use sagitta::arrow_flight::error::FlightError;
+use sagitta::arrow_flight::flight_descriptor::DescriptorType;
+use sagitta::arrow_flight::flight_service_server::FlightService;
+use sagitta::arrow_flight::{FlightData, FlightDescriptor};
+use sagitta::{
+  AccessLevel, AuthToken, DataPath, MemoryStore, SagittaService, Store, User, UserStore,
+};
 use tonic::Request;
 use tonic::codec::{Codec, Streaming};
 use tonic::metadata::MetadataValue;
@@ -23,17 +29,11 @@ struct Writer;
 
 impl UserStore for Writer {
   fn authenticate(&self, username: &str, _password: &str) -> Option<User> {
-    Some(User {
-      username: username.to_string(),
-      access: AccessLevel::FullAccess,
-    })
+    Some(User::new(username, AccessLevel::FullAccess))
   }
 
   fn user_for_token(&self, _token: &AuthToken) -> Option<User> {
-    Some(User {
-      username: "fuzz".to_string(),
-      access: AccessLevel::FullAccess,
-    })
+    Some(User::new("fuzz", AccessLevel::FullAccess))
   }
 
   fn create_token(&self, _user: &User) -> AuthToken {
@@ -58,21 +58,55 @@ fn default_panic_hook() {
   HOOK.get_or_init(|| drop(std::panic::take_hook()));
 }
 
+/// The gRPC-framed `FlightData` messages in `data`, as a client sends them.
+fn messages(data: &[u8]) -> Streaming<FlightData> {
+  let mut codec = ProstCodec::<FlightData, FlightData>::default();
+  let body = Full::new(Bytes::copy_from_slice(data));
+  Streaming::new_request(codec.decoder(), body, None, Some(MAX_MESSAGE_BYTES))
+}
+
+/// An accepted put to a path stored every row it sent, under the schema it sent.
+async fn assert_stored(data: &[u8], store: &MemoryStore) {
+  let sent: Vec<FlightData> = messages(data)
+    .try_collect()
+    .await
+    .expect("an accepted put has only whole messages");
+  let descriptor = sent
+    .first()
+    .and_then(|first| first.flight_descriptor.clone());
+  let Some(FlightDescriptor { r#type, path, .. }) = descriptor else {
+    return;
+  };
+  if r#type != DescriptorType::Path as i32 {
+    return;
+  }
+  let sent = futures::stream::iter(sent.into_iter().map(Ok::<_, FlightError>));
+  let mut decoder = FlightRecordBatchStream::new_from_flight_data(sent);
+  let mut rows = 0;
+  while let Some(batch) = decoder.try_next().await.expect("an accepted put decodes") {
+    rows += batch.num_rows();
+  }
+  let stored = store.get(&DataPath::new(path)).await;
+  let stored = stored.expect("an accepted put is stored");
+  assert_eq!(stored.total_records, rows);
+  let schema = decoder.schema().expect("an accepted put has a schema");
+  assert_eq!(stored.schema.fields(), schema.fields());
+}
+
 fuzz_target!(|data: &[u8]| {
   default_panic_hook();
   runtime().block_on(async {
-    let service =
-      SagittaService::with_user_store(Arc::new(MemoryStore::new()), Arc::new(Writer)).await;
+    let store = Arc::new(MemoryStore::new());
+    let service = SagittaService::with_user_store(store.clone(), Arc::new(Writer)).await;
 
-    // The body is gRPC-framed `FlightData` messages, as a client sends them.
-    let mut codec = ProstCodec::<FlightData, FlightData>::default();
-    let body = Full::new(Bytes::copy_from_slice(data));
-    let stream = Streaming::new_request(codec.decoder(), body, None, Some(MAX_MESSAGE_BYTES));
+    let stream = messages(data);
     let mut request = Request::new(stream);
     request
       .metadata_mut()
       .insert("authorization", MetadataValue::from_static("Bearer fuzz"));
 
-    let _ = service.do_put(request).await;
+    if service.do_put(request).await.is_ok() {
+      assert_stored(data, &store).await;
+    }
   });
 });

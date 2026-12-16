@@ -19,6 +19,7 @@ use crate::sql::{SqlError, SqlResult};
 /// Returned by [`StatementInterceptor::intercept_query`] to satisfy a `SELECT`
 /// outside the default DataFusion path (for example, a time-travel read
 /// against historical state).
+#[non_exhaustive]
 pub enum QueryInterception {
   /// Rows already built. The engine holds them for the caller's `DoGet` when
   /// they fit its interception limits, and reports their row count.
@@ -39,6 +40,11 @@ pub enum QueryInterception {
 }
 
 impl QueryInterception {
+  /// Rows already built, all of them in `schema`.
+  pub fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
+    Self::Batches { schema, batches }
+  }
+
   /// Arrow schema of the result.
   pub fn schema(&self) -> SchemaRef {
     match self {

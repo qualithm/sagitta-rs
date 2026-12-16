@@ -3,27 +3,44 @@
 //! Provides proper `catalog.schema.table` support for SQL queries.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-
-use std::sync::RwLock;
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::DataPath;
 use crate::Store;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
-use datafusion::common::Result as DfResult;
-use datafusion::datasource::TableProvider;
-use tracing::debug;
+use datafusion::common::{Result as DfResult, plan_err};
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::error::DataFusionError;
+use tracing::{debug, warn};
 
 use crate::provider::StoreTableProvider;
+
+/// Tables by name, with the store path each one reads.
+type TablePaths = HashMap<String, DataPath>;
+
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+  lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+  lock.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A DataFusion CatalogProvider backed by Store.
 ///
 /// This catalog provides access to tables stored in Store using
 /// proper `catalog.schema.table` qualified names.
+///
+/// Its listing is a warm-up: a schema or table missing from it is looked up in
+/// the store when a statement names it, so one the store created later, or
+/// failed to list, still resolves.
 pub struct StoreCatalog {
+  store: Arc<dyn Store>,
   name: String,
-  schemas: HashMap<String, Arc<dyn SchemaProvider>>,
+  default_schema: String,
+  schemas: RwLock<HashMap<String, Arc<StoreSchema>>>,
 }
 
 impl StoreCatalog {
@@ -35,18 +52,13 @@ impl StoreCatalog {
   /// - `["catalog", "schema", "table"]` → `catalog.schema.table`
   ///
   /// A path of four or more segments has no SQL table and is left out.
-  /// A store that fails to list its tables or schemas yields a catalog
-  /// missing them; [`Self::try_new`] returns the error instead.
+  /// A store that fails to list its tables or schemas yields a catalog that
+  /// does not list them, which logs a warning; they still resolve by name.
+  /// [`Self::try_new`] returns the error instead.
   pub async fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
-    let datasets = store.list(None).await.unwrap_or_default();
-    let explicit_schemas = store.list_schemas().await.unwrap_or_default();
-    Self::from_listings(
-      store,
-      catalog_name,
-      default_schema,
-      datasets,
-      explicit_schemas,
-    )
+    let catalog = Self::empty(store, catalog_name, default_schema);
+    catalog.refresh().await;
+    catalog
   }
 
   /// Like [`Self::new`], but returns the store's error when it fails to list
@@ -60,80 +72,115 @@ impl StoreCatalog {
     catalog_name: &str,
     default_schema: &str,
   ) -> crate::Result<Self> {
-    let datasets = store.list(None).await?;
-    let explicit_schemas = store.list_schemas().await?;
-    Ok(Self::from_listings(
-      store,
-      catalog_name,
-      default_schema,
-      datasets,
-      explicit_schemas,
-    ))
+    let catalog = Self::empty(store, catalog_name, default_schema);
+    let datasets = catalog.store.list(None).await?;
+    let schemas = catalog.store.list_schemas().await?;
+    catalog.relist(Some(datasets), Some(schemas));
+    Ok(catalog)
   }
 
-  fn from_listings(
-    store: Arc<dyn Store>,
-    catalog_name: &str,
-    default_schema: &str,
-    datasets: Vec<crate::Dataset>,
-    explicit_schemas: Vec<String>,
-  ) -> Self {
-    let mut catalog_schemas: HashMap<String, HashMap<String, Vec<(String, DataPath)>>> =
-      HashMap::new();
-
-    // Group tables by catalog and schema
-    for dataset in datasets {
-      let Some((cat, schema, table)) =
-        Self::path_to_catalog_schema_table(&dataset.path, catalog_name, default_schema)
-      else {
-        continue;
-      };
-
-      catalog_schemas
-        .entry(cat)
-        .or_default()
-        .entry(schema)
-        .or_default()
-        .push((table, dataset.path));
+  fn empty(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
+    Self {
+      store,
+      name: catalog_name.to_string(),
+      default_schema: default_schema.to_string(),
+      schemas: RwLock::new(HashMap::new()),
     }
+  }
 
-    // Build schema providers for the default catalog
-    let mut schemas: HashMap<String, Arc<dyn SchemaProvider>> = HashMap::new();
+  /// List the store again, in place: tables and schemas it no longer holds go,
+  /// new ones appear, and registered views and tables stay. What the store fails
+  /// to list is logged and left as it was.
+  pub(crate) async fn refresh(&self) {
+    let datasets = self.store.list(None).await;
+    let schemas = self.store.list_schemas().await;
+    if let Err(error) = &datasets {
+      warn!(%error, call = "list", "catalog_listing_failed");
+    }
+    if let Err(error) = &schemas {
+      warn!(%error, call = "list_schemas", "catalog_listing_failed");
+    }
+    self.relist(datasets.ok(), schemas.ok());
+  }
 
-    if let Some(default_schemas) = catalog_schemas.remove(catalog_name) {
-      for (schema_name, tables) in default_schemas {
-        let schema_provider = StoreSchema::new(store.clone(), tables).with_store_lookup(
-          Self::schema_prefixes(&schema_name, catalog_name, default_schema),
-        );
-        schemas.insert(schema_name, Arc::new(schema_provider));
+  fn relist(&self, datasets: Option<Vec<crate::Dataset>>, explicit: Option<Vec<String>>) {
+    let complete = datasets.is_some() && explicit.is_some();
+    let mut schemas = write(&self.schemas);
+    if let Some(datasets) = datasets {
+      let mut tables: HashMap<String, TablePaths> = HashMap::new();
+      for dataset in datasets {
+        if let Some((catalog, schema, table)) =
+          Self::path_to_catalog_schema_table(&dataset.path, &self.name, &self.default_schema)
+          && catalog == self.name
+        {
+          tables
+            .entry(schema)
+            .or_default()
+            .insert(table, dataset.path);
+        }
+      }
+      for (name, schema) in schemas.iter() {
+        *write(&schema.tables) = tables.remove(name).unwrap_or_default();
+      }
+      for (name, tables) in tables {
+        let schema = self.store_schema(&name, tables);
+        schemas.insert(name, Arc::new(schema));
       }
     }
+    let explicit = explicit.unwrap_or_default();
+    if complete {
+      schemas.retain(|name, schema| explicit.contains(name) || !schema.is_empty());
+    }
+    for name in explicit.into_iter().chain([self.default_schema.clone()]) {
+      if let Entry::Vacant(slot) = schemas.entry(name) {
+        let schema = self.store_schema(slot.key(), TablePaths::new());
+        slot.insert(Arc::new(schema));
+      }
+    }
+  }
 
-    let empty_schema = |schema_name: &str| -> Arc<dyn SchemaProvider> {
-      Arc::new(
-        StoreSchema::new(store.clone(), vec![]).with_store_lookup(Self::schema_prefixes(
-          schema_name,
-          catalog_name,
-          default_schema,
-        )),
-      )
+  fn store_schema(&self, name: &str, tables: TablePaths) -> StoreSchema {
+    StoreSchema::new(self.store.clone(), tables.into_iter().collect()).with_store_lookup(
+      Self::schema_prefixes(name, &self.name, &self.default_schema),
+    )
+  }
+
+  /// List the table stored at `path`, and its schema, so both show up in
+  /// `information_schema` before the next [`Self::refresh`].
+  pub(crate) fn add_table(&self, path: &DataPath) {
+    let Some((schema, table)) = self.schema_table(path) else {
+      return;
     };
+    let mut schemas = write(&self.schemas);
+    let schema = schemas
+      .entry(schema)
+      .or_insert_with_key(|name| Arc::new(self.store_schema(name, TablePaths::new())));
+    write(&schema.tables).insert(table, path.clone());
+  }
 
-    // Ensure the default schema exists even if empty
-    schemas
-      .entry(default_schema.to_string())
-      .or_insert_with(|| empty_schema(default_schema));
-
-    // Include explicitly created schemas from the store
-    for schema_name in explicit_schemas {
-      let provider = empty_schema(&schema_name);
-      schemas.entry(schema_name).or_insert(provider);
+  /// Stop listing the table stored at `path`.
+  pub(crate) fn remove_table(&self, path: &DataPath) {
+    if let Some((schema, table)) = self.schema_table(path)
+      && let Some(schema) = read(&self.schemas).get(&schema)
+    {
+      write(&schema.tables).remove(&table);
     }
+  }
 
-    Self {
-      name: catalog_name.to_string(),
-      schemas,
-    }
+  /// The schema and table `path` names in this catalog, if it names one.
+  fn schema_table(&self, path: &DataPath) -> Option<(String, String)> {
+    let (catalog, schema, table) =
+      Self::path_to_catalog_schema_table(path, &self.name, &self.default_schema)?;
+    (catalog == self.name).then_some((schema, table))
+  }
+
+  /// Whether `name` in `schema` is a registered view.
+  pub(crate) fn is_view(&self, schema: &str, name: &str) -> bool {
+    read(&self.schemas).get(schema).is_some_and(|schema| {
+      let registered = read(&schema.dynamic_tables);
+      let table = registered.get(name);
+      table.is_some_and(|table| table.table_type() == TableType::View)
+    })
   }
 
   /// Every [`DataPath`] prefix that [`Self::path_to_catalog_schema_table`] maps
@@ -181,11 +228,19 @@ impl StoreCatalog {
 
 impl CatalogProvider for StoreCatalog {
   fn schema_names(&self) -> Vec<String> {
-    self.schemas.keys().cloned().collect()
+    read(&self.schemas).keys().cloned().collect()
   }
 
+  /// Always a schema: one this catalog does not list may still hold tables in
+  /// the store, which only a lookup by table name can tell. Nothing can be
+  /// registered in such a schema.
   fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-    self.schemas.get(name).cloned()
+    if let Some(schema) = read(&self.schemas).get(name) {
+      return Some(schema.clone());
+    }
+    let mut schema = self.store_schema(name, TablePaths::new());
+    schema.unlisted = true;
+    Some(Arc::new(schema))
   }
 }
 
@@ -193,7 +248,7 @@ impl std::fmt::Debug for StoreCatalog {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("StoreCatalog")
       .field("name", &self.name)
-      .field("schemas", &self.schemas.keys().collect::<Vec<_>>())
+      .field("schemas", &self.schema_names())
       .finish()
   }
 }
@@ -205,23 +260,26 @@ impl std::fmt::Debug for StoreCatalog {
 pub struct StoreSchema {
   store: Arc<dyn Store>,
   /// Tables backed by Store
-  tables: HashMap<String, DataPath>,
+  tables: RwLock<TablePaths>,
   /// Path prefixes probed in the store for a table missing from `tables`, so a
   /// table created after this schema was built still resolves
   lookup_prefixes: Vec<Vec<String>>,
   /// Dynamically registered tables/views (not backed by Store)
   dynamic_tables: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
+  /// Whether the catalog does not list this schema, so a table registered in it
+  /// would be lost
+  unlisted: bool,
 }
 
 impl StoreSchema {
   /// Create a new schema provider with the given tables.
   pub fn new(store: Arc<dyn Store>, tables: Vec<(String, DataPath)>) -> Self {
-    let tables = tables.into_iter().collect();
     Self {
       store,
-      tables,
+      tables: RwLock::new(tables.into_iter().collect()),
       lookup_prefixes: Vec::new(),
       dynamic_tables: RwLock::new(HashMap::new()),
+      unlisted: false,
     }
   }
 
@@ -231,6 +289,11 @@ impl StoreSchema {
   pub fn with_store_lookup(mut self, prefixes: Vec<Vec<String>>) -> Self {
     self.lookup_prefixes = prefixes;
     self
+  }
+
+  /// Whether nothing is listed or registered here.
+  fn is_empty(&self) -> bool {
+    read(&self.tables).is_empty() && read(&self.dynamic_tables).is_empty()
   }
 
   /// The store path of a table created after this schema was built, if any.
@@ -246,60 +309,76 @@ impl StoreSchema {
         .store
         .contains(&path)
         .await
-        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
       if exists {
         return Ok(Some(path));
       }
     }
     Ok(None)
   }
+
+  /// The table stored at `path` with its schema as it is now, or `None` when
+  /// the store no longer holds it.
+  async fn store_table(&self, path: DataPath) -> DfResult<Option<Arc<dyn TableProvider>>> {
+    match StoreTableProvider::new(self.store.clone(), path).await {
+      Ok(provider) => Ok(Some(Arc::new(provider))),
+      Err(DataFusionError::External(e))
+        if matches!(
+          e.downcast_ref::<crate::Error>(),
+          Some(crate::Error::NotFound(_))
+        ) =>
+      {
+        Ok(None)
+      }
+      Err(e) => Err(e),
+    }
+  }
 }
 
 #[async_trait]
 impl SchemaProvider for StoreSchema {
   fn table_names(&self) -> Vec<String> {
-    let mut names: Vec<String> = self.tables.keys().cloned().collect();
-    if let Ok(dynamic) = self.dynamic_tables.read() {
-      names.extend(dynamic.keys().cloned());
-    }
+    let mut names: Vec<String> = read(&self.tables)
+      .keys()
+      .chain(read(&self.dynamic_tables).keys())
+      .cloned()
+      .collect();
+    names.sort_unstable();
+    names.dedup();
     names
   }
 
   async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
     debug!(table = %name, "looking up table");
 
-    // First check Store tables
-    if let Some(path) = self.tables.get(name) {
-      let provider = StoreTableProvider::new(self.store.clone(), path.clone()).await?;
-      return Ok(Some(Arc::new(provider)));
+    // First check Store tables. One dropped behind this catalog's back is
+    // listed but gone, and must not fail whoever walks the listing.
+    let listed = read(&self.tables).get(name).cloned();
+    if let Some(path) = listed
+      && let Some(table) = self.store_table(path).await?
+    {
+      return Ok(Some(table));
     }
 
     // Then check dynamic tables (views)
-    if let Ok(dynamic) = self.dynamic_tables.read()
-      && let Some(provider) = dynamic.get(name)
-    {
-      return Ok(Some(provider.clone()));
+    let registered = read(&self.dynamic_tables).get(name).cloned();
+    if registered.is_some() {
+      return Ok(registered);
     }
 
     // Finally ask the store, which may hold a table created since this schema
     // was built, e.g. by another node sharing the same backing catalog
-    if let Some(path) = self.lookup_in_store(name).await? {
-      debug!(table = %name, path = %path, "resolved table from store");
-      let provider = StoreTableProvider::new(self.store.clone(), path).await?;
-      return Ok(Some(Arc::new(provider)));
+    match self.lookup_in_store(name).await? {
+      Some(path) => {
+        debug!(table = %name, path = %path, "resolved table from store");
+        self.store_table(path).await
+      }
+      None => Ok(None),
     }
-
-    Ok(None)
   }
 
   fn table_exist(&self, name: &str) -> bool {
-    if self.tables.contains_key(name) {
-      return true;
-    }
-    if let Ok(dynamic) = self.dynamic_tables.read() {
-      return dynamic.contains_key(name);
-    }
-    false
+    read(&self.tables).contains_key(name) || read(&self.dynamic_tables).contains_key(name)
   }
 
   fn register_table(
@@ -308,28 +387,23 @@ impl SchemaProvider for StoreSchema {
     table: Arc<dyn TableProvider>,
   ) -> DfResult<Option<Arc<dyn TableProvider>>> {
     debug!(table = %name, "registering dynamic table/view");
-    let mut dynamic = self
-      .dynamic_tables
-      .write()
-      .map_err(|e| datafusion::error::DataFusionError::Internal(e.to_string()))?;
-    let old = dynamic.insert(name, table);
-    Ok(old)
+    if self.unlisted {
+      return plan_err!("schema of '{name}' does not exist");
+    }
+    Ok(write(&self.dynamic_tables).insert(name, table))
   }
 
   fn deregister_table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
-    debug!(table = %name, "deregistering dynamic table/view");
-    let mut dynamic = self
-      .dynamic_tables
-      .write()
-      .map_err(|e| datafusion::error::DataFusionError::Internal(e.to_string()))?;
-    Ok(dynamic.remove(name))
+    debug!(table = %name, "deregistering table/view");
+    write(&self.tables).remove(name);
+    Ok(write(&self.dynamic_tables).remove(name))
   }
 }
 
 impl std::fmt::Debug for StoreSchema {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("StoreSchema")
-      .field("tables", &self.tables.keys().collect::<Vec<_>>())
+      .field("tables", &self.table_names())
       .finish()
   }
 }
@@ -575,6 +649,80 @@ mod tests {
     assert!(my_schema.table("late_two").await.unwrap().is_some());
     assert!(my_schema.table("late_three").await.unwrap().is_some());
     assert!(my_schema.table("late_default").await.unwrap().is_none());
+  }
+
+  #[tokio::test]
+  async fn test_schema_skips_a_listed_table_the_store_dropped() {
+    let store = create_test_store().await;
+    let catalog = StoreCatalog::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    store.remove(&DataPath::from(vec!["simple"])).await.unwrap();
+
+    let public = catalog.schema("public").unwrap();
+    assert!(public.table_names().contains(&"simple".to_string()));
+    assert!(public.table("simple").await.unwrap().is_none());
+    assert!(public.table_type("simple").await.unwrap().is_none());
+  }
+
+  #[tokio::test]
+  async fn test_refresh_follows_the_store() {
+    let store = create_test_store().await;
+    let catalog = StoreCatalog::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    for path in [
+      vec!["myschema", "users"],
+      vec!["default", "myschema", "orders"],
+    ] {
+      store.remove(&DataPath::from(path)).await.unwrap();
+    }
+    store.create_schema("explicit").await.unwrap();
+    catalog.refresh().await;
+
+    let names = catalog.schema_names();
+    assert!(!names.contains(&"myschema".to_string()), "{names:?}");
+    assert!(names.contains(&"explicit".to_string()), "{names:?}");
+    assert!(names.contains(&"public".to_string()), "{names:?}");
+  }
+
+  #[tokio::test]
+  async fn test_failed_listings_are_made_up_for_by_lookups() {
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let path = DataPath::from(vec!["metrics", "cpu"]);
+    store.put(path, schema, vec![]).await.unwrap();
+    let blip = || crate::Error::Unavailable("blip".to_string());
+    store.fail_times("list", 1, blip);
+    store.fail_times("list_schemas", 1, blip);
+
+    let catalog = StoreCatalog::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    assert_eq!(catalog.schema_names(), [DEFAULT_SCHEMA]);
+    let metrics = catalog.schema("metrics").unwrap();
+    assert!(metrics.table("cpu").await.unwrap().is_some());
+    assert!(metrics.table("disk").await.unwrap().is_none());
+
+    // A later listing that fails leaves what was listed in place.
+    catalog.refresh().await;
+    assert_eq!(catalog.schema_names().len(), 2);
+    store.fail("list", blip);
+    catalog.refresh().await;
+    assert_eq!(catalog.schema_names().len(), 2);
+    assert!(
+      StoreCatalog::try_new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA)
+        .await
+        .is_err()
+    );
+  }
+
+  #[tokio::test]
+  async fn test_unlisted_schema_takes_no_registrations() {
+    let store = create_test_store().await;
+    let catalog = StoreCatalog::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let public = catalog.schema("public").unwrap();
+    let table = public.table("simple").await.unwrap().unwrap();
+    let nowhere = catalog.schema("nowhere").unwrap();
+    let refused = nowhere.register_table("t".to_string(), table.clone());
+    assert!(refused.is_err());
+    let replaced = public.register_table("t".to_string(), table).unwrap();
+    assert!(replaced.is_none());
+    assert!(!catalog.is_view("public", "t"), "a table is not a view");
   }
 
   #[tokio::test]
