@@ -18,10 +18,13 @@ python3 .claude/checks/ci-jobs.py --skip-ci-only coverage
 The `ci-jobs.py --skip-ci-only coverage` step runs CI's Coverage job locally: the same tests and the
 same 80% line-coverage gate, minus Codecov, so coverage is fixed in the same PR.
 
+The gate counts production lines only: CI drops `#[cfg(test)]` code from the report first, then
+requires 80% across the workspace and 75% in each crate.
+
 CI runs coverage on every PR, whatever the target branch, and on push to `main`:
 
 ```bash
-cargo llvm-cov --workspace --lcov --output-path lcov.info   # line coverage must be >=80%
+cargo llvm-cov --workspace --lcov --output-path lcov.info   # the gate drops test code from this
 ```
 
 On PRs targeting `main`, CI additionally blocks on:
