@@ -130,7 +130,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[tls]`      | `key_path`                              | —               | Server private key path                                                            |
 | `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS; gates the transport, identity comes from the `UserStore`  |
 | `[tls]`      | `client_auth_optional`                  | `false`         | Allow missing client certs in mTLS                                                 |
-| `[tls]`      | `cert_reload_interval_secs`             | `300`           | Certificate reload check interval (0 to disable)                                   |
+| `[tls]`      | `cert_reload_interval_secs`             | `300`           | Certificate, key and client CA reload check interval (0 to disable)                |
 | `[tls]`      | `tls_handshake_timeout_ms`              | `10000`         | Milliseconds a new connection has to finish its TLS handshake (must be > 0)        |
 | `[tls]`      | `tls_max_pending_handshakes`            | `256`           | Most TLS handshakes in flight; at the cap accepting pauses (must be > 0)           |
 
@@ -207,6 +207,21 @@ on the engine's context with no listing.
 
 Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and auth errors implement
 `std::error::Error` and are propagated through the Flight RPC status codes.
+
+### Metrics
+
+sagitta records metrics through the [`metrics`](https://docs.rs/metrics) facade. Install a recorder,
+such as a Prometheus exporter, to collect them.
+
+| Metric                                         | Type    | Counts                                                                      |
+| ---------------------------------------------- | ------- | --------------------------------------------------------------------------- |
+| `sagitta_interception_cache_hits_total`        | counter | Intercepted queries whose `DoGet` streamed the held result                  |
+| `sagitta_interception_cache_misses_total`      | counter | Intercepted queries whose `DoGet` ran the interceptor again                 |
+| `sagitta_interception_cache_evictions_total`   | counter | Held results released early to make room                                    |
+| `sagitta_interception_cache_expirations_total` | counter | Held results released because no `DoGet` came in time                       |
+| `sagitta_interception_cache_oversize_total`    | counter | Results not held because they did not fit                                   |
+| `sagitta_interception_cache_bytes`             | gauge   | Arrow memory held for intercepted queries, in bytes                         |
+| `sagitta_interception_cache_entries`           | gauge   | Results held for intercepted queries                                        |
 
 ## API Reference
 
