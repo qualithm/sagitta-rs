@@ -82,6 +82,7 @@ impl TestUsers {
 
 /// User access level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AccessLevel {
   /// Read-only access.
   ReadOnly,
@@ -91,6 +92,7 @@ pub enum AccessLevel {
 
 /// Authenticated user information.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct User {
   /// Username.
   pub username: String,

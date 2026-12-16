@@ -63,6 +63,9 @@ pub use store::{Dataset, ScanRequest, Store, conform_batch, project_stream, stor
 /// implementors need no matching `tonic` dependency.
 pub use tonic::transport::CertificateDer;
 pub use types::{DataPath, FlightDescriptorExt};
+/// The Arrow, Flight and DataFusion versions sagitta's API is built on. Take them from here, so an
+/// embedder's types are the ones the traits name.
+pub use {arrow_array, arrow_flight, arrow_schema, datafusion};
 
 /// Internal implementation details.
 ///
