@@ -1504,8 +1504,18 @@ impl SqlEngine {
 
         let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
-        // Store the table
-        store.put(path.clone(), arrow_schema, batches).await?;
+        // Store the table. Another server may have created it since the check.
+        if create.or_replace {
+          store.put(path.clone(), arrow_schema, batches).await?;
+        } else if !store
+          .create_if_absent(path.clone(), arrow_schema, batches)
+          .await?
+        {
+          if create.if_not_exists {
+            return Ok((path, 0));
+          }
+          return Err(SqlError::TableAlreadyExists(path.to_string()));
+        }
 
         self.catalog.add_table(&path);
 
@@ -7130,6 +7140,36 @@ mod tests {
     };
     let result = engine.execute_statement_update(&cmd).await.unwrap();
     assert_eq!(result.record_count, 0); // 0 because table already exists
+  }
+
+  /// A store another server writes to: the table appears right after the engine looked for it.
+  #[tokio::test]
+  async fn test_create_table_never_overwrites_one_created_meanwhile() {
+    let store = Arc::new(HookStore::default());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    store.hide_until_create();
+    let create = async |query: &str| {
+      let cmd = CommandStatementUpdate {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      engine.execute_statement_update(&cmd).await
+    };
+    create("CREATE TABLE other AS SELECT 1 AS id")
+      .await
+      .unwrap();
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let path = DataPath::new(vec!["late".to_string()]);
+    store.inner.put(path, schema, vec![]).await.unwrap();
+    let err = create("CREATE TABLE late AS SELECT 1 AS id")
+      .await
+      .unwrap_err();
+    assert!(matches!(err, SqlError::TableAlreadyExists(_)), "{err}");
+    let skipped = create("CREATE TABLE IF NOT EXISTS late AS SELECT 1 AS id").await;
+    assert_eq!(skipped.unwrap().record_count, 0);
+    let late = DataPath::new(vec!["late".to_string()]);
+    assert_eq!(store.inner.get(&late).await.unwrap().total_records, 0);
   }
 
   #[tokio::test]
