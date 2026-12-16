@@ -208,6 +208,11 @@ pub struct ServerConfig {
   #[serde(default = "default_max_connection_age_secs")]
   pub max_connection_age_secs: u64,
 
+  /// Whether results send each string, binary or list view column as the plain type it views, which
+  /// clients without view types, such as apache-arrow JS, can decode. Defaults to true.
+  #[serde(default = "default_canonical_types")]
+  pub canonical_types: bool,
+
   /// The most one compressed Arrow IPC message may declare it decompresses to, in bytes. Raise it
   /// with a larger gRPC message limit.
   #[serde(default = "default_max_decompressed_message_bytes")]
@@ -267,6 +272,66 @@ pub struct ServerConfig {
   /// call (0 for no limit).
   #[serde(default)]
   pub max_encoding_message_size_bytes: u64,
+
+  /// Whether HTTP/2 flow-control windows grow to fit each connection, so a fast link far away is
+  /// not held to 64 KiB a round trip. While on, it overrides the two window sizes below. Defaults
+  /// to `true`.
+  #[serde(default = "default_http2_adaptive_window")]
+  pub http2_adaptive_window: bool,
+
+  /// The HTTP/2 flow-control window of each stream, in bytes, with
+  /// [`ServerConfig::http2_adaptive_window`] off (0 for the protocol's 65,535).
+  #[serde(default)]
+  pub http2_stream_window_bytes: u32,
+
+  /// The HTTP/2 flow-control window of each connection, in bytes, with
+  /// [`ServerConfig::http2_adaptive_window`] off (0 for the protocol's 65,535).
+  #[serde(default)]
+  pub http2_connection_window_bytes: u32,
+
+  /// Seconds a call has to return its response before it fails with `CANCELLED` (0 for no limit).
+  /// A result stream may go on for longer; a DoPut has this long for its whole upload. A write
+  /// already started still finishes.
+  #[serde(default)]
+  pub request_timeout_secs: u64,
+
+  /// How the server compresses gRPC messages to a client that accepts it. Requests compressed with
+  /// gzip or zstd are always accepted, within the decoding limit. Defaults to `none`.
+  #[serde(default)]
+  pub grpc_compression: GrpcCompression,
+
+  /// How DoGet compresses the column buffers of each record batch, which every Arrow client must
+  /// then be able to decompress. Defaults to `none`.
+  #[serde(default)]
+  pub ipc_compression: IpcCompression,
+}
+
+/// How the server compresses gRPC messages.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum GrpcCompression {
+  /// Not at all.
+  #[default]
+  None,
+  /// With gzip.
+  Gzip,
+  /// With zstd.
+  Zstd,
+}
+
+/// How DoGet compresses the buffers of each record batch.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum IpcCompression {
+  /// Not at all.
+  #[default]
+  None,
+  /// With LZ4, the cheaper to produce.
+  Lz4,
+  /// With zstd, the smaller.
+  Zstd,
 }
 
 impl Default for ServerConfig {
@@ -278,6 +343,7 @@ impl Default for ServerConfig {
       http2_keepalive_timeout_secs: default_http2_keepalive_timeout_secs(),
       max_connections: 0,
       max_connection_age_secs: default_max_connection_age_secs(),
+      canonical_types: default_canonical_types(),
       max_decompressed_message_bytes: default_max_decompressed_message_bytes(),
       max_decoded_stream_bytes: 0,
       max_concurrent_authentications: crate::service::default_max_concurrent_authentications(),
@@ -288,6 +354,12 @@ impl Default for ServerConfig {
       http2_max_local_error_reset_streams: default_http2_max_local_error_reset_streams(),
       max_decoding_message_size_bytes: default_max_decoding_message_size_bytes(),
       max_encoding_message_size_bytes: 0,
+      http2_adaptive_window: default_http2_adaptive_window(),
+      http2_stream_window_bytes: 0,
+      http2_connection_window_bytes: 0,
+      request_timeout_secs: 0,
+      grpc_compression: GrpcCompression::None,
+      ipc_compression: IpcCompression::None,
     }
   }
 }
@@ -301,6 +373,14 @@ impl ServerConfig {
       max_decoded_stream_bytes: self.max_decoded_stream_bytes,
     }
   }
+}
+
+fn default_http2_adaptive_window() -> bool {
+  true
+}
+
+fn default_canonical_types() -> bool {
+  true
 }
 
 fn default_max_concurrent_streams() -> u32 {
@@ -508,10 +588,15 @@ impl Config {
   ///
   /// Returns an error naming the path if `SAGITTA_CONFIG` is set and no file exists there.
   pub fn resolve_path() -> anyhow::Result<Option<PathBuf>> {
-    Self::resolve_path_from(std::env::var_os("SAGITTA_CONFIG").map(PathBuf::from))
+    let env_path = std::env::var_os("SAGITTA_CONFIG").map(PathBuf::from);
+    Self::resolve_path_from(env_path, Path::new(""))
   }
 
-  fn resolve_path_from(env_path: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
+  /// [`Self::resolve_path`] for a process in `directory` whose `SAGITTA_CONFIG` is `env_path`.
+  fn resolve_path_from(
+    env_path: Option<PathBuf>,
+    directory: &Path,
+  ) -> anyhow::Result<Option<PathBuf>> {
     if let Some(path) = env_path {
       if !path.is_file() {
         anyhow::bail!(
@@ -522,8 +607,8 @@ impl Config {
       return Ok(Some(path));
     }
 
-    let default_path = Path::new("sagitta.toml");
-    Ok(default_path.is_file().then(|| default_path.to_path_buf()))
+    let default_path = directory.join("sagitta.toml");
+    Ok(default_path.is_file().then_some(default_path))
   }
 
   /// Load configuration from a TOML file.
@@ -723,6 +808,13 @@ handle_idle_timeout_ms = 1500
       4 * 1024 * 1024
     );
     assert_eq!(config.server.max_encoding_message_size_bytes, 0);
+    assert!(config.server.http2_adaptive_window);
+    assert_eq!(config.server.http2_stream_window_bytes, 0);
+    assert_eq!(config.server.http2_connection_window_bytes, 0);
+    assert_eq!(config.server.request_timeout_secs, 0);
+    assert_eq!(config.server.grpc_compression, GrpcCompression::None);
+    assert_eq!(config.server.ipc_compression, IpcCompression::None);
+    assert!(config.server.canonical_types);
     assert_eq!(config.server.max_connection_age_secs, 300);
     assert_eq!(config.server.ipc_limits(), IpcLimits::default());
     assert_eq!(
@@ -842,24 +934,28 @@ handle_idle_timeout_ms = 1500
   fn test_set_config_path_must_exist() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("config.toml");
-    let error = Config::resolve_path_from(Some(missing.clone()))
+    // A `sagitta.toml` beside the process is no fallback for one that was asked for by name.
+    std::fs::write(dir.path().join("sagitta.toml"), "").unwrap();
+    let error = Config::resolve_path_from(Some(missing.clone()), dir.path())
       .unwrap_err()
       .to_string();
     assert!(error.contains(&missing.display().to_string()), "{error}");
 
     std::fs::write(&missing, "").unwrap();
     assert_eq!(
-      Config::resolve_path_from(Some(missing.clone())).unwrap(),
+      Config::resolve_path_from(Some(missing.clone()), dir.path()).unwrap(),
       Some(missing)
     );
   }
 
   #[test]
   fn test_unset_config_path_falls_back() {
-    let expected = Path::new("sagitta.toml")
-      .is_file()
-      .then(|| PathBuf::from("sagitta.toml"));
-    assert_eq!(Config::resolve_path_from(None).unwrap(), expected);
+    let dir = tempfile::tempdir().unwrap();
+    let resolve = || Config::resolve_path_from(None, dir.path()).unwrap();
+    assert_eq!(resolve(), None);
+    let path = dir.path().join("sagitta.toml");
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(resolve(), Some(path));
   }
 
   #[test]
@@ -869,6 +965,30 @@ handle_idle_timeout_ms = 1500
     let path = path.to_str().unwrap();
     let error = format!("{:#}", Config::from_file(path).unwrap_err());
     assert!(error.contains(path), "{error}");
+  }
+
+  #[test]
+  fn test_transport_settings_parse() {
+    let config = Config::parse_toml(
+      r#"
+        [server]
+        http2_adaptive_window = false
+        http2_stream_window_bytes = 1048576
+        http2_connection_window_bytes = 4194304
+        request_timeout_secs = 60
+        grpc_compression = "gzip"
+        ipc_compression = "lz4"
+      "#,
+    )
+    .unwrap();
+    let server = config.server;
+    assert!(!server.http2_adaptive_window);
+    assert_eq!(server.http2_stream_window_bytes, 1_048_576);
+    assert_eq!(server.http2_connection_window_bytes, 4_194_304);
+    assert_eq!(server.request_timeout_secs, 60);
+    assert_eq!(server.grpc_compression, GrpcCompression::Gzip);
+    assert_eq!(server.ipc_compression, IpcCompression::Lz4);
+    assert!(Config::parse_toml("[server]\nipc_compression = \"snappy\"\n").is_err());
   }
 
   #[test]

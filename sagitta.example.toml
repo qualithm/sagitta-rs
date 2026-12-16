@@ -41,6 +41,8 @@ max_connections = 0
 # Seconds before the server sends GOAWAY so a client reconnects, letting a per-connection
 # balancer spread clients over replicas; calls in flight finish first (0 to disable)
 max_connection_age_secs = 300
+# Send string, binary and list view columns as plain ones, which apache-arrow JS can decode
+canonical_types = true
 # Most bytes one compressed Arrow IPC message may declare it decompresses to
 max_decompressed_message_bytes = 268435456
 # Most bytes one DoPut, DoExchange or parameter stream may decode to in all (0 for no limit)
@@ -71,6 +73,17 @@ max_decoded_stream_bytes = 0
 # max_decoding_message_size_bytes = 4194304
 # Largest gRPC message the server sends (0 for no limit)
 # max_encoding_message_size_bytes = 0
+# Grow HTTP/2 flow-control windows to fit each connection; overrides the two sizes below
+http2_adaptive_window = true
+# HTTP/2 window per stream and per connection, in bytes (0 for the protocol's 65535)
+http2_stream_window_bytes = 0
+http2_connection_window_bytes = 0
+# Seconds a call has to return its response (0 for no limit)
+request_timeout_secs = 0
+# Compress gRPC messages to clients that accept it: none, gzip or zstd
+grpc_compression = "none"
+# Compress record batches in DoGet, for clients that can decompress them: none, lz4 or zstd
+ipc_compression = "none"
 
 # Per-principal limits on open prepared statements
 [sessions]

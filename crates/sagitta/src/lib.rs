@@ -27,6 +27,7 @@ mod store;
 mod ticket;
 mod tls_reload;
 mod types;
+mod wire;
 
 pub use auth::{
   AccessLevel, AuthToken, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS_PER_USER, InMemoryUserStore,
@@ -34,7 +35,8 @@ pub use auth::{
   client_cert_common_name,
 };
 pub use config::{
-  Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig, UserAccess, UserConfig,
+  Config, GrpcCompression, IpcCompression, LoggingConfig, ServerConfig, SessionConfig, TlsConfig,
+  UserAccess, UserConfig,
 };
 pub use error::{Error, Result};
 pub use extension::{SessionExtension, SharedSessionExtension};

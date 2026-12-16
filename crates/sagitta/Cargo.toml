@@ -31,6 +31,8 @@ tonic = { version = "0.14", features = [
     "transport",
     "tls-ring",
     "tls-connect-info",
+    "gzip",
+    "zstd",
 ] }
 tokio.workspace = true
 tokio-stream = "0.1"

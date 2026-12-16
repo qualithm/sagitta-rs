@@ -134,6 +134,10 @@ pub enum SqlError {
   #[error("cancelled: {0}")]
   Cancelled(String),
 
+  /// The result's columns changed after `GetFlightInfo` advertised them.
+  #[error("result schema changed since GetFlightInfo; request the flight again")]
+  SchemaChanged,
+
   /// The store failed or refused the statement; its gRPC status is the store error's.
   #[error(transparent)]
   Store(#[from] crate::Error),
@@ -160,6 +164,9 @@ impl From<SqlError> for tonic::Status {
       SqlError::Unauthenticated(msg) => tonic::Status::unauthenticated(msg),
       SqlError::Unavailable(msg) => tonic::Status::unavailable(msg),
       SqlError::Cancelled(msg) => tonic::Status::cancelled(msg),
+      SqlError::SchemaChanged => {
+        tonic::Status::failed_precondition(SqlError::SchemaChanged.to_string())
+      }
       SqlError::Store(e) => tonic::Status::from(e),
     }
   }
@@ -229,6 +236,17 @@ async fn missing_table(session: &SessionContext, query: &str) -> Option<String> 
     }
   }
   None
+}
+
+/// Refuse a result whose columns are not the ones `advertised` at `GetFlightInfo`, if any were:
+/// the client has already set itself up to read those.
+fn check_advertised(advertised: Option<&SchemaRef>, actual: &SchemaRef) -> SqlResult<()> {
+  match advertised {
+    Some(advertised) if !crate::wire::matches_advertised(advertised, actual) => {
+      Err(SqlError::SchemaChanged)
+    }
+    _ => Ok(()),
+  }
 }
 
 /// `stream` with its first batch already read, so a scan that fails as it opens fails the call
@@ -304,6 +322,7 @@ fn copy_sql_error(error: &SqlError) -> Option<SqlError> {
     SqlError::StatementNotFound(m) => SqlError::StatementNotFound(m.clone()),
     SqlError::PreparedStatementNotFound(m) => SqlError::PreparedStatementNotFound(m.clone()),
     SqlError::TransactionsUnsupported => SqlError::TransactionsUnsupported,
+    SqlError::SchemaChanged => SqlError::SchemaChanged,
     SqlError::ResourceExhausted(m) => SqlError::ResourceExhausted(m.clone()),
     SqlError::PermissionDenied(m) => SqlError::PermissionDenied(m.clone()),
     SqlError::Unauthenticated(m) => SqlError::Unauthenticated(m.clone()),
@@ -505,6 +524,8 @@ struct PreparedStatement {
   /// Interceptor results held at `GetFlightInfo` for `DoGet`, by the handle
   /// (statement or binding) they were produced for.
   held: HashMap<Bytes, Bytes>,
+  /// The result schema `GetFlightInfo` last advertised for each handle.
+  advertised: HashMap<Bytes, SchemaRef>,
   /// When the statement was last used, for idle expiry.
   last_used: Instant,
 }
@@ -617,6 +638,8 @@ struct PreparedQuery {
   key: String,
   /// The interceptor result held for this handle, if it was taken.
   held: Option<Bytes>,
+  /// The result schema `GetFlightInfo` last advertised for this handle.
+  advertised: Option<SchemaRef>,
 }
 
 /// Default most prepared statements one principal may hold open.
@@ -784,6 +807,11 @@ impl SqlEngine {
       interception: limits,
       ..StatementCacheLimits::default()
     });
+  }
+
+  /// Release the interceptor results held for the caller in `ctx`, after a write of its own.
+  pub(crate) fn release_held(&self, ctx: &InterceptContext) {
+    self.statements.release_held(&ctx.principal);
   }
 
   /// The limits on held interceptor results.
@@ -976,6 +1004,7 @@ impl SqlEngine {
       let schema = interception.schema();
       let total_records = interception.total_records();
       let handle = self.statements.insert(ctx, query, Some(interception))?;
+      self.statements.advertise(&handle, schema.clone());
       info!(
         statement_kind,
         statement_fingerprint,
@@ -996,6 +1025,7 @@ impl SqlEngine {
 
     // The handle names the query held here; it never carries the SQL.
     let handle = self.statements.insert(ctx, query, None)?;
+    self.statements.advertise(&handle, schema.clone());
 
     // Total records is unknown until execution (-1 per Flight SQL spec)
     info!(
@@ -1059,6 +1089,7 @@ impl SqlEngine {
       .statements
       .get(&ticket.statement_handle, ctx)
       .ok_or_else(|| SqlError::StatementNotFound("unknown or expired handle".to_string()))?;
+    let advertised = self.statements.advertised(&ticket.statement_handle);
 
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(&query);
@@ -1078,6 +1109,7 @@ impl SqlEngine {
     };
     if let Some(interception) = interception {
       let schema = interception.schema();
+      check_advertised(advertised.as_ref(), &schema)?;
       let stream = opened(interception.into_stream()?).await?;
       info!(
         statement_kind,
@@ -1092,6 +1124,7 @@ impl SqlEngine {
     let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
+    check_advertised(advertised.as_ref(), &schema)?;
 
     // Get a streaming result instead of collecting all batches
     let stream = opened(df.execute_stream().await.map_err(sql_error)?).await?;
@@ -1157,12 +1190,14 @@ impl SqlEngine {
         duration_ms = started.elapsed().as_millis(),
         "update_intercepted"
       );
+      self.release_held(ctx);
       return Ok(UpdateResult { record_count });
     }
 
     // The statement reads and writes through the caller's store.
     let store = store_for_caller(&self.store, ctx).await?;
     let (path, record_count) = self.parse_and_execute_update_async(&store, query).await?;
+    self.release_held(ctx);
 
     info!(
       statement_kind,
@@ -2086,12 +2121,30 @@ impl SqlEngine {
     } = params::number_placeholders(&request.query)?;
     let query = &query;
 
-    let query_lower = query.trim().to_lowercase();
-    let is_query = query_lower.starts_with("select");
+    let update = parsed_update(query)?;
+    let is_query = update.is_none();
 
     // Validate the query and determine schema. A registered interceptor sees
     // the query first, as the creating caller, and may refuse or claim it.
-    let (dataset_schema, parameter_schema) = if is_query {
+    let (dataset_schema, parameter_schema) = if let Some(update) = &update {
+      let store = store_for_caller(&self.store, ctx).await?;
+      // A write to a table needs the table, in the caller's store.
+      if let Some(name) = written_table(update)? {
+        let path = self.named_table_path(&store, &name).await?;
+        store
+          .get_schema(&path)
+          .await
+          .map_err(|e| table_error(e, path.to_string()))?;
+      }
+
+      // Statements DataFusion cannot plan (an upsert) keep untyped parameters.
+      let plan = match self.statement_context(&store).await {
+        Ok(session) => session.state().create_logical_plan(query).await.ok(),
+        Err(_) => None,
+      };
+      let param_schema = params::parameter_schema(plan.as_ref(), parameter_count);
+      (None, Some(param_schema))
+    } else {
       let (schema, plan) = match self.intercept_query(ctx, query).await? {
         Some(interception) => {
           // The interceptor answers the query; DataFusion only types its
@@ -2111,30 +2164,6 @@ impl SqlEngine {
       let param_schema =
         params::parameter_schema(plan.as_ref().map(|df| df.logical_plan()), parameter_count);
       (Some(schema), Some(param_schema))
-    } else if query_lower.starts_with("insert")
-      || query_lower.starts_with("update")
-      || query_lower.starts_with("delete")
-    {
-      // For DML statements, validate the table exists in the caller's store
-      let name = self.parse_dml_table_name(query)?;
-      let store = store_for_caller(&self.store, ctx).await?;
-      let path = self.named_table_path(&store, &name).await?;
-      store
-        .get_schema(&path)
-        .await
-        .map_err(|e| table_error(e, path.to_string()))?;
-
-      // Statements DataFusion cannot plan (an upsert) keep untyped parameters.
-      let plan = match self.statement_context(&store).await {
-        Ok(session) => session.state().create_logical_plan(query).await.ok(),
-        Err(_) => None,
-      };
-      let param_schema = params::parameter_schema(plan.as_ref(), parameter_count);
-      (None, Some(param_schema))
-    } else {
-      return Err(SqlError::SyntaxError(
-        "only SELECT, INSERT, UPDATE, DELETE statements are supported".to_string(),
-      ));
     };
 
     let handle = generate_handle(PREPARED_STATEMENT_PREFIX);
@@ -2147,6 +2176,7 @@ impl SqlEngine {
       bindings: Bindings::default(),
       owner: ctx.principal.clone(),
       held: HashMap::new(),
+      advertised: HashMap::new(),
       last_used: now,
     };
 
@@ -2288,7 +2318,10 @@ impl SqlEngine {
         handle: binding.clone(),
         rows,
       }));
-      let dropped = dropped.and_then(|dropped| stmt.held.remove(&dropped));
+      let dropped = dropped.and_then(|dropped| {
+        stmt.advertised.remove(&dropped);
+        stmt.held.remove(&dropped)
+      });
       Ok((binding, dropped))
     })?;
     if let Some(dropped) = dropped {
@@ -2348,6 +2381,7 @@ impl SqlEngine {
         .insert(ctx, &prepared.key, Some(interception))
         .ok();
       let replaced = self.with_prepared_statement(&handle, ctx, |stmt| {
+        stmt.advertised.insert(handle.clone(), schema.clone());
         Ok(match held {
           Some(held) => stmt.held.insert(handle.clone(), held),
           None => stmt.held.remove(&handle),
@@ -2376,6 +2410,10 @@ impl SqlEngine {
       df.clone().into_optimized_plan().map_err(binding_error)?;
     }
     let schema = df.schema().inner().clone();
+    self.with_prepared_statement(&handle, ctx, |stmt| {
+      stmt.advertised.insert(handle.clone(), schema.clone());
+      Ok(())
+    })?;
 
     info!(
         handle = %String::from_utf8_lossy(&handle),
@@ -2438,7 +2476,8 @@ impl SqlEngine {
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_stream_requested");
 
-    let prepared = self.prepared_query(handle, ctx, true)?;
+    let mut prepared = self.prepared_query(handle, ctx, true)?;
+    let advertised = prepared.advertised.take();
 
     // Stream the result the interceptor produced for this caller at
     // GetFlightInfo, if it is still held and was produced from this binding.
@@ -2457,6 +2496,7 @@ impl SqlEngine {
     };
     if let Some(interception) = interception {
       let schema = interception.schema();
+      check_advertised(advertised.as_ref(), &schema)?;
       let stream = opened(interception.into_stream()?).await?;
       info!(
           handle = %String::from_utf8_lossy(handle),
@@ -2470,6 +2510,7 @@ impl SqlEngine {
       .await?;
 
     let schema = df.schema().inner().clone();
+    check_advertised(advertised.as_ref(), &schema)?;
 
     // Get a streaming result instead of collecting all batches
     let stream = opened(df.execute_stream().await.map_err(sql_error)?).await?;
@@ -2569,6 +2610,7 @@ impl SqlEngine {
           .await?
       {
         record_count += count;
+        self.release_held(ctx);
         continue;
       }
       if caller_store.is_none() {
@@ -2579,6 +2621,7 @@ impl SqlEngine {
       };
       let (_, count) = self.execute_update(store, &query, row).await?;
       record_count += count;
+      self.release_held(ctx);
     }
 
     info!(
@@ -2644,7 +2687,7 @@ impl SqlEngine {
     ctx: &InterceptContext,
     take_held: bool,
   ) -> SqlResult<PreparedQuery> {
-    let (query, parameter_count, binding, held) =
+    let (query, parameter_count, binding, held, advertised) =
       self.with_prepared_statement(handle, ctx, |stmt| {
         if !stmt.is_query {
           return Err(SqlError::InvalidCommand(
@@ -2657,7 +2700,14 @@ impl SqlEngine {
         } else {
           None
         };
-        Ok((stmt.query.clone(), stmt.parameter_count, binding, held))
+        let advertised = stmt.advertised.get(handle).cloned();
+        Ok((
+          stmt.query.clone(),
+          stmt.parameter_count,
+          binding,
+          held,
+          advertised,
+        ))
       })?;
     let (params, key) = match binding {
       Some(binding) => (
@@ -2674,36 +2724,68 @@ impl SqlEngine {
       params,
       key,
       held,
+      advertised,
     })
   }
+}
 
-  /// The table a single INSERT, UPDATE or DELETE writes to, taken from the
-  /// parsed statement.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`SqlError::SyntaxError`] when `query` does not parse, is not one
-  /// such statement, or writes to something other than a named table.
-  fn parse_dml_table_name(&self, query: &str) -> SqlResult<ObjectName> {
-    let mut statements = SqlParser::parse_sql(&GenericDialect {}, query)
-      .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
-    let relation = match (statements.pop(), statements.is_empty()) {
-      (Some(SqlStatement::Insert(insert)), true) => match insert.table {
-        TableObject::TableName(name) => Some(name),
-        _ => None,
-      },
-      (Some(SqlStatement::Update(update)), true) => factor_table_name(update.table.relation),
-      (Some(SqlStatement::Delete(delete)), true) => match delete.from {
-        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables
-          .into_iter()
-          .next()
-          .and_then(|table| factor_table_name(table.relation)),
-      },
+/// The statement `query` is when it belongs to the update path, or `None` for one to plan as a
+/// query: a query, or text only DataFusion or an interceptor reads, such as `EXPLAIN`.
+///
+/// # Errors
+///
+/// Returns [`SqlError::SyntaxError`] when `query` is not exactly one statement.
+fn parsed_update(query: &str) -> SqlResult<Option<SqlStatement>> {
+  let Ok(mut statements) = SqlParser::parse_sql(&GenericDialect {}, query) else {
+    return Ok(None);
+  };
+  let statement = statements.pop();
+  if statement.is_none() || !statements.is_empty() {
+    return Err(SqlError::SyntaxError("expected one statement".to_string()));
+  }
+  Ok(statement.filter(|statement| {
+    matches!(
+      statement,
+      SqlStatement::Insert { .. }
+        | SqlStatement::Update { .. }
+        | SqlStatement::Delete { .. }
+        | SqlStatement::Merge { .. }
+        | SqlStatement::Truncate { .. }
+        | SqlStatement::CreateTable { .. }
+        | SqlStatement::CreateView { .. }
+        | SqlStatement::CreateSchema { .. }
+        | SqlStatement::AlterTable { .. }
+        | SqlStatement::Drop { .. }
+    )
+  }))
+}
+
+/// The table an INSERT, UPDATE, DELETE or MERGE writes to; `None` for any other statement.
+///
+/// # Errors
+///
+/// Returns [`SqlError::SyntaxError`] when such a statement writes to something other than a named
+/// table.
+fn written_table(statement: &SqlStatement) -> SqlResult<Option<ObjectName>> {
+  let name = match statement {
+    SqlStatement::Insert(insert) => match &insert.table {
+      TableObject::TableName(name) => Some(name.clone()),
       _ => None,
-    };
-    relation.ok_or_else(|| {
-      SqlError::SyntaxError("expected one INSERT, UPDATE or DELETE on a table".to_string())
-    })
+    },
+    SqlStatement::Update(update) => factor_table_name(update.table.relation.clone()),
+    SqlStatement::Delete(delete) => {
+      let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) = &delete.from;
+      let table = tables.first();
+      table.and_then(|table| factor_table_name(table.relation.clone()))
+    }
+    SqlStatement::Merge(merge) => factor_table_name(merge.table.clone()),
+    _ => return Ok(None),
+  };
+  match name {
+    Some(name) => Ok(Some(name)),
+    None => Err(SqlError::SyntaxError(
+      "expected an INSERT, UPDATE, DELETE or MERGE on a table".to_string(),
+    )),
   }
 }
 
@@ -2903,8 +2985,9 @@ mod tests {
         panic!("forged ticket planned: {sql}");
       }
 
-      // A prepared INSERT is legitimate: it runs through the update path, not as a query.
-      if !sql.starts_with("INSERT") {
+      // A prepared INSERT or CREATE VIEW is legitimate: it runs through the update path, not as a
+      // query.
+      if !sql.starts_with("INSERT") && !sql.starts_with("CREATE VIEW") {
         let request = ActionCreatePreparedStatementRequest {
           query: sql.clone(),
           transaction_id: None,
@@ -6037,6 +6120,123 @@ mod tests {
     assert!(result.parameter_schema.is_some());
   }
 
+  async fn try_prepare(
+    engine: &SqlEngine,
+    query: &str,
+  ) -> SqlResult<CreatePreparedStatementResult> {
+    let request = ActionCreatePreparedStatementRequest {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    engine.create_prepared_statement(&request).await
+  }
+
+  #[tokio::test]
+  async fn test_prepare_runs_every_kind_of_query() {
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+
+    let engine = create_test_engine().await;
+    for query in [
+      "WITH x AS (SELECT id FROM test.\"table\") SELECT id FROM x ORDER BY id",
+      "(SELECT 1 AS a)",
+      "VALUES (1), (2)",
+      "SHOW TABLES",
+      "EXPLAIN SELECT 1",
+      "-- report\nSELECT 1 AS a",
+      "/* report */ SELECT 1 AS a",
+      "  select 1 as a",
+    ] {
+      let prepared = try_prepare(&engine, query).await.unwrap();
+      assert!(prepared.dataset_schema.is_some(), "{query}");
+      let command = CommandPreparedStatementQuery {
+        prepared_statement_handle: prepared.handle.clone(),
+      };
+      engine
+        .execute_prepared_statement_query(&command)
+        .await
+        .unwrap();
+      let (_, rows) = engine
+        .get_prepared_statement_data(&prepared.handle)
+        .await
+        .unwrap();
+
+      let command = CommandStatementQuery {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let statement_handle = engine
+        .execute_statement_query(&command)
+        .await
+        .unwrap()
+        .handle;
+      let ticket = TicketStatementQuery { statement_handle };
+      let (_, expected) = engine.get_statement_query_data(&ticket).await.unwrap();
+
+      let text = |batches: &[Arc<RecordBatch>]| {
+        let batches: Vec<RecordBatch> = batches.iter().map(|b| b.as_ref().clone()).collect();
+        let table = pretty_format_batches(&batches).unwrap().to_string();
+        let mut lines: Vec<String> = table.lines().map(str::to_string).collect();
+        lines.sort();
+        lines
+      };
+      assert!(!rows.is_empty(), "{query}");
+      assert_eq!(text(&rows), text(&expected), "{query}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_prepare_runs_every_kind_of_update() {
+    let engine = create_test_engine().await;
+    let run = async |query: &str| {
+      let prepared = try_prepare(&engine, query).await.unwrap();
+      assert!(prepared.dataset_schema.is_none(), "{query}");
+      let command = CommandPreparedStatementUpdate {
+        prepared_statement_handle: prepared.handle,
+      };
+      let result = engine.execute_prepared_statement_update(&command).await;
+      result.unwrap().record_count
+    };
+
+    assert_eq!(
+      run("-- load\nINSERT INTO test.\"table\" VALUES (4, 40)").await,
+      1
+    );
+    run("CREATE TABLE \"Quoted\" AS SELECT 4 AS id, 44 AS value").await;
+    assert_eq!(
+      run("/* load */ INSERT INTO \"Quoted\" VALUES (5, 50)").await,
+      1
+    );
+    run(
+      "MERGE INTO test.\"table\" AS t USING \"Quoted\" AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET value = s.value \
+       WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)",
+    )
+    .await;
+
+    let expected = [(1, 10), (2, 20), (3, 30), (4, 44), (5, 50)];
+    assert_eq!(table_rows(&engine).await, expected);
+  }
+
+  #[tokio::test]
+  async fn test_prepare_reports_what_is_wrong_with_a_statement() {
+    let engine = create_test_engine().await;
+    for query in [
+      "INSERT INTO missing VALUES (1)",
+      "UPDATE missing SET id = 1",
+      "DELETE FROM missing",
+      "MERGE INTO missing AS t USING test.\"table\" AS s ON t.id = s.id WHEN MATCHED THEN DELETE",
+    ] {
+      let result = try_prepare(&engine, query).await;
+      assert!(
+        matches!(result, Err(SqlError::TableNotFound(_))),
+        "{query}: {result:?}"
+      );
+    }
+    let err = try_prepare(&engine, "GRANT nonsense").await.unwrap_err();
+    assert!(matches!(err, SqlError::SyntaxError(_)), "{err}");
+    assert!(!err.to_string().contains("are supported"), "{err}");
+  }
+
   #[tokio::test]
   async fn test_create_prepared_statement_table_not_found() {
     let engine = create_test_engine().await;
@@ -7019,6 +7219,35 @@ mod tests {
         .unwrap()
         .is_empty()
     );
+    assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
+  }
+
+  /// An interceptor acts at once, so an update the client may later roll back must never reach one.
+  #[tokio::test]
+  async fn test_update_in_a_transaction_never_reaches_the_interceptor() {
+    let interceptor = Arc::new(RecordingInterceptor::default());
+    let mut engine = create_test_engine().await;
+    engine.set_interceptor(interceptor.clone());
+    let query = "DELETE FROM test.\"table\" WHERE id = 1".to_string();
+
+    for id in ["unknown", "tx_00000000000000000000000000000000"] {
+      let transaction_id = Some(Bytes::from(id));
+      let cmd = CommandStatementUpdate {
+        query: query.clone(),
+        transaction_id: transaction_id.clone(),
+      };
+      let err = engine.execute_statement_update(&cmd).await.unwrap_err();
+      assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+
+      let request = ActionCreatePreparedStatementRequest {
+        query: query.clone(),
+        transaction_id,
+      };
+      let result = engine.create_prepared_statement(&request).await;
+      let err = result.unwrap_err();
+      assert!(matches!(err, SqlError::TransactionsUnsupported), "{err}");
+    }
+    assert!(interceptor.seen.lock().unwrap().is_empty());
     assert_eq!(table_rows(&engine).await, INITIAL_ROWS);
   }
 

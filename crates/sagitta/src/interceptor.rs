@@ -185,6 +185,20 @@ pub struct InterceptContext {
 ///
 /// A prepared statement reaches an interceptor with its placeholders numbered
 /// `$1`, `$2`, …; parameter values are never written into the SQL text.
+///
+/// # Snapshots
+///
+/// A ticket returns what the query returns when it is redeemed. Rows returned as
+/// [`QueryInterception::Batches`] at `GetFlightInfo` may be held for that
+/// caller's `DoGet`; they are dropped when a write of the same caller succeeds,
+/// and otherwise when they expire or make room, and the interceptor is then asked
+/// again. A result whose columns no longer match the schema `GetFlightInfo`
+/// advertised fails with `FAILED_PRECONDITION` instead of being sent.
+///
+/// # Transactions
+///
+/// The engine has no transactions: a statement that names one is refused before
+/// any interceptor sees it, so a claimed update may take effect at once.
 #[async_trait]
 pub trait StatementInterceptor: Send + Sync {
   /// Consulted before default update (DML/DDL) handling.

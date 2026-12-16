@@ -16,12 +16,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::Stream;
+use tonic::codec::CompressionEncoding;
 use tonic::codegen::http;
 use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::{info, warn};
 
-use crate::config::{Config, ServerConfig, TlsConfig};
+use crate::config::{Config, GrpcCompression, ServerConfig, TlsConfig};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::SharedInterceptor;
 use crate::observed::Observed;
@@ -385,7 +386,10 @@ impl Sagitta {
       .with_max_concurrent_authentications(config.server.max_concurrent_authentications)
       .with_demo_rpcs(config.enable_demo_rpcs);
 
-    service = service.with_ipc_limits(config.server.ipc_limits());
+    service = service
+      .with_ipc_limits(config.server.ipc_limits())
+      .with_canonical_types(config.server.canonical_types)
+      .with_ipc_compression(config.server.ipc_compression);
 
     let mut server = transport(&config.server);
     let max_connections = config.server.max_connections;
@@ -514,9 +518,16 @@ fn flight_service(
     0 => usize::MAX,
     limit => bytes(limit),
   };
-  let service = FlightServiceServer::new(service)
+  let mut service = FlightServiceServer::new(service)
     .max_decoding_message_size(bytes(server.max_decoding_message_size_bytes))
-    .max_encoding_message_size(encoding);
+    .max_encoding_message_size(encoding)
+    .accept_compressed(CompressionEncoding::Gzip)
+    .accept_compressed(CompressionEncoding::Zstd);
+  match server.grpc_compression {
+    GrpcCompression::None => {}
+    GrpcCompression::Gzip => service = service.send_compressed(CompressionEncoding::Gzip),
+    GrpcCompression::Zstd => service = service.send_compressed(CompressionEncoding::Zstd),
+  }
   Observed::new(Admitted::new(service, Admission::new(server)))
 }
 
@@ -690,6 +701,14 @@ fn transport(server: &ServerConfig) -> Server {
     .max_concurrent_streams(admission.max_concurrent_streams)
     .http2_max_pending_accept_reset_streams(admission.http2_max_pending_accept_reset_streams)
     .http2_max_local_error_reset_streams(admission.http2_max_local_error_reset_streams);
+  let window = |bytes: u32| (bytes > 0).then_some(bytes);
+  builder = builder
+    .initial_stream_window_size(window(server.http2_stream_window_bytes))
+    .initial_connection_window_size(window(server.http2_connection_window_bytes))
+    .http2_adaptive_window(Some(server.http2_adaptive_window));
+  if server.request_timeout_secs > 0 {
+    builder = builder.timeout(Duration::from_secs(server.request_timeout_secs));
+  }
   if server.http2_keepalive_interval_secs > 0 {
     builder = builder
       .http2_keepalive_interval(Some(Duration::from_secs(
@@ -1460,6 +1479,82 @@ mod tests {
     Ok(())
   }
 
+  /// A client that compresses, and accepts compressed answers, puts and gets the same rows
+  /// whatever the server compresses with.
+  #[tokio::test]
+  async fn test_a_compressing_client_puts_and_gets() {
+    use arrow_flight::decode::FlightRecordBatchStream;
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use futures::TryStreamExt;
+
+    let ids = Arc::new(arrow_array::Int64Array::from(vec![7; 4096]));
+    let batch = arrow_array::RecordBatch::try_from_iter([("id", ids as _)]).unwrap();
+    let path = arrow_flight::FlightDescriptor::new_path(vec!["zipped".to_string()]);
+    for compression in [
+      GrpcCompression::None,
+      GrpcCompression::Gzip,
+      GrpcCompression::Zstd,
+    ] {
+      let server = ServerConfig {
+        grpc_compression: compression,
+        ..ServerConfig::default()
+      };
+      let (client, token) = serve_authorized(&server).await;
+      let mut client = client
+        .send_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Zstd);
+      let bearer: tonic::metadata::MetadataValue<_> = format!("Bearer {token}").parse().unwrap();
+
+      let data: Vec<_> = FlightDataEncoderBuilder::new()
+        .with_flight_descriptor(Some(path.clone()))
+        .build(futures::stream::iter([Ok(batch.clone())]))
+        .try_collect()
+        .await
+        .unwrap();
+      let mut put = tonic::Request::new(futures::stream::iter(data));
+      put.metadata_mut().insert("authorization", bearer.clone());
+      let mut stored = client.do_put(put).await.unwrap().into_inner();
+      while stored.message().await.unwrap().is_some() {}
+
+      let mut info = tonic::Request::new(path.clone());
+      info.metadata_mut().insert("authorization", bearer.clone());
+      let info = client.get_flight_info(info).await.unwrap().into_inner();
+      let mut get = tonic::Request::new(info.endpoint[0].ticket.clone().unwrap());
+      get.metadata_mut().insert("authorization", bearer);
+      let response = client.do_get(get).await.unwrap();
+      let encoding = response.metadata().get("grpc-encoding");
+      let encoding = encoding.map(|e| e.to_str().unwrap().to_string());
+      let expected = match compression {
+        GrpcCompression::None => None,
+        GrpcCompression::Gzip => Some("gzip"),
+        GrpcCompression::Zstd => Some("zstd"),
+      };
+      assert_eq!(encoding.as_deref(), expected);
+      let stream = response
+        .into_inner()
+        .map_err(|e| arrow_flight::error::FlightError::Tonic(Box::new(e)));
+      let read: Vec<_> = FlightRecordBatchStream::new_from_flight_data(stream)
+        .try_collect()
+        .await
+        .unwrap();
+      assert_eq!(read, std::slice::from_ref(&batch));
+    }
+  }
+
+  /// A call still in its handler at the request timeout fails, and one that returned does not.
+  #[tokio::test]
+  async fn test_a_call_over_the_request_timeout_is_cancelled() {
+    let server = ServerConfig {
+      request_timeout_secs: 1,
+      ..ServerConfig::default()
+    };
+    let (mut client, token) = serve_held(&server, HeldAction::new()).await;
+    let held = tokio::time::timeout(Duration::from_secs(10), call_held(client.clone(), token));
+    assert_eq!(held.await.unwrap(), tonic::Code::Cancelled);
+    healthcheck(&mut client).await;
+  }
+
   /// A DoPut message over tonic's default 4 MiB limit is accepted under a raised decoding limit.
   #[tokio::test]
   async fn test_message_under_a_raised_decoding_limit_is_accepted() {
@@ -1784,6 +1879,110 @@ mod tests {
     let reloaded = eventually(async || accepts(&pki).await.then_some(())).await;
     assert!(reloaded.is_some(), "the CA bundle was never trusted");
     assert!(accepts(&other).await);
+  }
+
+  /// mTLS lets in clients its CA signed and goes on doing so after each refusal. A client with no
+  /// certificate is let in only when certificates are optional, and one from another CA never is.
+  #[tokio::test]
+  async fn test_mtls_refuses_a_foreign_client_and_keeps_serving() {
+    let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pki, other) = (write_pki(dir.path()), write_pki(other_dir.path()));
+    for optional in [false, true] {
+      let mut tls =
+        crate::TlsConfig::new(&pki.cert_path, &pki.key_path).with_client_ca(&pki.ca_path);
+      tls.client_auth_optional = optional;
+      let addr = serve_config(Config::default().with_tls(tls)).await;
+      let accepts = async |identity| accepts_client(addr, &pki.ca_pem, identity).await;
+
+      assert!(accepts(Some(pki.client_identity("c"))).await);
+      assert!(!accepts(Some(other.client_identity("c"))).await);
+      assert!(accepts(Some(pki.client_identity("c"))).await);
+      assert_eq!(accepts(None).await, optional);
+      assert!(accepts(Some(pki.client_identity("c"))).await);
+    }
+  }
+
+  /// A key that does not match the new certificate leaves the old one served until it is fixed.
+  #[tokio::test]
+  async fn test_a_mismatched_rewrite_is_not_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (cert_path, key_path) = (path("tls.crt"), path("tls.key"));
+    write_self_signed(&cert_path, &key_path, "first");
+    let mut tls = crate::TlsConfig::new(
+      cert_path.display().to_string(),
+      key_path.display().to_string(),
+    );
+    tls.cert_reload_interval_secs = 1;
+    let addr = serve_config(Config::default().with_tls(tls)).await;
+    let first_pem = path("first.crt");
+    std::fs::copy(&cert_path, &first_pem).unwrap();
+    let first = presented_cert(addr, &first_pem, "first").await;
+
+    // The certificate alone is replaced, so it no longer matches the key on disk.
+    write_self_signed(&path("second.crt"), &path("second.key"), "second");
+    std::fs::copy(path("second.crt"), &cert_path).unwrap();
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    assert_eq!(presented_cert(addr, &first_pem, "first").await, first);
+
+    std::fs::copy(path("second.key"), &key_path).unwrap();
+    let served = eventually(async || {
+      try_presented_cert(addr, &cert_path, "second")
+        .await
+        .ok()
+        .filter(|leaf| *leaf != first)
+    })
+    .await;
+    assert!(served.is_some(), "the fixed certificate was never served");
+  }
+
+  /// With one connection allowed, a second gets nothing while the first is open, whether the
+  /// listener holds it (plaintext) or drops it (TLS), and one is served once the first closes.
+  #[tokio::test]
+  async fn test_a_closed_connection_gives_its_slot_back() {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pki = write_pki(dir.path());
+    for tls in [false, true] {
+      let mut config = Config::default();
+      config.server.max_connections = 1;
+      if tls {
+        config = config.with_tls(crate::TlsConfig::new(&pki.cert_path, &pki.key_path));
+      }
+      let addr = serve_config(config).await;
+      let scheme = if tls { "https" } else { "http" };
+      let mut endpoint = Endpoint::from_shared(format!("{scheme}://{addr}"))
+        .unwrap()
+        .timeout(Duration::from_millis(500));
+      if tls {
+        let trust = ClientTlsConfig::new()
+          .domain_name("localhost")
+          .ca_certificate(Certificate::from_pem(&pki.ca_pem));
+        endpoint = endpoint.tls_config(trust).unwrap();
+      }
+      // A client whose health check was answered, which keeps its connection open.
+      let connect = async || {
+        let connected = tokio::time::timeout(Duration::from_secs(2), endpoint.connect()).await;
+        let channel = connected.ok()?.ok()?;
+        let mut client = arrow_flight::flight_service_client::FlightServiceClient::new(channel);
+        let action = arrow_flight::Action {
+          r#type: "healthcheck".to_string(),
+          body: bytes::Bytes::new(),
+        };
+        client.do_action(action).await.ok()?;
+        Some(client)
+      };
+
+      let first = connect().await;
+      assert!(first.is_some(), "tls {tls}: the first connection");
+      assert!(connect().await.is_none(), "tls {tls}: over the limit");
+      drop(first);
+      assert!(
+        eventually(connect).await.is_some(),
+        "tls {tls}: the slot was never given back"
+      );
+    }
   }
 
   /// A CA plus a server identity for `localhost` and a client identity it signed.

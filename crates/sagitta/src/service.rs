@@ -28,6 +28,7 @@ use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, trace, warn};
 
+use crate::config::IpcCompression;
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
@@ -263,6 +264,8 @@ pub struct SagittaService {
   custom_actions: Vec<Arc<dyn CustomAction>>,
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
   demo_rpcs: bool,
+  canonical_types: bool,
+  ipc_compression: IpcCompression,
   ipc_limits: IpcLimits,
   anonymous_handshake: bool,
   auth_permits: Arc<tokio::sync::Semaphore>,
@@ -440,6 +443,8 @@ impl SagittaServiceBuilder {
       custom_actions: self.custom_actions,
       exchange_handlers: self.exchange_handlers,
       demo_rpcs: false,
+      canonical_types: true,
+      ipc_compression: IpcCompression::None,
       ipc_limits: IpcLimits::default(),
       anonymous_handshake: false,
       auth_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -513,6 +518,48 @@ impl SagittaService {
   pub fn with_demo_rpcs(mut self, enabled: bool) -> Self {
     self.demo_rpcs = enabled;
     self
+  }
+
+  /// Whether results send each string, binary or list view column as the plain type it views, for
+  /// clients that cannot decode view types. On by default. Returns `self` for chaining.
+  #[must_use]
+  pub fn with_canonical_types(mut self, enabled: bool) -> Self {
+    self.canonical_types = enabled;
+    self
+  }
+
+  /// How DoGet compresses the column buffers of each record batch. Off by default. Returns `self`
+  /// for chaining.
+  #[must_use]
+  pub fn with_ipc_compression(mut self, compression: IpcCompression) -> Self {
+    self.ipc_compression = compression;
+    self
+  }
+
+  /// The encoder every DoGet result goes through, for batches of `schema`.
+  #[allow(clippy::result_large_err)]
+  fn result_encoder(
+    &self,
+    schema: arrow_schema::SchemaRef,
+  ) -> Result<FlightDataEncoderBuilder, Status> {
+    let codec = match self.ipc_compression {
+      IpcCompression::None => None,
+      IpcCompression::Lz4 => Some(arrow_ipc::CompressionType::LZ4_FRAME),
+      IpcCompression::Zstd => Some(arrow_ipc::CompressionType::ZSTD),
+    };
+    let options = IpcWriteOptions::default()
+      .try_with_compression(codec)
+      .map_err(crate::error::internal_status)?;
+    Ok(
+      FlightDataEncoderBuilder::new()
+        .with_options(options)
+        .with_schema(schema),
+    )
+  }
+
+  /// `schema` as `DoGet` streams it, which is how every call advertises it.
+  fn wire_schema(&self, schema: &arrow_schema::SchemaRef) -> arrow_schema::SchemaRef {
+    crate::wire::wire_schema(schema, self.canonical_types)
   }
 
   /// The engine, to configure it before the service serves.
@@ -889,7 +936,7 @@ impl SagittaService {
     let endpoint = FlightEndpoint::new().with_ticket(ticket);
 
     let info = FlightInfo::new()
-      .try_with_schema(&stored.schema)
+      .try_with_schema(&self.wire_schema(&stored.schema))
       .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
       .with_descriptor(descriptor)
       .with_endpoint(endpoint)
@@ -1369,7 +1416,7 @@ impl SagittaService {
       // DoGet runs the command again from the ticket, so it keeps every filter.
       let ticket = ticket(TicketKind::MetadataCmd(cmd.clone()));
       let info = FlightInfo::new()
-        .try_with_schema(&schema)
+        .try_with_schema(&self.wire_schema(&schema))
         .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
         .with_descriptor(FlightDescriptor::new_cmd(cmd))
         .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
@@ -1397,7 +1444,7 @@ impl SagittaService {
         let endpoint = FlightEndpoint::new().with_ticket(ticket);
 
         let info = FlightInfo::new()
-          .try_with_schema(&result.schema)
+          .try_with_schema(&self.wire_schema(&result.schema))
           .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
           .with_descriptor(response_descriptor)
           .with_endpoint(endpoint)
@@ -1428,7 +1475,7 @@ impl SagittaService {
         let endpoint = FlightEndpoint::new().with_ticket(ticket);
 
         let info = FlightInfo::new()
-          .try_with_schema(&result.schema)
+          .try_with_schema(&self.wire_schema(&result.schema))
           .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
           .with_descriptor(response_descriptor)
           .with_endpoint(endpoint)
@@ -1589,9 +1636,19 @@ impl SagittaService {
 
     info!("streaming data");
 
-    // Encode as FlightData with the schema first
-    let flight_stream = FlightDataEncoderBuilder::new()
-      .with_schema(schema)
+    // Encode as FlightData with the schema first. Every batch is put in that schema here, so the
+    // encoder never has to make one fit.
+    let schema = self.wire_schema(&schema);
+    let wire = schema.clone();
+    let stream = stream.and_then(move |batch| {
+      let conformed = crate::wire::conform_to_wire(&batch, &wire).map_err(|reason| {
+        let status = crate::error::internal_status(format!("batch does not fit: {reason}"));
+        FlightError::Tonic(Box::new(status))
+      });
+      std::future::ready(conformed)
+    });
+    let flight_stream = self
+      .result_encoder(schema)?
       .build(stream)
       .map_err(status_from_flight_error);
 
@@ -1795,6 +1852,7 @@ impl FlightServiceTrait for SagittaService {
     // Look up schema in the caller's store
     let store = self.caller_store(&Self::intercept_context(&user)).await?;
     let schema = store.get_schema(&path).await.map_err(Status::from)?;
+    let schema = self.wire_schema(&schema);
 
     // Convert to IPC format
     let options = IpcWriteOptions::default();
@@ -1834,6 +1892,7 @@ impl FlightServiceTrait for SagittaService {
     let ctx = Self::intercept_context(&user);
     let stream = request.into_inner();
     let result = self.do_put_inner(stream, &ctx).await?;
+    self.sql_engine.release_held(&ctx);
     let stream = futures::stream::once(async { Ok(result) });
     Ok(Response::new(Box::pin(stream)))
   }
@@ -1943,10 +2002,11 @@ impl FlightServiceTrait for SagittaService {
           })?;
 
         // Create the prepared statement
-        let result = self
+        let mut result = self
           .sql_engine
           .create_prepared_statement_with_context(&request, &ctx)
           .await?;
+        result.dataset_schema = result.dataset_schema.map(|s| self.wire_schema(&s));
 
         // Encode the response
         let response = create_prepared_statement_result(&result)?;
@@ -8838,6 +8898,410 @@ mod tests {
     let (code, message) = refusal(result);
     assert_eq!(code, tonic::Code::Internal);
     assert!(!message.contains("broken"), "{message}");
+  }
+
+  /// The schema `message` carries, as GetFlightInfo, GetSchema and prepared statements send it.
+  fn ipc_schema(message: &bytes::Bytes) -> arrow_schema::Schema {
+    arrow_ipc::convert::try_schema_from_ipc_buffer(message).unwrap()
+  }
+
+  /// The schema and batches DoGet streams for `ticket`.
+  async fn do_get_decoded(
+    service: &SagittaService,
+    ticket: Ticket,
+    token: &crate::AuthToken,
+  ) -> Result<(arrow_schema::SchemaRef, Vec<arrow_array::RecordBatch>), Status> {
+    let stream = service
+      .do_get(token_request(ticket, token))
+      .await?
+      .into_inner()
+      .map_err(|e| FlightError::Tonic(Box::new(e)));
+    let mut decoder = FlightRecordBatchStream::new_from_flight_data(stream);
+    let mut batches = Vec::new();
+    while let Some(batch) = decoder.try_next().await.map_err(status_from_flight_error)? {
+      batches.push(batch);
+    }
+    Ok((decoder.schema().unwrap().clone(), batches))
+  }
+
+  async fn flight_info(
+    service: &SagittaService,
+    descriptor: FlightDescriptor,
+    token: &crate::AuthToken,
+  ) -> FlightInfo {
+    let info = service.get_flight_info(token_request(descriptor, token));
+    info.await.unwrap().into_inner()
+  }
+
+  fn statement(query: &str) -> FlightDescriptor {
+    cmd_descriptor(arrow_flight::sql::CommandStatementQuery {
+      query: query.to_string(),
+      transaction_id: None,
+    })
+  }
+
+  /// A dataset whose columns the wire changes, at the top level and nested, beside some it keeps.
+  fn rich_batch() -> arrow_array::RecordBatch {
+    use arrow_array::builder::{Int64Builder, MapBuilder, StringBuilder};
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+      ArrayRef, Decimal128Array, DictionaryArray, LargeStringArray, ListArray, StringViewArray,
+      StructArray, TimestampMicrosecondArray,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::arrow::buffer::OffsetBuffer;
+
+    let dictionary: DictionaryArray<Int32Type> = vec!["eu", "us"].into_iter().collect();
+    let dictionary: ArrayRef = Arc::new(dictionary);
+    let item = Arc::new(Field::new("item", dictionary.data_type().clone(), true));
+    let list = ListArray::new(
+      item.clone(),
+      OffsetBuffer::from_lengths([1, 1]),
+      dictionary.clone(),
+      None,
+    );
+    let fields = vec![item];
+    let nested = StructArray::new(fields.into(), vec![dictionary.clone()], None);
+    let decimal = Decimal128Array::from(vec![1, 2])
+      .with_precision_and_scale(10, 2)
+      .unwrap();
+    let zoned = TimestampMicrosecondArray::from(vec![1, 2]).with_timezone("+12:00");
+    let mut map = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    for count in [1, 2] {
+      map.keys().append_value("sold");
+      map.values().append_value(count);
+      map.append(true).unwrap();
+    }
+    let columns: Vec<(&str, ArrayRef)> = vec![
+      ("region", dictionary),
+      ("regions", Arc::new(list)),
+      ("nested", Arc::new(nested)),
+      ("price", Arc::new(decimal)),
+      ("at", Arc::new(zoned)),
+      ("large", Arc::new(LargeStringArray::from(vec!["a", "b"]))),
+      ("seen", Arc::new(StringViewArray::from(vec!["a", "b"]))),
+      ("counts", Arc::new(map.finish())),
+    ];
+    let field = |(name, column): &(&str, ArrayRef)| {
+      let metadata = std::collections::HashMap::from([("unit".to_string(), name.to_string())]);
+      Field::new(*name, column.data_type().clone(), true).with_metadata(metadata)
+    };
+    let schema: Vec<Field> = columns.iter().map(field).collect();
+    assert!(matches!(schema[0].data_type(), DataType::Dictionary(..)));
+    let columns = columns.into_iter().map(|(_, column)| column).collect();
+    arrow_array::RecordBatch::try_new(Arc::new(Schema::new(schema)), columns).unwrap()
+  }
+
+  /// Every call that advertises a schema advertises the one DoGet streams.
+  #[tokio::test]
+  async fn test_advertised_schemas_are_the_ones_streamed() {
+    use arrow_flight::sql::{
+      ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult,
+      CommandPreparedStatementQuery,
+    };
+    use arrow_schema::DataType;
+
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let batch = rich_batch();
+    let path = DataPath::new(vec!["rich".to_string()]);
+    store
+      .put(path, batch.schema(), vec![batch.clone()])
+      .await
+      .unwrap();
+    let (service, _, token) = service_with_auth(store).await;
+
+    let dataset = || FlightDescriptor::new_path(vec!["rich".to_string()]);
+    let query = "SELECT * FROM rich";
+    let body = run_action(
+      &service,
+      "CreatePreparedStatement",
+      ActionCreatePreparedStatementRequest {
+        query: query.to_string(),
+        transaction_id: None,
+      },
+      &token,
+    )
+    .await
+    .unwrap();
+    let prepared: ActionCreatePreparedStatementResult = unpack(body);
+    let prepared_query = cmd_descriptor(CommandPreparedStatementQuery {
+      prepared_statement_handle: prepared.prepared_statement_handle.clone(),
+    });
+    for descriptor in [dataset(), statement(query), prepared_query] {
+      let info = flight_info(&service, descriptor, &token).await;
+      let ticket = info.endpoint[0].ticket.clone().unwrap();
+      let (streamed, batches) = do_get_decoded(&service, ticket, &token).await.unwrap();
+      assert_eq!(ipc_schema(&info.schema), *streamed);
+      assert_eq!(ipc_schema(&prepared.dataset_schema), *streamed);
+      assert_eq!(batches[0].num_rows(), 2);
+      let regions = batches[0].column(0).as_any();
+      let regions = regions.downcast_ref::<arrow_array::StringArray>().unwrap();
+      assert_eq!(regions.value(1), "us");
+      for field in streamed.fields() {
+        let text = format!("{:?}", field.data_type());
+        assert!(
+          !text.contains("Dictionary") && !text.contains("View"),
+          "{field}"
+        );
+      }
+      assert_eq!(*streamed.field(3).data_type(), DataType::Decimal128(10, 2));
+      assert_eq!(streamed.field(3).metadata()["unit"], "price");
+    }
+    let schema = service
+      .get_schema(token_request(dataset(), &token))
+      .await
+      .unwrap()
+      .into_inner();
+    let info = flight_info(&service, dataset(), &token).await;
+    assert_eq!(ipc_schema(&schema.schema), ipc_schema(&info.schema));
+  }
+
+  #[tokio::test]
+  async fn test_ipc_compression_shrinks_do_get_and_loses_nothing() {
+    let store = Arc::new(crate::MemoryStore::new());
+    let ids = Arc::new(arrow_array::Int64Array::from(vec![7; 4096]));
+    let batch = arrow_array::RecordBatch::try_from_iter([("id", ids as _)]).unwrap();
+    let path = DataPath::from(vec!["t"]);
+    let batches = vec![batch.clone()];
+    crate::Store::put(store.as_ref(), path, batch.schema(), batches)
+      .await
+      .unwrap();
+    let (mut service, _, token) = service_with_auth(store).await;
+    let mut plain = 0;
+    for compression in [
+      IpcCompression::None,
+      IpcCompression::Lz4,
+      IpcCompression::Zstd,
+    ] {
+      service = service.with_ipc_compression(compression);
+      let stream = service.do_get(token_request(path_ticket(&["t"]), &token));
+      let stream = stream.await.unwrap().into_inner();
+      let messages: Vec<FlightData> = stream.try_collect().await.unwrap();
+      let bytes: usize = messages.iter().map(|m| m.data_body.len()).sum();
+      if compression == IpcCompression::None {
+        plain = bytes;
+      } else {
+        assert!(bytes * 4 < plain, "{compression:?}: {bytes} of {plain}");
+      }
+      let (_, read) = do_get_decoded(&service, path_ticket(&["t"]), &token)
+        .await
+        .unwrap();
+      assert_eq!(read, std::slice::from_ref(&batch), "{compression:?}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_view_types_reach_the_wire_only_when_asked() {
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+    let queries = [
+      "SELECT CAST(1 AS VARCHAR) AS d",
+      "SELECT arrow_cast('x', 'Utf8View') AS d",
+      "SELECT arrow_cast('x', 'BinaryView') AS d",
+    ];
+    let mut service = service;
+    for canonical in [true, false] {
+      service = service.with_canonical_types(canonical);
+      for query in queries {
+        let info = flight_info(&service, statement(query), &token).await;
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let (streamed, batches) = do_get_decoded(&service, ticket, &token).await.unwrap();
+        assert_eq!(ipc_schema(&info.schema), *streamed);
+        assert_eq!(batches[0].num_rows(), 1);
+        let view = format!("{:?}", streamed.field(0).data_type()).contains("View");
+        if canonical {
+          assert!(!view, "{query}");
+        } else if query.contains("arrow_cast") {
+          assert!(view, "{query}");
+        }
+      }
+    }
+  }
+
+  /// A store batch that does not fit the dataset's schema is matched by name or ends the stream:
+  /// its values are never relabelled, nor turned into nulls.
+  #[tokio::test]
+  async fn test_path_stream_never_relabels_columns() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let declared = Arc::new(Schema::new(vec![
+      Field::new("id", DataType::Int64, true),
+      Field::new("name", DataType::Utf8, true),
+    ]));
+    let path = DataPath::new(vec!["t".to_string()]);
+    crate::Store::put(store.as_ref(), path, declared.clone(), vec![])
+      .await
+      .unwrap();
+    let (service, _, token) = service_with_auth(store.clone()).await;
+    let serve = |batch: RecordBatch| {
+      let declared = declared.clone();
+      store.stream_batches(move || {
+        Box::pin(RecordBatchStreamAdapter::new(
+          declared.clone(),
+          futures::stream::iter([Ok(batch.clone())]),
+        ))
+      });
+    };
+
+    let reordered = Schema::new(vec![
+      Field::new("name", DataType::Utf8, true),
+      Field::new("id", DataType::Int64, true),
+    ]);
+    serve(
+      RecordBatch::try_new(
+        Arc::new(reordered),
+        vec![
+          Arc::new(StringArray::from(vec!["b"])),
+          Arc::new(Int64Array::from(vec![123_456])),
+        ],
+      )
+      .unwrap(),
+    );
+    let (_, batches) = do_get_decoded(&service, path_ticket(&["t"]), &token)
+      .await
+      .unwrap();
+    let ids = batches[0].column(0).as_any().downcast_ref::<Int64Array>();
+    assert_eq!(ids.unwrap().value(0), 123_456);
+
+    let mistyped = Schema::new(vec![
+      Field::new("id", DataType::Utf8, true),
+      Field::new("name", DataType::Utf8, true),
+    ]);
+    let text = || Arc::new(StringArray::from(vec!["b"]));
+    serve(RecordBatch::try_new(Arc::new(mistyped), vec![text(), text()]).unwrap());
+    let refused = do_get_decoded(&service, path_ticket(&["t"]), &token).await;
+    assert_eq!(refusal(refused).0, tonic::Code::Internal);
+  }
+
+  /// Answers `SELECT` with the rows it holds and claims `DELETE`, which empties them, and `ALTER`,
+  /// which renames their column.
+  struct MutableTable {
+    rows: std::sync::Mutex<(String, i64)>,
+  }
+
+  #[async_trait::async_trait]
+  impl crate::StatementInterceptor for MutableTable {
+    async fn intercept_update(&self, sql: &str) -> crate::SqlResult<Option<i64>> {
+      let mut rows = self.rows.lock().unwrap();
+      if sql.starts_with("DELETE") {
+        return Ok(Some(std::mem::take(&mut rows.1)));
+      }
+      rows.0 = "renamed".to_string();
+      Ok(Some(0))
+    }
+
+    async fn intercept_query(&self, _: &str) -> crate::SqlResult<Option<crate::QueryInterception>> {
+      let (name, rows) = self.rows.lock().unwrap().clone();
+      let field = arrow_schema::Field::new(name, arrow_schema::DataType::Int64, false);
+      let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+      let ids = arrow_array::Int64Array::from_iter_values(0..rows);
+      let batch = arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(ids)]);
+      Ok(Some(crate::QueryInterception::Batches {
+        schema,
+        batches: vec![batch.unwrap()],
+      }))
+    }
+  }
+
+  async fn update(
+    service: &SagittaService,
+    query: &str,
+    token: &crate::AuthToken,
+  ) -> crate::SqlResult<()> {
+    let user = service.user_store.user_for_token(token).unwrap();
+    let cmd = arrow_flight::sql::CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let ctx = SagittaService::intercept_context(&user);
+    let engine = &service.sql_engine;
+    engine
+      .execute_statement_update_with_context(&cmd, &ctx)
+      .await
+      .map(|_| ())
+  }
+
+  /// A ticket reads the caller's own later write, whether or not its rows were held, and fails
+  /// when the columns it was promised are gone.
+  #[tokio::test]
+  async fn test_a_ticket_follows_the_callers_writes() {
+    for max_held in [128, 0] {
+      let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+      let (service, _, token) = service_with_auth(store).await;
+      let table = MutableTable {
+        rows: std::sync::Mutex::new(("id".to_string(), 3)),
+      };
+      let service = service
+        .with_interceptor(Arc::new(table))
+        .with_interception_limits(crate::InterceptionLimits {
+          max_held,
+          ..crate::InterceptionLimits::default()
+        });
+      let ticket = async || {
+        let info = flight_info(&service, statement("SELECT * FROM t"), &token).await;
+        info.endpoint[0].ticket.clone().unwrap()
+      };
+      let rows = |batches: &[arrow_array::RecordBatch]| -> usize {
+        batches.iter().map(arrow_array::RecordBatch::num_rows).sum()
+      };
+
+      let before = ticket().await;
+      let (_, batches) = do_get_decoded(&service, before, &token).await.unwrap();
+      assert_eq!(rows(&batches), 3);
+
+      let held = ticket().await;
+      update(&service, "DELETE FROM t", &token).await.unwrap();
+      let (_, batches) = do_get_decoded(&service, held, &token).await.unwrap();
+      assert_eq!(rows(&batches), 0, "max_held {max_held}");
+
+      let held = ticket().await;
+      update(
+        &service,
+        "ALTER TABLE t RENAME COLUMN id TO renamed",
+        &token,
+      )
+      .await
+      .unwrap();
+      let changed = do_get_decoded(&service, held, &token).await;
+      assert_eq!(refusal(changed).0, tonic::Code::FailedPrecondition);
+    }
+  }
+
+  #[tokio::test]
+  async fn test_a_schema_change_fails_the_ticket() {
+    use arrow_flight::sql::CommandPreparedStatementQuery;
+
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let (service, _, token) = service_with_auth(store).await;
+    update(&service, "CREATE TABLE t AS SELECT 1 AS id", &token)
+      .await
+      .unwrap();
+    let handle = prepare(&service, "SELECT * FROM t", &token).await.unwrap();
+    let prepared = || {
+      cmd_descriptor(CommandPreparedStatementQuery {
+        prepared_statement_handle: handle.clone(),
+      })
+    };
+    let mut tickets = Vec::new();
+    for descriptor in [statement("SELECT * FROM t"), prepared()] {
+      let info = flight_info(&service, descriptor, &token).await;
+      tickets.push(info.endpoint[0].ticket.clone().unwrap());
+    }
+    update(&service, "ALTER TABLE t ADD COLUMN note VARCHAR", &token)
+      .await
+      .unwrap();
+    for ticket in tickets {
+      let changed = do_get_decoded(&service, ticket, &token).await;
+      assert_eq!(refusal(changed).0, tonic::Code::FailedPrecondition);
+    }
+    // A new GetFlightInfo advertises the new columns.
+    let info = flight_info(&service, prepared(), &token).await;
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let (schema, _) = do_get_decoded(&service, ticket, &token).await.unwrap();
+    assert_eq!(schema.fields().len(), 2);
   }
 
   #[tokio::test]
