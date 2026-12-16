@@ -251,6 +251,11 @@ one `rpc_failed` at warn for a server fault, or one `rpc_refused` or `rpc_comple
 streams. A dictionary column travels as its plain value type and, unless `canonical_types` is off, a
 view column as the type it views.
 
+A query is planned at `GetFlightInfo` and read at `DoGet`, so it returns the rows as they are when
+the ticket is redeemed. An interceptor may build its rows at `GetFlightInfo`; those are dropped once
+the same caller's next write succeeds, so a caller always reads its own writes. If the table's schema
+changed in between, `DoGet` fails with `FAILED_PRECONDITION`: call `GetFlightInfo` again.
+
 ## API Reference
 
 Full API documentation is generated with `cargo doc`:

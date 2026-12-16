@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use metrics::{counter, gauge};
 use tracing::{debug, warn};
@@ -128,6 +129,8 @@ struct Entry {
   query: String,
   /// Whether an interceptor answered it, so `DoGet` needs its result.
   intercepted: bool,
+  /// The result schema `GetFlightInfo` advertised.
+  advertised: Option<SchemaRef>,
   held: Option<Held>,
   inserted: Instant,
 }
@@ -436,12 +439,40 @@ impl StatementCache {
         owner,
         query: query.to_string(),
         intercepted,
+        advertised: None,
         held,
         inserted: now,
       },
     );
     state.publish();
     Ok(Bytes::copy_from_slice(&id.to_be_bytes()))
+  }
+
+  /// Record the result schema advertised for the statement `handle` names.
+  pub(crate) fn advertise(&self, handle: &[u8], schema: SchemaRef) {
+    let mut state = lock(&self.state);
+    if let Some(id) = handle_id(handle)
+      && let Some(entry) = state.entries.get_mut(&id)
+    {
+      entry.advertised = Some(schema);
+    }
+  }
+
+  /// The result schema advertised for the statement `handle` names.
+  pub(crate) fn advertised(&self, handle: &[u8]) -> Option<SchemaRef> {
+    let state = lock(&self.state);
+    let entry = state.entries.get(&handle_id(handle)?)?;
+    entry.advertised.clone()
+  }
+
+  /// Release every result held for `owner`, after a write of its own: what was
+  /// built before the write no longer shows what a query would return.
+  pub(crate) fn release_held(&self, owner: &Option<String>) {
+    let mut state = lock(&self.state);
+    while let Some(id) = state.oldest_held(|o| o == owner) {
+      state.release(id);
+    }
+    state.publish();
   }
 
   /// Forget the statement `handle` names, if any.
@@ -913,6 +944,23 @@ mod tests {
       assert!(expiring.get(&handle, &a).unwrap().1.is_none());
       assert_eq!(values()["expirations_total"], 1.0);
     });
+  }
+
+  #[test]
+  fn test_release_held_drops_only_the_owners_results() {
+    let cache = StatementCache::default();
+    let mut handles = Vec::new();
+    for name in ["a", "a", "b"] {
+      let handle = cache.insert(&user(name), "q", Some(interception(1)));
+      handles.push((name, handle.unwrap()));
+    }
+    cache.release_held(&user("a").principal);
+    assert_eq!(cache.held_len(), 1);
+    assert_eq!(cache.len(), 3);
+    let (name, handle) = &handles[2];
+    assert!(cache.get(handle, &user(name)).unwrap().1.is_some());
+    let state = cache.state.lock().unwrap();
+    assert_eq!((state.held_count, state.held_bytes), (0, 0));
   }
 
   #[test]

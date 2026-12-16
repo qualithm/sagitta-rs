@@ -1892,6 +1892,7 @@ impl FlightServiceTrait for SagittaService {
     let ctx = Self::intercept_context(&user);
     let stream = request.into_inner();
     let result = self.do_put_inner(stream, &ctx).await?;
+    self.sql_engine.release_held(&ctx);
     let stream = futures::stream::once(async { Ok(result) });
     Ok(Response::new(Box::pin(stream)))
   }
@@ -9173,6 +9174,134 @@ mod tests {
     serve(RecordBatch::try_new(Arc::new(mistyped), vec![text(), text()]).unwrap());
     let refused = do_get_decoded(&service, path_ticket(&["t"]), &token).await;
     assert_eq!(refusal(refused).0, tonic::Code::Internal);
+  }
+
+  /// Answers `SELECT` with the rows it holds and claims `DELETE`, which empties them, and `ALTER`,
+  /// which renames their column.
+  struct MutableTable {
+    rows: std::sync::Mutex<(String, i64)>,
+  }
+
+  #[async_trait::async_trait]
+  impl crate::StatementInterceptor for MutableTable {
+    async fn intercept_update(&self, sql: &str) -> crate::SqlResult<Option<i64>> {
+      let mut rows = self.rows.lock().unwrap();
+      if sql.starts_with("DELETE") {
+        return Ok(Some(std::mem::take(&mut rows.1)));
+      }
+      rows.0 = "renamed".to_string();
+      Ok(Some(0))
+    }
+
+    async fn intercept_query(&self, _: &str) -> crate::SqlResult<Option<crate::QueryInterception>> {
+      let (name, rows) = self.rows.lock().unwrap().clone();
+      let field = arrow_schema::Field::new(name, arrow_schema::DataType::Int64, false);
+      let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+      let ids = arrow_array::Int64Array::from_iter_values(0..rows);
+      let batch = arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(ids)]);
+      Ok(Some(crate::QueryInterception::Batches {
+        schema,
+        batches: vec![batch.unwrap()],
+      }))
+    }
+  }
+
+  async fn update(
+    service: &SagittaService,
+    query: &str,
+    token: &crate::AuthToken,
+  ) -> crate::SqlResult<()> {
+    let user = service.user_store.user_for_token(token).unwrap();
+    let cmd = arrow_flight::sql::CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let ctx = SagittaService::intercept_context(&user);
+    let engine = &service.sql_engine;
+    engine
+      .execute_statement_update_with_context(&cmd, &ctx)
+      .await
+      .map(|_| ())
+  }
+
+  /// A ticket reads the caller's own later write, whether or not its rows were held, and fails
+  /// when the columns it was promised are gone.
+  #[tokio::test]
+  async fn test_a_ticket_follows_the_callers_writes() {
+    for max_held in [128, 0] {
+      let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+      let (service, _, token) = service_with_auth(store).await;
+      let table = MutableTable {
+        rows: std::sync::Mutex::new(("id".to_string(), 3)),
+      };
+      let service = service
+        .with_interceptor(Arc::new(table))
+        .with_interception_limits(crate::InterceptionLimits {
+          max_held,
+          ..crate::InterceptionLimits::default()
+        });
+      let ticket = async || {
+        let info = flight_info(&service, statement("SELECT * FROM t"), &token).await;
+        info.endpoint[0].ticket.clone().unwrap()
+      };
+      let rows = |batches: &[arrow_array::RecordBatch]| -> usize {
+        batches.iter().map(arrow_array::RecordBatch::num_rows).sum()
+      };
+
+      let before = ticket().await;
+      let (_, batches) = do_get_decoded(&service, before, &token).await.unwrap();
+      assert_eq!(rows(&batches), 3);
+
+      let held = ticket().await;
+      update(&service, "DELETE FROM t", &token).await.unwrap();
+      let (_, batches) = do_get_decoded(&service, held, &token).await.unwrap();
+      assert_eq!(rows(&batches), 0, "max_held {max_held}");
+
+      let held = ticket().await;
+      update(
+        &service,
+        "ALTER TABLE t RENAME COLUMN id TO renamed",
+        &token,
+      )
+      .await
+      .unwrap();
+      let changed = do_get_decoded(&service, held, &token).await;
+      assert_eq!(refusal(changed).0, tonic::Code::FailedPrecondition);
+    }
+  }
+
+  #[tokio::test]
+  async fn test_a_schema_change_fails_the_ticket() {
+    use arrow_flight::sql::CommandPreparedStatementQuery;
+
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let (service, _, token) = service_with_auth(store).await;
+    update(&service, "CREATE TABLE t AS SELECT 1 AS id", &token)
+      .await
+      .unwrap();
+    let handle = prepare(&service, "SELECT * FROM t", &token).await.unwrap();
+    let prepared = || {
+      cmd_descriptor(CommandPreparedStatementQuery {
+        prepared_statement_handle: handle.clone(),
+      })
+    };
+    let mut tickets = Vec::new();
+    for descriptor in [statement("SELECT * FROM t"), prepared()] {
+      let info = flight_info(&service, descriptor, &token).await;
+      tickets.push(info.endpoint[0].ticket.clone().unwrap());
+    }
+    update(&service, "ALTER TABLE t ADD COLUMN note VARCHAR", &token)
+      .await
+      .unwrap();
+    for ticket in tickets {
+      let changed = do_get_decoded(&service, ticket, &token).await;
+      assert_eq!(refusal(changed).0, tonic::Code::FailedPrecondition);
+    }
+    // A new GetFlightInfo advertises the new columns.
+    let info = flight_info(&service, prepared(), &token).await;
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let (schema, _) = do_get_decoded(&service, ticket, &token).await.unwrap();
+    assert_eq!(schema.fields().len(), 2);
   }
 
   #[tokio::test]
