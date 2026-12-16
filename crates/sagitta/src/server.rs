@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::{InMemoryUserStore, InterceptionLimits, UserStore};
 use crate::{MemoryStore, Store};
 use arrow_flight::flight_service_server::FlightServiceServer;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -191,6 +192,7 @@ pub struct Sagitta {
   session_extension: Option<SharedSessionExtension>,
   anonymous_handshake: bool,
   interception_limits: InterceptionLimits,
+  runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
 impl Sagitta {
@@ -206,6 +208,7 @@ impl Sagitta {
       session_extension: None,
       anonymous_handshake: false,
       interception_limits: InterceptionLimits::default(),
+      runtime_env: None,
     }
   }
 
@@ -264,6 +267,14 @@ impl Sagitta {
   /// See [`InterceptionLimits`].
   pub fn interception_limits(mut self, limits: InterceptionLimits) -> Self {
     self.interception_limits = limits;
+    self
+  }
+
+  /// Run SQL in `runtime` instead of one sagitta builds; its memory pool then replaces
+  /// `server.query_memory_limit_bytes`. See
+  /// [`SagittaServiceBuilder::runtime_env`](crate::SagittaServiceBuilder::runtime_env).
+  pub fn runtime_env(mut self, runtime: Arc<RuntimeEnv>) -> Self {
+    self.runtime_env = Some(runtime);
     self
   }
 
@@ -359,7 +370,12 @@ impl Sagitta {
     let mut builder = SagittaService::builder(store)
       .user_store(user_store)
       .catalog_name(config.catalog_name.as_str())
-      .default_schema(config.default_schema.as_str());
+      .default_schema(config.default_schema.as_str())
+      .query_limits(config.server.query_limits());
+
+    if let Some(runtime) = self.runtime_env {
+      builder = builder.runtime_env(runtime);
+    }
 
     if let Some(interceptor) = self.interceptor {
       builder = builder.interceptor(interceptor);
