@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{DataPath, Dataset, Error, MemoryStore, Result, Store};
 use arrow_array::RecordBatch;
@@ -19,6 +20,7 @@ pub(crate) struct HookStore {
   pub(crate) inner: MemoryStore,
   failures: Mutex<HashMap<&'static str, (usize, Failure)>>,
   batches: Mutex<Option<BatchStream>>,
+  hidden: AtomicBool,
 }
 
 impl HookStore {
@@ -53,6 +55,11 @@ impl HookStore {
     batches: impl Fn() -> SendableRecordBatchStream + Send + Sync + 'static,
   ) {
     *self.batches.lock().unwrap() = Some(Box::new(batches));
+  }
+
+  /// Answer every later `contains` with `false`, as if each dataset were created just after it.
+  pub(crate) fn hide_until_create(&self) {
+    self.hidden.store(true, Ordering::Relaxed);
   }
 
   fn check(&self, method: &'static str) -> Result<()> {
@@ -92,6 +99,15 @@ impl Store for HookStore {
     self.check("put")?;
     self.inner.put(path, schema, batches).await
   }
+  async fn create_if_absent(
+    &self,
+    path: DataPath,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+  ) -> Result<bool> {
+    self.check("put")?;
+    self.inner.create_if_absent(path, schema, batches).await
+  }
   async fn append_batches(&self, path: &DataPath, batches: Vec<RecordBatch>) -> Result<()> {
     self.check("append_batches")?;
     self.inner.append_batches(path, batches).await
@@ -106,6 +122,9 @@ impl Store for HookStore {
   }
   async fn contains(&self, path: &DataPath) -> Result<bool> {
     self.check("contains")?;
+    if self.hidden.load(Ordering::Relaxed) {
+      return Ok(false);
+    }
     self.inner.contains(path).await
   }
   async fn remove(&self, path: &DataPath) -> Result<()> {
