@@ -595,7 +595,13 @@ pub trait Store: Send + Sync {
   /// Returns [`Error::AlreadyExists`] if the schema already exists.
   async fn create_schema(&self, name: &str) -> Result<()>;
 
-  /// Drop a named schema.
+  /// Drop a named schema, returning whether it had been created.
+  ///
+  /// This removes only the schema's name, never the datasets under it. SQL
+  /// `DROP SCHEMA` is refused while [`Self::list`] shows a dataset there; with
+  /// `CASCADE` the engine calls [`Self::remove`] for each one first. The steps
+  /// are not one transaction: one that fails leaves the datasets after it, and
+  /// the schema, in place.
   ///
   /// # Errors
   ///

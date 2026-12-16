@@ -20,7 +20,7 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::catalog::MemoryCatalogProviderList;
-use datafusion::common::{ScalarValue, TableReference};
+use datafusion::common::{ScalarValue, SchemaReference, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::source_as_provider;
 use datafusion::error::DataFusionError;
@@ -1643,26 +1643,61 @@ impl SqlEngine {
         Ok((DataPath::new(vec![schema_name_str]), 0))
       }
       DdlStatement::DropCatalogSchema(DropCatalogSchema {
-        name, if_exists, ..
+        name,
+        if_exists,
+        cascade,
+        ..
       }) => {
-        let schema_name_str = name.to_string();
+        let schema = name.schema_name().to_string();
+        if let SchemaReference::Full { catalog, .. } = name
+          && **catalog != *self.catalog_name
+        {
+          return Err(SqlError::InvalidCommand(format!(
+            "catalog '{catalog}' does not exist"
+          )));
+        }
+        if schema == self.default_schema {
+          return Err(SqlError::InvalidCommand(format!(
+            "cannot drop the default schema '{schema}'"
+          )));
+        }
 
-        let existed = store.drop_schema(&schema_name_str).await?;
+        let paths = self
+          .catalog
+          .paths_in_schema(store.list(None).await?, &schema);
+        let has_views = self.catalog.views().iter().any(|(s, ..)| *s == schema);
+        if !*cascade && (has_views || !paths.is_empty()) {
+          return Err(SqlError::InvalidCommand(format!(
+            "schema '{schema}' is not empty; drop what it holds first, or use CASCADE"
+          )));
+        }
+        for path in &paths {
+          let _write = lock_table(path).await;
+          match store.remove(path).await {
+            // Another statement dropped it since the listing.
+            Ok(()) | Err(crate::Error::NotFound(_)) => self.catalog.remove_table(path),
+            Err(e) => return Err(e.into()),
+          }
+        }
+        self.catalog.remove_views(&schema, &paths);
 
-        if !existed && !*if_exists {
+        // A schema may exist only through what it holds.
+        let created = store.drop_schema(&schema).await?;
+        if !created && !has_views && paths.is_empty() && !*if_exists {
           return Err(SqlError::TableNotFound(format!(
-            "schema '{schema_name_str}' does not exist"
+            "schema '{schema}' does not exist"
           )));
         }
 
         self.catalog.refresh().await;
 
         info!(
-            schema_name = %schema_name_str,
+            schema_name = %schema,
+            table_count = paths.len(),
             "DROP SCHEMA executed"
         );
 
-        Ok((DataPath::new(vec![schema_name_str]), 0))
+        Ok((DataPath::new(vec![schema]), 0))
       }
       other => Err(SqlError::UnsupportedCommand(format!(
         "DDL statement not yet supported: {}",
@@ -7444,6 +7479,109 @@ mod tests {
     );
     let lost = try_update(&engine, "CREATE VIEW nowhere.v AS SELECT 1 AS id").await;
     assert!(matches!(lost, Err(SqlError::SyntaxError(_))), "{lost:?}");
+  }
+
+  #[tokio::test]
+  async fn test_drop_schema_is_refused_while_it_holds_anything() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    for (create, drop) in [
+      (
+        "CREATE TABLE s.x AS SELECT CAST(1 AS BIGINT) AS id",
+        "DROP TABLE s.x",
+      ),
+      (
+        "CREATE VIEW s.x AS SELECT CAST(1 AS BIGINT) AS id",
+        "DROP VIEW s.x",
+      ),
+    ] {
+      try_update(&engine, "CREATE SCHEMA s").await.unwrap();
+      try_update(&engine, create).await.unwrap();
+      for refused in ["DROP SCHEMA s", "DROP SCHEMA IF EXISTS s RESTRICT"] {
+        let err = try_update(&engine, refused).await.unwrap_err();
+        assert!(matches!(err, SqlError::InvalidCommand(_)), "{err}");
+        assert!(store.schema_exists("s").await.unwrap());
+        assert_eq!(query_ids(&engine, "SELECT id FROM s.x").await, [1]);
+      }
+      try_update(&engine, drop).await.unwrap();
+      try_update(&engine, "DROP SCHEMA s").await.unwrap();
+      assert!(!store.schema_exists("s").await.unwrap());
+    }
+    let missing = try_update(&engine, "DROP SCHEMA s").await;
+    assert!(
+      matches!(missing, Err(SqlError::TableNotFound(_))),
+      "{missing:?}"
+    );
+    try_update(&engine, "DROP SCHEMA IF EXISTS s")
+      .await
+      .unwrap();
+
+    let default = try_update(&engine, "DROP SCHEMA public CASCADE").await;
+    let err = default.unwrap_err().to_string();
+    assert!(err.contains("default schema 'public'"), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_drop_schema_cascade_takes_tables_and_the_views_over_them() {
+    use datafusion::catalog::CatalogProvider;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    for statement in [
+      "CREATE SCHEMA s",
+      "CREATE TABLE s.x AS SELECT CAST(1 AS BIGINT) AS id",
+      "CREATE TABLE kept AS SELECT CAST(2 AS BIGINT) AS id",
+      "CREATE VIEW s.inside AS SELECT id FROM kept",
+      "CREATE VIEW over_x AS SELECT id FROM s.x",
+      "CREATE VIEW over_over_x AS SELECT id FROM over_x",
+      "CREATE VIEW filters_by_x AS SELECT id FROM kept WHERE id IN (SELECT id FROM s.x)",
+      "CREATE VIEW over_kept AS SELECT id FROM kept",
+      "DROP SCHEMA s CASCADE",
+    ] {
+      try_update(&engine, statement)
+        .await
+        .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    for gone in ["s.x", "s.inside", "over_x", "over_over_x", "filters_by_x"] {
+      let cmd = CommandStatementQuery {
+        query: format!("SELECT * FROM {gone}"),
+        transaction_id: None,
+      };
+      let result = engine.execute_statement_query(&cmd).await;
+      assert!(
+        matches!(result, Err(SqlError::TableNotFound(_))),
+        "{gone}: {result:?}"
+      );
+    }
+    assert_eq!(query_ids(&engine, "SELECT id FROM over_kept").await, [2]);
+    assert_eq!(store.list(None).await.unwrap().len(), 1);
+    assert!(!engine.catalog().schema_names().contains(&"s".to_string()));
+  }
+
+  #[tokio::test]
+  async fn test_drop_schema_cascade_stops_at_a_failed_remove() {
+    let store = Arc::new(HookStore::default());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    try_update(&engine, "CREATE SCHEMA s").await.unwrap();
+    try_update(
+      &engine,
+      "CREATE TABLE s.x AS SELECT CAST(1 AS BIGINT) AS id",
+    )
+    .await
+    .unwrap();
+    store.fail("remove", || {
+      crate::Error::PermissionDenied("not yours".to_string())
+    });
+    let refused = try_update(&engine, "DROP SCHEMA s CASCADE").await;
+    assert!(
+      matches!(
+        refused,
+        Err(SqlError::Store(crate::Error::PermissionDenied(_)))
+      ),
+      "{refused:?}"
+    );
+    assert!(store.schema_exists("s").await.unwrap());
+    assert_eq!(query_ids(&engine, "SELECT id FROM s.x").await, [1]);
   }
 
   #[tokio::test]
