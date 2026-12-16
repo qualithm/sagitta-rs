@@ -429,6 +429,31 @@ pub trait Store: Send + Sync {
   /// Returns an error if the write fails.
   async fn put(&self, path: DataPath, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<()>;
 
+  /// Create the dataset at `path` unless there is one, returning whether it did.
+  ///
+  /// SQL `CREATE TABLE` and the default [`Self::ingest`] create a dataset with
+  /// this. The default checks [`Self::contains`] and then calls [`Self::put`],
+  /// which is not atomic: a writer in between is overwritten. The engine's table
+  /// lock keeps its own writers out, so only a backend that other processes, or
+  /// callers outside the engine, write to needs to override it with one
+  /// conditional write.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the check or the write fails.
+  async fn create_if_absent(
+    &self,
+    path: DataPath,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+  ) -> Result<bool> {
+    if self.contains(&path).await? {
+      return Ok(false);
+    }
+    self.put(path, schema, batches).await?;
+    Ok(true)
+  }
+
   /// Append record batches to an existing dataset.
   ///
   /// Callers pass batches that already match the dataset schema (see
@@ -452,7 +477,9 @@ pub trait Store: Send + Sync {
   /// [`conform_batch`] (to `schema` on the first write, which creates the
   /// dataset), refusing the whole call with [`Error::InvalidRequest`] if any
   /// does not fit. It appends under the table's write lock (see [`Self::put`])
-  /// and returns empty metadata. Backends that need request or response
+  /// and returns empty metadata. A first write goes through
+  /// [`Self::create_if_absent`], so with an atomic one no writer's rows are lost
+  /// even without the lock. Backends that need request or response
   /// metadata override this method, and should conform the same way.
   ///
   /// # Errors
@@ -467,21 +494,20 @@ pub trait Store: Send + Sync {
   ) -> Result<Bytes> {
     let _ = request_metadata;
     let _write = lock_table(path).await;
-    let exists = self.contains(path).await?;
-    let target = if exists {
-      self.get_schema(path).await?
-    } else {
-      schema
+    let conformed = |schema: &SchemaRef| {
+      batches
+        .iter()
+        .map(|batch| conform_batch(batch, schema))
+        .collect::<Result<Vec<_>>>()
     };
-    let batches = batches
-      .iter()
-      .map(|batch| conform_batch(batch, &target))
-      .collect::<Result<Vec<_>>>()?;
-    if exists {
-      self.append_batches(path, batches).await?;
-    } else {
-      self.put(path.clone(), target, batches).await?;
+    if !self.contains(path).await? {
+      let created = conformed(&schema)?;
+      if self.create_if_absent(path.clone(), schema, created).await? {
+        return Ok(Bytes::new());
+      }
     }
+    let appended = conformed(&self.get_schema(path).await?)?;
+    self.append_batches(path, appended).await?;
     Ok(Bytes::new())
   }
 

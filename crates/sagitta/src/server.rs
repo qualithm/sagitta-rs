@@ -227,8 +227,13 @@ impl Sagitta {
   }
 
   /// Register a custom action handler.
+  ///
+  /// # Panics
+  ///
+  /// Panics when its [`action_type`](CustomAction::action_type) is a built-in action's or one
+  /// already registered.
   pub fn action(mut self, action: Arc<dyn CustomAction>) -> Self {
-    self.custom_actions.push(action);
+    crate::service::add_action(&mut self.custom_actions, action);
     self
   }
 
