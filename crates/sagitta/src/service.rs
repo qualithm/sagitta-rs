@@ -390,7 +390,8 @@ impl SagittaServiceBuilder {
     }
     sql_engine.set_interception_limits(self.interception_limits);
     SagittaService {
-      metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema),
+      metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema)
+        .with_views(sql_engine.catalog()),
       sql_engine,
       store,
       user_store: self

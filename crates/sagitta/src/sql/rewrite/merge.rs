@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use datafusion::sql::sqlparser::ast::{
   AssignmentTarget, Merge as SqlMerge, MergeAction, MergeClauseKind, MergeInsertKind,
-  MergeUpdateKind, TableFactor as SqlTableFactor,
+  MergeUpdateKind, ObjectName, TableFactor as SqlTableFactor,
 };
 use tracing::info;
 
@@ -14,7 +14,7 @@ use crate::DataPath;
 use crate::Store;
 use crate::sql::{
   SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
-  object_name_path, quote_sql_ident, read_only_sql_options, sql_error, table_error,
+  quote_sql_ident, read_only_sql_options, sql_error, table_error,
 };
 use crate::store::lock_table;
 
@@ -34,9 +34,9 @@ struct MergeStep {
   effect: MergeEffect,
 }
 
-/// The store path a MERGE table names, and the name its columns are
-/// qualified with: the alias, or else the table's own name.
-fn merge_table(factor: &SqlTableFactor, role: &str) -> SqlResult<(DataPath, String)> {
+/// The table a MERGE names, and the name its columns are qualified with: the
+/// alias, or else the table's own name.
+fn merge_table<'a>(factor: &'a SqlTableFactor, role: &str) -> SqlResult<(&'a ObjectName, String)> {
   let SqlTableFactor::Table {
     name,
     alias,
@@ -64,12 +64,11 @@ fn merge_table(factor: &SqlTableFactor, role: &str) -> SqlResult<(DataPath, Stri
       "column aliases on the MERGE {role}"
     )));
   }
-  let path = object_name_path(name)?;
   let reference = match alias {
     Some(alias) => normalize_ident(&alias.name),
-    None => path.segments().last().cloned().unwrap_or_default(),
+    None => object_name_column(name)?,
   };
-  Ok((path, reference))
+  Ok((name, reference))
 }
 
 /// A SQL expression giving the 1-based index of the first step whose
@@ -139,7 +138,8 @@ impl SqlEngine {
       ));
     }
 
-    let (target_path, target_ref) = merge_table(&merge.table, "target")?;
+    let (target_name, target_ref) = merge_table(&merge.table, "target")?;
+    let target_path = self.named_table_path(store, target_name).await?;
     let _write = lock_table(&target_path).await;
     let target_schema = store
       .get_schema(&target_path)
@@ -155,7 +155,8 @@ impl SqlEngine {
         sample: None,
       } if alias.columns.is_empty() => (format!("({subquery})"), normalize_ident(&alias.name)),
       factor @ SqlTableFactor::Table { .. } => {
-        let (source_path, source_ref) = merge_table(factor, "source")?;
+        let (source_name, source_ref) = merge_table(factor, "source")?;
+        let source_path = self.named_table_path(store, source_name).await?;
         store
           .get_schema(&source_path)
           .await

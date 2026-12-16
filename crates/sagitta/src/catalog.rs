@@ -2,12 +2,13 @@
 //!
 //! Provides proper `catalog.schema.table` support for SQL queries.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::DataPath;
 use crate::Store;
+use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::{Result as DfResult, plan_err};
@@ -22,6 +23,26 @@ type TablePaths = HashMap<String, DataPath>;
 
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
   lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The first of `prefixes` followed by `table` that `store` holds a dataset at.
+async fn find_path(
+  store: &dyn Store,
+  prefixes: &[Vec<String>],
+  table: &str,
+) -> crate::Result<Option<DataPath>> {
+  for prefix in prefixes {
+    let mut segments = prefix.clone();
+    segments.push(table.to_string());
+    // A name no client could have written is not in the store.
+    let Ok(path) = DataPath::try_new(segments) else {
+      return Ok(None);
+    };
+    if store.contains(&path).await? {
+      return Ok(Some(path));
+    }
+  }
+  Ok(None)
 }
 
 fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
@@ -108,16 +129,12 @@ impl StoreCatalog {
     let mut schemas = write(&self.schemas);
     if let Some(datasets) = datasets {
       let mut tables: HashMap<String, TablePaths> = HashMap::new();
-      for dataset in datasets {
-        if let Some((catalog, schema, table)) =
-          Self::path_to_catalog_schema_table(&dataset.path, &self.name, &self.default_schema)
-          && catalog == self.name
-        {
-          tables
-            .entry(schema)
-            .or_default()
-            .insert(table, dataset.path);
-        }
+      for ((schema, table), dataset) in Self::sql_tables(datasets, &self.name, &self.default_schema)
+      {
+        tables
+          .entry(schema)
+          .or_default()
+          .insert(table, dataset.path);
       }
       for (name, schema) in schemas.iter() {
         *write(&schema.tables) = tables.remove(name).unwrap_or_default();
@@ -137,6 +154,84 @@ impl StoreCatalog {
         slot.insert(Arc::new(schema));
       }
     }
+  }
+
+  /// `datasets` as the tables of `catalog_name`, by schema and table: the one
+  /// listing `information_schema`, `GetTables` and `GetDbSchemas` all show.
+  ///
+  /// A dataset with no SQL table, or one under another catalog's name, is left
+  /// out, since no query can reach it. Where two paths name one table, the one a
+  /// query reads is listed and the other is logged.
+  pub(crate) fn sql_tables(
+    datasets: Vec<crate::Dataset>,
+    catalog_name: &str,
+    default_schema: &str,
+  ) -> BTreeMap<(String, String), crate::Dataset> {
+    let mut tables: BTreeMap<(String, String), crate::Dataset> = BTreeMap::new();
+    for dataset in datasets {
+      let Some((catalog, schema, table)) =
+        Self::path_to_catalog_schema_table(&dataset.path, catalog_name, default_schema)
+      else {
+        continue;
+      };
+      if catalog != catalog_name {
+        continue;
+      }
+      let prefixes = Self::schema_prefixes(&schema, catalog_name, default_schema);
+      let rank = |path: &DataPath| {
+        let segments = path.segments();
+        let prefix = &segments[..segments.len() - 1];
+        prefixes.iter().position(|p| p == prefix)
+      };
+      let key = (schema, table);
+      let shadowed = match tables.get(&key) {
+        Some(listed) if rank(&listed.path) <= rank(&dataset.path) => dataset,
+        _ => match tables.insert(key.clone(), dataset) {
+          Some(shadowed) => shadowed,
+          None => continue,
+        },
+      };
+      warn!(
+        schema = key.0,
+        table = key.1,
+        path = %shadowed.path,
+        "table_path_shadowed"
+      );
+    }
+    tables
+  }
+
+  /// The path in `store` of the table a query of `schema.table` reads, if there
+  /// is one.
+  ///
+  /// # Errors
+  ///
+  /// Returns the error [`Store::contains`] returns.
+  pub(crate) async fn find_table(
+    store: &dyn Store,
+    catalog_name: &str,
+    default_schema: &str,
+    schema: &str,
+    table: &str,
+  ) -> crate::Result<Option<DataPath>> {
+    let prefixes = Self::schema_prefixes(schema, catalog_name, default_schema);
+    find_path(store, &prefixes, table).await
+  }
+
+  /// The registered views, as schema, name and columns, in name order.
+  pub(crate) fn views(&self) -> Vec<(String, String, SchemaRef)> {
+    let mut views = Vec::new();
+    for (schema_name, schema) in read(&self.schemas).iter() {
+      let tables = read(&schema.tables);
+      for (name, view) in read(&schema.dynamic_tables).iter() {
+        // A store table of the same name is what a query reads.
+        if view.table_type() == TableType::View && !tables.contains_key(name) {
+          views.push((schema_name.clone(), name.clone(), view.schema()));
+        }
+      }
+    }
+    views.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    views
   }
 
   fn store_schema(&self, name: &str, tables: TablePaths) -> StoreSchema {
@@ -298,23 +393,9 @@ impl StoreSchema {
 
   /// The store path of a table created after this schema was built, if any.
   async fn lookup_in_store(&self, name: &str) -> DfResult<Option<DataPath>> {
-    for prefix in &self.lookup_prefixes {
-      let mut segments = prefix.clone();
-      segments.push(name.to_string());
-      // A name no client could have written is not in the store.
-      let Ok(path) = DataPath::try_new(segments) else {
-        return Ok(None);
-      };
-      let exists = self
-        .store
-        .contains(&path)
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-      if exists {
-        return Ok(Some(path));
-      }
-    }
-    Ok(None)
+    find_path(self.store.as_ref(), &self.lookup_prefixes, name)
+      .await
+      .map_err(|e| DataFusionError::External(Box::new(e)))
   }
 
   /// The table stored at `path` with its schema as it is now, or `None` when

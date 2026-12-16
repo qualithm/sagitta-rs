@@ -12,9 +12,7 @@ use tracing::info;
 
 use crate::DataPath;
 use crate::Store;
-use crate::sql::{
-  SqlEngine, SqlError, SqlResult, normalize_ident, object_name_path, sql_error, table_error,
-};
+use crate::sql::{SqlEngine, SqlError, SqlResult, normalize_ident, sql_error, table_error};
 use crate::store::lock_table;
 
 /// Where a column of the altered table takes its values from.
@@ -214,7 +212,7 @@ impl SqlEngine {
         "ALTER TABLE takes no IF EXISTS, ON CLUSTER, SET LOCATION or table type".to_string(),
       ));
     }
-    let path = object_name_path(&alter.name)?;
+    let path = self.named_table_path(store, &alter.name).await?;
     let _write = lock_table(&path).await;
 
     let current_schema = store
