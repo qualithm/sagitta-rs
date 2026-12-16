@@ -14,6 +14,7 @@ use bytes::Bytes;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::common::Statistics;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::logical_expr::TableProviderFilterPushDown;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt};
@@ -27,8 +28,10 @@ pub struct ScanRequest<'a> {
   /// column. An empty projection asks for row counts only: batches with no
   /// columns and the scanned number of rows.
   pub projection: Option<&'a [usize]>,
-  /// Predicates DataFusion offered for pushdown. Pushdown is inexact: the
-  /// engine re-applies every filter, so a store may honour any subset.
+  /// Predicates DataFusion offered for pushdown. The engine re-applies every
+  /// filter, so a store may honour any subset, except those
+  /// [`Store::filter_pushdown`] reported `Exact`, which the store must apply
+  /// before it projects: they may name columns outside `projection`.
   pub filters: &'a [Expr],
   /// The most rows the caller needs; a store may return more.
   pub limit: Option<usize>,
@@ -477,6 +480,37 @@ pub trait Store: Send + Sync {
   async fn scan_statistics(&self, path: &DataPath, filters: &[Expr]) -> Result<Option<Statistics>> {
     let _ = (path, filters);
     Ok(None)
+  }
+
+  /// How this store applies each of `filters` on a scan of `path`: one entry
+  /// per filter, in order.
+  ///
+  /// The SQL engine calls this while it plans a scan. `Inexact` filters
+  /// reach [`Self::scan_stream`] as hints and the engine re-applies them.
+  /// `Exact` filters reach it too, but the engine drops its own filter over
+  /// the scan, so a query's `LIMIT` reaches [`ScanRequest::limit`] once every
+  /// filter is exact. `Unsupported` filters never reach the store.
+  ///
+  /// A store that reports a filter `Exact` must return only rows that match
+  /// it, on every scan of `path` that carries it: the engine does not check
+  /// them, and a row that does not match reaches the client. Report `Exact`
+  /// only for filters the store evaluates row by row, such as a time range
+  /// or key equality, never for one it uses only to skip files.
+  ///
+  /// An exact filter may name columns the scan's projection leaves out, so
+  /// apply it before projecting; with an empty projection, as
+  /// `COUNT(*) ... WHERE` sends, count only the matching rows. Evaluate it with
+  /// SQL's null semantics: `DELETE` pushes `pred IS NOT TRUE`, which keeps the
+  /// rows where `pred` is null.
+  ///
+  /// The default reports every filter `Inexact`.
+  fn filter_pushdown(
+    &self,
+    path: &DataPath,
+    filters: &[&Expr],
+  ) -> Vec<TableProviderFilterPushDown> {
+    let _ = path;
+    vec![TableProviderFilterPushDown::Inexact; filters.len()]
   }
 
   /// Store a dataset with its schema and data.
