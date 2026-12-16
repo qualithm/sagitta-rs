@@ -23,6 +23,7 @@ use arrow_flight::{
 use arrow_ipc::writer::IpcWriteOptions;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
@@ -336,6 +337,8 @@ pub struct SagittaServiceBuilder {
   default_schema: String,
   interceptor: Option<SharedInterceptor>,
   session_extension: Option<SharedSessionExtension>,
+  query_limits: crate::QueryLimits,
+  runtime_env: Option<Arc<RuntimeEnv>>,
   custom_actions: Vec<Arc<dyn CustomAction>>,
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
   interception_limits: crate::InterceptionLimits,
@@ -350,6 +353,8 @@ impl SagittaServiceBuilder {
       default_schema: DEFAULT_SCHEMA.to_string(),
       interceptor: None,
       session_extension: None,
+      query_limits: crate::QueryLimits::default(),
+      runtime_env: None,
       custom_actions: Vec::new(),
       exchange_handlers: Vec::new(),
       interception_limits: crate::InterceptionLimits::default(),
@@ -413,6 +418,22 @@ impl SagittaServiceBuilder {
     self
   }
 
+  /// Set the limits on queries. Defaults to [`QueryLimits::default`](crate::QueryLimits).
+  #[must_use]
+  pub fn query_limits(mut self, limits: crate::QueryLimits) -> Self {
+    self.query_limits = limits;
+    self
+  }
+
+  /// Run SQL in `runtime`, with its memory pool, disk manager and object stores, instead of one
+  /// sagitta builds from [`query_limits`](Self::query_limits). SQL can read whatever an object
+  /// store in it reaches.
+  #[must_use]
+  pub fn runtime_env(mut self, runtime: Arc<RuntimeEnv>) -> Self {
+    self.runtime_env = Some(runtime);
+    self
+  }
+
   /// Register an [`ExchangeHandler`] that DoExchange dispatches to by its path.
   #[must_use]
   pub fn exchange_handler(mut self, handler: Arc<dyn ExchangeHandler>) -> Self {
@@ -425,6 +446,7 @@ impl SagittaServiceBuilder {
     let store = self.store;
     let mut sql_engine =
       SqlEngine::new(store.clone(), &self.catalog_name, &self.default_schema).await;
+    sql_engine.set_query_limits(self.query_limits, self.runtime_env);
     if let Some(interceptor) = self.interceptor {
       sql_engine.set_interceptor(interceptor);
     }

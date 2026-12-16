@@ -10,7 +10,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 use crate::sql::{
-  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL, HandleLimits,
+  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
+  DEFAULT_QUERY_MEMORY_BYTES, HandleLimits, QueryLimits,
 };
 
 /// Arrow Flight server configuration.
@@ -304,6 +305,22 @@ pub struct ServerConfig {
   /// then be able to decompress. Defaults to `none`.
   #[serde(default)]
   pub ipc_compression: IpcCompression,
+
+  /// The most memory the sorts, joins and aggregates of every query may hold at once, in bytes
+  /// (0 for no limit). Past it one spills to disk, or fails with `RESOURCE_EXHAUSTED` if it
+  /// cannot. A sort reserves 10 MiB for each partition it runs in. Defaults to 1 GiB.
+  #[serde(default = "default_query_memory_limit_bytes")]
+  pub query_memory_limit_bytes: u64,
+
+  /// Seconds a query may take, its wait for a slot and its result stream included, before it is
+  /// stopped with `DEADLINE_EXCEEDED` (0 for no limit). Writes are not stopped.
+  #[serde(default)]
+  pub query_timeout_secs: u64,
+
+  /// The most queries that run at once; one more waits until a result stream ends (0 for no
+  /// limit).
+  #[serde(default)]
+  pub max_concurrent_queries: usize,
 }
 
 /// How the server compresses gRPC messages.
@@ -360,11 +377,24 @@ impl Default for ServerConfig {
       request_timeout_secs: 0,
       grpc_compression: GrpcCompression::None,
       ipc_compression: IpcCompression::None,
+      query_memory_limit_bytes: default_query_memory_limit_bytes(),
+      query_timeout_secs: 0,
+      max_concurrent_queries: 0,
     }
   }
 }
 
 impl ServerConfig {
+  /// The query limits these settings set.
+  #[must_use]
+  pub fn query_limits(&self) -> QueryLimits {
+    QueryLimits {
+      memory_bytes: usize::try_from(self.query_memory_limit_bytes).unwrap_or(usize::MAX),
+      timeout: std::time::Duration::from_secs(self.query_timeout_secs),
+      max_concurrent: self.max_concurrent_queries,
+    }
+  }
+
   /// The IPC decode limits these settings set.
   #[must_use]
   pub fn ipc_limits(&self) -> IpcLimits {
@@ -373,6 +403,10 @@ impl ServerConfig {
       max_decoded_stream_bytes: self.max_decoded_stream_bytes,
     }
   }
+}
+
+fn default_query_memory_limit_bytes() -> u64 {
+  DEFAULT_QUERY_MEMORY_BYTES as u64
 }
 
 fn default_http2_adaptive_window() -> bool {
@@ -814,6 +848,7 @@ handle_idle_timeout_ms = 1500
     assert_eq!(config.server.request_timeout_secs, 0);
     assert_eq!(config.server.grpc_compression, GrpcCompression::None);
     assert_eq!(config.server.ipc_compression, IpcCompression::None);
+    assert_eq!(config.server.query_limits(), QueryLimits::default());
     assert!(config.server.canonical_types);
     assert_eq!(config.server.max_connection_age_secs, 300);
     assert_eq!(config.server.ipc_limits(), IpcLimits::default());
@@ -978,6 +1013,9 @@ handle_idle_timeout_ms = 1500
         request_timeout_secs = 60
         grpc_compression = "gzip"
         ipc_compression = "lz4"
+        query_memory_limit_bytes = 1048576
+        query_timeout_secs = 30
+        max_concurrent_queries = 8
       "#,
     )
     .unwrap();
@@ -988,6 +1026,10 @@ handle_idle_timeout_ms = 1500
     assert_eq!(server.request_timeout_secs, 60);
     assert_eq!(server.grpc_compression, GrpcCompression::Gzip);
     assert_eq!(server.ipc_compression, IpcCompression::Lz4);
+    let limits = server.query_limits();
+    assert_eq!(limits.memory_bytes, 1_048_576);
+    assert_eq!(limits.timeout, std::time::Duration::from_secs(30));
+    assert_eq!(limits.max_concurrent, 8);
     assert!(Config::parse_toml("[server]\nipc_compression = \"snappy\"\n").is_err());
   }
 
