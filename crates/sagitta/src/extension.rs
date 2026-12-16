@@ -15,6 +15,18 @@ pub trait SessionExtension: Send + Sync {
   ///
   /// Called once, when the extension is registered on the engine.
   fn apply(&self, ctx: &SessionContext);
+
+  /// A required method, seeded to break every implementor.
+  fn seeded(&self);
+}
+
+/// A C-variadic function, which needs Rust 1.99.
+///
+/// # Safety
+///
+/// Reads none of its arguments.
+pub unsafe extern "C" fn seeded_variadic(count: u32, _args: ...) -> u32 {
+  count
 }
 
 impl<F> SessionExtension for F
@@ -24,6 +36,8 @@ where
   fn apply(&self, ctx: &SessionContext) {
     self(ctx)
   }
+
+  fn seeded(&self) {}
 }
 
 /// Shared handle to a registered [`SessionExtension`].
