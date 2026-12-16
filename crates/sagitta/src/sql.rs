@@ -512,9 +512,6 @@ struct PreparedStatement {
   query: String,
   /// Whether this is a query (SELECT) or update (INSERT/UPDATE/DELETE).
   is_query: bool,
-  /// Result schema for queries.
-  #[allow(dead_code)]
-  dataset_schema: Option<SchemaRef>,
   /// How many parameters the statement takes.
   parameter_count: usize,
   /// The parameter values bound through `DoPut`, each under its own handle.
@@ -750,7 +747,7 @@ pub struct SqlEngine {
   catalog_name: String,
   default_schema: String,
   catalog: Arc<StoreCatalog>,
-  ctx: RwLock<SessionContext>,
+  ctx: SessionContext,
   handles: Arc<Handles>,
   sweeper: Option<tokio::task::JoinHandle<()>>,
   interceptor: Option<SharedInterceptor>,
@@ -784,7 +781,7 @@ impl SqlEngine {
       catalog_name: catalog_name.to_string(),
       default_schema: default_schema.to_string(),
       catalog,
-      ctx: RwLock::new(ctx),
+      ctx,
       handles,
       sweeper,
       interceptor: None,
@@ -836,7 +833,7 @@ impl SqlEngine {
   ///
   /// [`refresh_tables`]: Self::refresh_tables
   pub fn set_session_extension(&mut self, extension: SharedSessionExtension) {
-    extension.apply(&self.ctx.read().unwrap());
+    extension.apply(&self.ctx);
   }
 
   /// Create a new SessionContext with our catalog configured as the default.
@@ -871,38 +868,6 @@ impl SqlEngine {
     debug!("refreshed DataFusion tables from store");
   }
 
-  /// Convert a DataPath to a DataFusion table name.
-  ///
-  /// Returns the qualified name: `schema.table` or just `table` for default schema.
-  #[allow(dead_code)]
-  fn path_to_table_name(&self, path: &DataPath) -> Option<String> {
-    let (_, schema, table) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)?;
-    if schema == self.default_schema {
-      Some(table)
-    } else {
-      Some(format!("{schema}.{table}"))
-    }
-  }
-
-  /// Convert a table name back to a DataPath.
-  ///
-  /// Handles both underscore-separated and dot-separated names.
-  #[allow(dead_code)]
-  fn table_name_to_path(name: &str) -> DataPath {
-    // First try dot-separated (SQL standard)
-    if name.contains('.') {
-      let segments: Vec<String> = name
-        .split('.')
-        .map(|s| s.trim_matches('"').to_string())
-        .collect();
-      return DataPath::new(segments);
-    }
-    // Fall back to underscore-separated
-    let segments: Vec<String> = name.split('_').map(|s| s.to_string()).collect();
-    DataPath::new(segments)
-  }
-
   /// The catalog the engine's statements plan over, with its views.
   pub(crate) fn catalog(&self) -> Arc<StoreCatalog> {
     self.catalog.clone()
@@ -913,7 +878,7 @@ impl SqlEngine {
   /// Clones share the engine's state. Run client SQL on it only through
   /// [`read_only_sql_options`].
   pub fn session_ctx(&self) -> SessionContext {
-    self.ctx.read().unwrap().clone()
+    self.ctx.clone()
   }
 
   /// The context a statement plans and runs on: the engine's own when `store` is the engine's
@@ -925,7 +890,7 @@ impl SqlEngine {
   ///
   /// Returns the store's error when `store` refuses to list its tables or schemas.
   async fn statement_context(&self, store: &Arc<dyn Store>) -> SqlResult<SessionContext> {
-    let shared = self.ctx.read().unwrap().clone();
+    let shared = self.ctx.clone();
     if std::ptr::addr_eq(Arc::as_ptr(store), Arc::as_ptr(&self.store)) {
       return Ok(shared);
     }
@@ -1616,7 +1581,7 @@ impl SqlEngine {
         let view_name = name.to_string();
 
         // Register the view with DataFusion
-        let ctx = self.ctx.read().unwrap().clone();
+        let ctx = self.ctx.clone();
 
         // A view may be replaced, a table may not
         if ctx.table_provider(name.clone()).await.is_ok() {
@@ -1649,7 +1614,7 @@ impl SqlEngine {
         name, if_exists, ..
       }) => {
         let view_name = name.to_string();
-        let ctx = self.ctx.read().unwrap().clone();
+        let ctx = self.ctx.clone();
 
         if !self.is_view(name) {
           if ctx.table_provider(name.clone()).await.is_ok() {
@@ -1967,86 +1932,6 @@ impl SqlEngine {
       .map_err(sql_error)
   }
 
-  /// Parse a simple SELECT query to extract table path.
-  #[cfg(test)]
-  fn parse_select_query(&self, query: &str) -> SqlResult<DataPath> {
-    let query = query.trim().to_lowercase();
-
-    // Simple parser for: SELECT * FROM table_name
-    // or: SELECT * FROM schema.table_name
-    if !query.starts_with("select") {
-      return Err(SqlError::SyntaxError(
-        "only SELECT queries are supported".to_string(),
-      ));
-    }
-
-    // Find FROM clause
-    let from_pos = query
-      .find(" from ")
-      .ok_or_else(|| SqlError::SyntaxError("missing FROM clause".to_string()))?;
-
-    let after_from = &query[from_pos + 6..];
-    let table_name = after_from
-      .split_whitespace()
-      .next()
-      .ok_or_else(|| SqlError::SyntaxError("missing table name".to_string()))?;
-
-    // Handle schema.table format
-    let segments: Vec<String> = table_name
-      .split('.')
-      .map(|s| s.trim_matches('"').to_string())
-      .collect();
-
-    if segments.is_empty() {
-      return Err(SqlError::SyntaxError("empty table name".to_string()));
-    }
-
-    Ok(DataPath::new(segments))
-  }
-
-  /// Parse LIMIT clause from a query, returning None if not present.
-  #[cfg(test)]
-  fn parse_limit(&self, query: &str) -> Option<usize> {
-    let query_lower = query.trim().to_lowercase();
-
-    // Find "LIMIT" keyword
-    if let Some(limit_pos) = query_lower.find(" limit ") {
-      let after_limit = &query_lower[limit_pos + 7..];
-      // Take the first token which should be the number
-      if let Some(num_str) = after_limit.split_whitespace().next() {
-        return num_str.parse::<usize>().ok();
-      }
-    }
-    None
-  }
-
-  /// Apply a row limit to record batches.
-  #[cfg(test)]
-  fn apply_limit(&self, batches: Vec<Arc<RecordBatch>>, limit: usize) -> Vec<Arc<RecordBatch>> {
-    let mut result = Vec::new();
-    let mut remaining = limit;
-
-    for batch in batches {
-      if remaining == 0 {
-        break;
-      }
-
-      let batch_rows = batch.num_rows();
-      if batch_rows <= remaining {
-        // Take the whole batch
-        result.push(batch);
-        remaining -= batch_rows;
-      } else {
-        // Slice the batch to get only `remaining` rows
-        let sliced = batch.slice(0, remaining);
-        result.push(Arc::new(sliced));
-        remaining = 0;
-      }
-    }
-
-    result
-  }
-
   /// Run `f` on the caller's live prepared statement that `handle` (a
   /// statement or binding handle) belongs to, marking it used.
   ///
@@ -2171,7 +2056,6 @@ impl SqlEngine {
     let stmt = PreparedStatement {
       query: query.clone(),
       is_query,
-      dataset_schema: dataset_schema.clone(),
       parameter_count,
       bindings: Bindings::default(),
       owner: ctx.principal.clone(),
@@ -4247,97 +4131,6 @@ mod tests {
 
     let result = engine.execute_statement_query(&cmd).await.unwrap();
     assert_eq!(result.schema.fields().len(), 2);
-  }
-
-  #[tokio::test]
-  async fn test_parse_simple_select() {
-    let engine = create_test_engine().await;
-
-    let path = engine
-      .parse_select_query("SELECT * FROM test.table")
-      .unwrap();
-    assert_eq!(path.segments(), &["test", "table"]);
-  }
-
-  #[tokio::test]
-  async fn test_parse_select_single_table() {
-    let engine = create_test_engine().await;
-
-    let path = engine.parse_select_query("SELECT * FROM users").unwrap();
-    assert_eq!(path.segments(), &["users"]);
-  }
-
-  #[tokio::test]
-  async fn test_parse_select_with_limit() {
-    let engine = create_test_engine().await;
-
-    // LIMIT should not affect table path extraction
-    let path = engine
-      .parse_select_query("SELECT * FROM test.table LIMIT 5")
-      .unwrap();
-    assert_eq!(path.segments(), &["test", "table"]);
-  }
-
-  #[tokio::test]
-  async fn test_parse_limit_clause() {
-    let engine = create_test_engine().await;
-
-    assert_eq!(engine.parse_limit("SELECT * FROM users LIMIT 10"), Some(10));
-    assert_eq!(engine.parse_limit("SELECT * FROM users LIMIT 5"), Some(5));
-    assert_eq!(engine.parse_limit("SELECT * FROM users LIMIT 0"), Some(0));
-    assert_eq!(engine.parse_limit("SELECT * FROM users"), None);
-    assert_eq!(engine.parse_limit("SELECT * FROM users WHERE id > 5"), None);
-  }
-
-  #[tokio::test]
-  async fn test_apply_limit() {
-    let engine = create_test_engine().await;
-
-    // Create test batches
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-
-    let batch1 = Arc::new(
-      RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-      )
-      .unwrap(),
-    );
-    let batch2 = Arc::new(
-      RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int64Array::from(vec![4, 5, 6]))],
-      )
-      .unwrap(),
-    );
-
-    let batches = vec![batch1, batch2];
-
-    // Limit less than first batch
-    let limited = engine.apply_limit(batches.clone(), 2);
-    assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].num_rows(), 2);
-
-    // Limit exactly first batch
-    let limited = engine.apply_limit(batches.clone(), 3);
-    assert_eq!(limited.len(), 1);
-    assert_eq!(limited[0].num_rows(), 3);
-
-    // Limit spans both batches
-    let limited = engine.apply_limit(batches.clone(), 4);
-    assert_eq!(limited.len(), 2);
-    assert_eq!(limited[0].num_rows(), 3);
-    assert_eq!(limited[1].num_rows(), 1);
-
-    // Limit all rows
-    let limited = engine.apply_limit(batches.clone(), 6);
-    assert_eq!(limited.len(), 2);
-    assert_eq!(limited[0].num_rows(), 3);
-    assert_eq!(limited[1].num_rows(), 3);
-
-    // Limit more than available
-    let limited = engine.apply_limit(batches.clone(), 100);
-    assert_eq!(limited.len(), 2);
   }
 
   #[tokio::test]
