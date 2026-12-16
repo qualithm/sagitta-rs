@@ -1,5 +1,6 @@
 //! In-memory storage backend.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
@@ -571,6 +572,26 @@ impl Store for MemoryStore {
 
   async fn put(&self, path: DataPath, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<()> {
     self.put_sync(path, schema, batches)
+  }
+
+  async fn create_if_absent(
+    &self,
+    path: DataPath,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+  ) -> Result<bool> {
+    let mut datasets = self
+      .datasets
+      .write()
+      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+    let Entry::Vacant(slot) = datasets.entry(path) else {
+      return Ok(false);
+    };
+    slot.insert(MemoryEntry {
+      schema,
+      batches: batches.into_iter().map(Arc::new).collect(),
+    });
+    Ok(true)
   }
 
   async fn append_batches(&self, path: &DataPath, batches: Vec<RecordBatch>) -> Result<()> {
@@ -1286,6 +1307,68 @@ mod tests {
     let store = MemoryStore::new();
     let result = store.truncate(&test_path()).await;
     assert!(result.is_err());
+  }
+
+  fn one_row(id: i64) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let ids = Arc::new(arrow_array::Int64Array::from(vec![id]));
+    RecordBatch::try_new(schema, vec![ids]).unwrap()
+  }
+
+  #[tokio::test]
+  async fn test_create_if_absent_never_overwrites() {
+    let store = MemoryStore::new();
+    let path = DataPath::from(vec!["t"]);
+    for (id, created) in [(1, true), (2, false)] {
+      let batch = one_row(id);
+      let result = store.create_if_absent(path.clone(), batch.schema(), vec![batch]);
+      assert_eq!(result.await.unwrap(), created);
+    }
+    let stored: Vec<RecordBatch> = store
+      .get_batches(&path)
+      .await
+      .unwrap()
+      .try_collect()
+      .await
+      .unwrap();
+    assert_eq!(stored, [one_row(1)]);
+  }
+
+  /// Writers that create one dataset together each keep their row, and so do writers that skip the
+  /// engine's lock by creating it directly.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn test_concurrent_first_writes_keep_every_row() {
+    const WRITERS: i64 = 8;
+    for direct in [false, true] {
+      for _ in 0..300 {
+        let store = Arc::new(MemoryStore::new());
+        let start = Arc::new(tokio::sync::Barrier::new(WRITERS as usize));
+        let mut writers = tokio::task::JoinSet::new();
+        for id in 0..WRITERS {
+          let (store, start) = (store.clone(), start.clone());
+          writers.spawn(async move {
+            let (path, batch) = (DataPath::from(vec!["t"]), one_row(id));
+            start.wait().await;
+            if direct {
+              let batches = vec![batch.clone()];
+              let created = store.create_if_absent(path.clone(), batch.schema(), batches);
+              if !created.await.unwrap() {
+                store.append_batches(&path, vec![batch]).await.unwrap();
+              }
+            } else {
+              let metadata = bytes::Bytes::new();
+              let ingested = store.ingest(&path, batch.schema(), vec![batch], metadata);
+              ingested.await.unwrap();
+            }
+          });
+        }
+        while let Some(written) = writers.join_next().await {
+          written.unwrap();
+        }
+        let dataset = store.get(&DataPath::from(vec!["t"])).await.unwrap();
+        assert_eq!(dataset.total_records, WRITERS as usize);
+      }
+    }
   }
 
   #[tokio::test]
