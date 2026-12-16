@@ -1,6 +1,79 @@
 //! # sagitta
 //!
 //! Rust framework for building analytical data services on Arrow Flight and DataFusion.
+//!
+//! [`Sagitta::builder`] takes your parts and serves them over Flight and Flight SQL:
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//!
+//! use sagitta::{AccessLevel, Config, InMemoryUserStore, MemoryStore, Sagitta, TlsConfig};
+//!
+//! # async fn serve() -> anyhow::Result<()> {
+//! let mut users = InMemoryUserStore::new();
+//! users.add_user("ada", &std::env::var("ADA_PASSWORD")?, AccessLevel::FullAccess);
+//! Sagitta::builder()
+//!   .config(Config::default().with_tls(TlsConfig::new("tls.crt", "tls.key")))
+//!   .store(Arc::new(MemoryStore::new()))
+//!   .user_store(Arc::new(users))
+//!   .serve()
+//!   .await
+//! # }
+//! ```
+//!
+//! # The parts you can bring
+//!
+//! | Trait | Decides | Consulted by |
+//! | --- | --- | --- |
+//! | [`Store`] | where data lives, and what each caller sees of it | every RPC that reads or writes data |
+//! | [`UserStore`] | who a caller is, and whether it may write | every RPC but the health check |
+//! | [`StatementInterceptor`] | what one SQL statement does | `GetFlightInfo`, `DoGet` and `DoPut` with a Flight SQL command, and `CreatePreparedStatement` for a query |
+//! | [`SessionExtension`] | which SQL functions and optimizer rules exist | once, when the server is built |
+//! | [`CustomAction`] | an action of your own | `DoAction` and `ListActions` |
+//! | [`ExchangeHandler`] | a two-way stream of your own | `DoExchange` on its path |
+//!
+//! Start with a [`Store`]. Its docs map each call to the methods it reaches and say what must be
+//! atomic, and [`custom_store.rs`] is a small one.
+//!
+//! # Claiming a statement
+//!
+//! An interceptor sees each statement before the engine does. It can refuse one, answer it, or let
+//! it through:
+//!
+//! ```
+//! use sagitta::{QueryInterception, SqlError, SqlResult, StatementInterceptor};
+//!
+//! /// Lets clients read and insert, and nothing else.
+//! struct AppendOnly;
+//!
+//! #[async_trait::async_trait]
+//! impl StatementInterceptor for AppendOnly {
+//!   async fn intercept_update(&self, sql: &str) -> SqlResult<Option<i64>> {
+//!     if sql.trim_start().to_uppercase().starts_with("INSERT") {
+//!       return Ok(None);
+//!     }
+//!     Err(SqlError::PermissionDenied("tables are append-only".to_string()))
+//!   }
+//!
+//!   async fn intercept_query(&self, _: &str) -> SqlResult<Option<QueryInterception>> {
+//!     Ok(None)
+//!   }
+//! }
+//!
+//! # tokio::runtime::Runtime::new().unwrap().block_on(async {
+//! let refused = AppendOnly.intercept_update("DELETE FROM sales").await;
+//! assert!(matches!(refused, Err(SqlError::PermissionDenied(_))));
+//! # });
+//! ```
+//!
+//! # Versions
+//!
+//! Use the [`arrow_schema`], [`arrow_array`], [`arrow_flight`] and [`datafusion`] re-exported here:
+//! a type from another version of them is another type. Before 1.0 a minor version may break; the
+//! [changelog] says what to change.
+//!
+//! [`custom_store.rs`]: https://github.com/qualithm/sagitta-rs/blob/main/crates/sagitta/examples/custom_store.rs
+//! [changelog]: https://github.com/qualithm/sagitta-rs/blob/main/CHANGELOG.md
 
 #![warn(missing_docs)]
 
