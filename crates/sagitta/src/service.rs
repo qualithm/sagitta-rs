@@ -43,6 +43,40 @@ type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send 
 type BoxedRecordBatchStream =
   Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch, FlightError>> + Send + 'static>>;
 
+/// The action types sagitta answers itself, served or not, so none can be registered: the handler
+/// would never run, and `ListActions` would list the name twice.
+const BUILT_IN_ACTIONS: [&str; 11] = [
+  "healthcheck",
+  "echo",
+  "error",
+  "CreatePreparedStatement",
+  "ClosePreparedStatement",
+  "BeginTransaction",
+  "EndTransaction",
+  "BeginSavepoint",
+  "EndSavepoint",
+  "CancelFlightInfo",
+  "RenewFlightEndpoint",
+];
+
+/// Add `action` to `actions`.
+///
+/// # Panics
+///
+/// Panics when its type is a built-in action's or is in `actions` already.
+pub(crate) fn add_action(actions: &mut Vec<Arc<dyn CustomAction>>, action: Arc<dyn CustomAction>) {
+  let name = action.action_type();
+  assert!(
+    !BUILT_IN_ACTIONS.contains(&name),
+    "custom action {name} has the name of a built-in action"
+  );
+  assert!(
+    actions.iter().all(|a| a.action_type() != name),
+    "custom action {name} is registered twice"
+  );
+  actions.push(action);
+}
+
 /// Custom action handler for extending the server with application-specific
 /// DoAction RPCs.
 ///
@@ -86,9 +120,10 @@ type BoxedRecordBatchStream =
 /// Action types share a flat namespace with the built-in actions
 /// (`healthcheck`, `echo`, `error`, `CreatePreparedStatement`,
 /// `ClosePreparedStatement`, `BeginTransaction`, `EndTransaction`,
-/// `BeginSavepoint`, `EndSavepoint`, `CancelFlightInfo`). Use a
-/// distinctive, lowercase, snake_case name (e.g. `"reindex_table"`) to
-/// avoid collisions — built-in actions always take precedence.
+/// `BeginSavepoint`, `EndSavepoint`, `CancelFlightInfo`,
+/// `RenewFlightEndpoint`). Use a
+/// distinctive, lowercase, snake_case name (e.g. `"reindex_table"`):
+/// registering a built-in name or one already registered panics.
 ///
 /// # Errors
 ///
@@ -364,9 +399,14 @@ impl SagittaServiceBuilder {
 
   /// Register a custom action handler, discoverable via `ListActions` and invocable via
   /// `DoAction`.
+  ///
+  /// # Panics
+  ///
+  /// Panics when its [`action_type`](CustomAction::action_type) is a built-in action's or one
+  /// already registered.
   #[must_use]
   pub fn action(mut self, action: Arc<dyn CustomAction>) -> Self {
-    self.custom_actions.push(action);
+    add_action(&mut self.custom_actions, action);
     self
   }
 
@@ -504,8 +544,13 @@ impl SagittaService {
   ///
   /// The action is discoverable via `ListActions` and invocable via
   /// `DoAction`. Returns `self` for chaining.
+  ///
+  /// # Panics
+  ///
+  /// Panics when its [`action_type`](CustomAction::action_type) is a built-in action's or one
+  /// already registered.
   pub fn register_action(mut self, action: Arc<dyn CustomAction>) -> Self {
-    self.custom_actions.push(action);
+    add_action(&mut self.custom_actions, action);
     self
   }
 
@@ -1962,7 +2007,7 @@ impl FlightServiceTrait for SagittaService {
         }
 
         warn!(action_type = %other, "unknown action type");
-        Err(Status::invalid_argument(format!(
+        Err(Status::unimplemented(format!(
           "unknown action type: {other}"
         )))
       }
@@ -5544,6 +5589,65 @@ mod tests {
     }
   }
 
+  /// A custom action that answers nothing, under the name it holds.
+  struct NamedAction(&'static str);
+
+  #[tonic::async_trait]
+  impl CustomAction for NamedAction {
+    fn action_type(&self) -> &str {
+      self.0
+    }
+
+    fn description(&self) -> &str {
+      "does nothing"
+    }
+  }
+
+  #[tokio::test]
+  async fn test_actions_sagitta_does_not_serve_are_unimplemented() {
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let (service, _, token) = service_with_auth(store).await;
+    for name in ["RenewFlightEndpoint", "echo", "error", "nonsense"] {
+      let action = Action {
+        r#type: name.to_string(),
+        body: bytes::Bytes::new(),
+      };
+      let refused = service.do_action(token_request(action, &token)).await;
+      assert_eq!(refusal(refused).0, tonic::Code::Unimplemented, "{name}");
+    }
+  }
+
+  #[test]
+  fn test_an_action_name_is_registered_once_and_never_a_built_in() {
+    let refused = |name: &'static str| {
+      let mut actions: Vec<Arc<dyn CustomAction>> = vec![Arc::new(NamedAction("mine"))];
+      let add = std::panic::AssertUnwindSafe(|| {
+        add_action(&mut actions, Arc::new(NamedAction(name)));
+      });
+      std::panic::catch_unwind(add).is_err()
+    };
+    for name in BUILT_IN_ACTIONS {
+      assert!(refused(name), "{name}");
+    }
+    assert!(refused("mine"));
+    assert!(!refused("yours"));
+  }
+
+  #[tokio::test]
+  async fn test_list_actions_names_each_type_once() {
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let (service, _, token) = service_with_auth(store).await;
+    let service = service.register_action(Arc::new(NamedAction("mine")));
+    let listed = service.list_actions(token_request(Empty {}, &token)).await;
+    let listed: Vec<ActionType> = listed.unwrap().into_inner().try_collect().await.unwrap();
+    let mut names: Vec<String> = listed.into_iter().map(|action| action.r#type).collect();
+    assert!(names.iter().any(|name| name == "mine"));
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), count);
+  }
+
   #[tokio::test]
   async fn test_do_action_unknown_type() {
     use crate::MemoryStore;
@@ -5562,7 +5666,7 @@ mod tests {
       .await;
     match result {
       Ok(_) => panic!("expected error"),
-      Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
+      Err(status) => assert_eq!(status.code(), tonic::Code::Unimplemented),
     }
   }
 
