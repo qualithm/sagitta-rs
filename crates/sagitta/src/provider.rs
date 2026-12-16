@@ -293,15 +293,15 @@ impl TableProvider for StoreTableProvider {
     TableType::Base
   }
 
-  /// Advertise inexact pushdown for every filter so DataFusion forwards the
-  /// predicates to [`Self::scan`] (and thus to the [`Store`]) while still
-  /// re-applying them above the scan. Inexact keeps correctness independent of
-  /// how much a backend chooses to prune.
+  /// Report each filter as [`Store::filter_pushdown`] does for this path,
+  /// every one `Inexact` by default, so DataFusion forwards the predicates to
+  /// [`Self::scan`] (and thus to the [`Store`]) and re-applies all but the
+  /// ones the store applies exactly.
   fn supports_filters_pushdown(
     &self,
     filters: &[&Expr],
   ) -> DfResult<Vec<TableProviderFilterPushDown>> {
-    Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    Ok(self.store.filter_pushdown(&self.path, filters))
   }
 
   /// Plan a lazy scan: nothing is read until the plan executes, and then only
@@ -637,9 +637,12 @@ mod tests {
   /// pulled from it, the `scan_stream` calls, and the projections asked for.
   /// With `statistics`, it reports them when no filter is pushed and
   /// `filtered_statistics` otherwise, recording the filter count of each
-  /// request.
+  /// request. With `exact`, it reports every filter `Exact` and applies them
+  /// all. It records the limit of each scan.
   struct CountingStore {
     inner: MemoryStore,
+    exact: bool,
+    limits: StdMutex<Vec<Option<usize>>>,
     pulled: Arc<AtomicUsize>,
     opened: AtomicUsize,
     projections: StdMutex<Vec<Option<Vec<usize>>>>,
@@ -650,6 +653,18 @@ mod tests {
 
   #[async_trait]
   impl Store for CountingStore {
+    fn filter_pushdown(
+      &self,
+      _path: &DataPath,
+      filters: &[&Expr],
+    ) -> Vec<TableProviderFilterPushDown> {
+      let support = if self.exact {
+        TableProviderFilterPushDown::Exact
+      } else {
+        TableProviderFilterPushDown::Inexact
+      };
+      vec![support; filters.len()]
+    }
     async fn scan_statistics(
       &self,
       path: &DataPath,
@@ -677,7 +692,11 @@ mod tests {
         .lock()
         .unwrap()
         .push(req.projection.map(<[usize]>::to_vec));
+      self.limits.lock().unwrap().push(req.limit);
       let batches = self.get_batches(path).await?;
+      if self.exact {
+        return crate::project_stream(filter_stream(batches, req.filters), req);
+      }
       crate::project_stream(batches, req)
     }
     async fn get_batches(&self, path: &DataPath) -> crate::Result<SendableRecordBatchStream> {
@@ -745,6 +764,29 @@ mod tests {
     }
   }
 
+  /// Keep only the rows of `batches` that match every one of `filters`.
+  fn filter_stream(
+    batches: SendableRecordBatchStream,
+    filters: &[Expr],
+  ) -> SendableRecordBatchStream {
+    let schema = batches.schema();
+    let predicate = datafusion::logical_expr::utils::conjunction(filters.to_vec()).unwrap();
+    let df_schema = datafusion::common::DFSchema::try_from(schema.clone()).unwrap();
+    let predicate = SessionContext::new()
+      .create_physical_expr(predicate, &df_schema)
+      .unwrap();
+    let filtered = batches.map_ok(move |batch| {
+      let mask = predicate
+        .evaluate(&batch)
+        .unwrap()
+        .into_array(batch.num_rows())
+        .unwrap();
+      let mask = datafusion::common::cast::as_boolean_array(&mask).unwrap();
+      datafusion::arrow::compute::filter_record_batch(&batch, mask).unwrap()
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, filtered))
+  }
+
   /// A context over a counting store holding four batches of three rows.
   async fn counting_context() -> (SessionContext, Arc<CountingStore>) {
     counting_context_with(None, None).await
@@ -755,6 +797,16 @@ mod tests {
   async fn counting_context_with(
     statistics: Option<Statistics>,
     filtered_statistics: Option<Statistics>,
+  ) -> (SessionContext, Arc<CountingStore>) {
+    counting_context_over(statistics, filtered_statistics, false).await
+  }
+
+  /// [`counting_context_with`] over a store that, with `exact`, applies every
+  /// filter exactly.
+  async fn counting_context_over(
+    statistics: Option<Statistics>,
+    filtered_statistics: Option<Statistics>,
+    exact: bool,
   ) -> (SessionContext, Arc<CountingStore>) {
     let schema = Arc::new(Schema::new(vec![
       Field::new("id", DataType::Int64, false),
@@ -778,6 +830,8 @@ mod tests {
       .collect();
     let store = Arc::new(CountingStore {
       inner: MemoryStore::new(),
+      exact,
+      limits: StdMutex::default(),
       pulled: Arc::default(),
       opened: AtomicUsize::new(0),
       projections: StdMutex::default(),
@@ -1031,6 +1085,55 @@ mod tests {
     let batches = df.collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     assert_eq!(store.pulled.load(Ordering::SeqCst), 1);
+  }
+
+  /// Ids of the first column of `batches`, in order.
+  fn ids(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+      .iter()
+      .flat_map(|b| {
+        let ids = b
+          .column(0)
+          .as_any()
+          .downcast_ref::<arrow_array::Int64Array>()
+          .unwrap();
+        ids.values().to_vec()
+      })
+      .collect()
+  }
+
+  #[tokio::test]
+  async fn test_exact_filter_drops_the_filter_and_passes_the_limit() {
+    let (ctx, store) = counting_context_over(None, None, true).await;
+    let df = ctx
+      .sql("SELECT id FROM test_data WHERE id >= 4 LIMIT 2")
+      .await
+      .unwrap();
+    let plan = df.clone().create_physical_plan().await.unwrap();
+    let shown = datafusion::physical_plan::displayable(plan.as_ref())
+      .indent(true)
+      .to_string();
+    assert!(!shown.contains("FilterExec"), "{shown}");
+    let batches = df.collect().await.unwrap();
+    assert_eq!(ids(&batches), vec![4, 5]);
+    assert_eq!(*store.limits.lock().unwrap(), vec![Some(2)]);
+  }
+
+  #[tokio::test]
+  async fn test_inexact_filter_keeps_the_filter_and_withholds_the_limit() {
+    let (ctx, store) = counting_context().await;
+    let df = ctx
+      .sql("SELECT id FROM test_data WHERE id >= 4 LIMIT 2")
+      .await
+      .unwrap();
+    let plan = df.clone().create_physical_plan().await.unwrap();
+    let shown = datafusion::physical_plan::displayable(plan.as_ref())
+      .indent(true)
+      .to_string();
+    assert!(shown.contains("FilterExec"), "{shown}");
+    let batches = df.collect().await.unwrap();
+    assert_eq!(ids(&batches), vec![4, 5]);
+    assert_eq!(*store.limits.lock().unwrap(), vec![None]);
   }
 
   fn two_column_schema() -> Schema {
