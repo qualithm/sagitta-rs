@@ -89,6 +89,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+hex = "0.4"
 # Certificate generation for tests
 rcgen = "0.14.7"
 tempfile = "3.27.0"
