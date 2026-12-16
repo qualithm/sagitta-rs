@@ -301,7 +301,16 @@ impl TableProvider for StoreTableProvider {
     &self,
     filters: &[&Expr],
   ) -> DfResult<Vec<TableProviderFilterPushDown>> {
-    Ok(self.store.filter_pushdown(&self.path, filters))
+    let support = self.store.filter_pushdown(&self.path, filters);
+    if support.len() != filters.len() {
+      return internal_err!(
+        "Store::filter_pushdown for table {} returned {} entries for {} filters",
+        self.path,
+        support.len(),
+        filters.len()
+      );
+    }
+    Ok(support)
   }
 
   /// Plan a lazy scan: nothing is read until the plan executes, and then only
@@ -642,6 +651,7 @@ mod tests {
   struct CountingStore {
     inner: MemoryStore,
     exact: bool,
+    wrong_length: std::sync::atomic::AtomicBool,
     limits: StdMutex<Vec<Option<usize>>>,
     pulled: Arc<AtomicUsize>,
     opened: AtomicUsize,
@@ -658,6 +668,9 @@ mod tests {
       _path: &DataPath,
       filters: &[&Expr],
     ) -> Vec<TableProviderFilterPushDown> {
+      if self.wrong_length.load(Ordering::SeqCst) {
+        return vec![];
+      }
       let support = if self.exact {
         TableProviderFilterPushDown::Exact
       } else {
@@ -831,6 +844,7 @@ mod tests {
     let store = Arc::new(CountingStore {
       inner: MemoryStore::new(),
       exact,
+      wrong_length: std::sync::atomic::AtomicBool::new(false),
       limits: StdMutex::default(),
       pulled: Arc::default(),
       opened: AtomicUsize::new(0),
@@ -1119,6 +1133,44 @@ mod tests {
     assert_eq!(ids.len(), 2, "{ids:?}");
     assert!(ids.iter().all(|id| *id >= 4), "{ids:?}");
     assert_eq!(*store.limits.lock().unwrap(), vec![Some(2)]);
+  }
+
+  #[tokio::test]
+  async fn test_exact_filter_on_an_unprojected_column() {
+    let (ctx, store) = counting_context_over(None, None, true).await;
+    let batches = ctx
+      .sql("SELECT id FROM test_data WHERE value >= 2 LIMIT 2")
+      .await
+      .unwrap()
+      .collect()
+      .await
+      .unwrap();
+    let selected = ids(&batches);
+    assert_eq!(selected.len(), 2, "{selected:?}");
+    assert!(selected.iter().all(|id| *id >= 6), "{selected:?}");
+    assert_eq!(store.projections.lock().unwrap()[0], Some(vec![0]));
+    assert_eq!(*store.limits.lock().unwrap(), vec![Some(2)]);
+
+    let batches = ctx
+      .sql("SELECT COUNT(*) FROM test_data WHERE value >= 2")
+      .await
+      .unwrap()
+      .collect()
+      .await
+      .unwrap();
+    assert_eq!(ids(&batches), vec![6]);
+  }
+
+  #[tokio::test]
+  async fn test_filter_pushdown_of_the_wrong_length_fails() {
+    let (_ctx, store) = counting_context().await;
+    store.wrong_length.store(true, Ordering::SeqCst);
+    let provider = StoreTableProvider::new(store, DataPath::from(vec!["test", "data"]))
+      .await
+      .unwrap();
+    let filter = datafusion::prelude::col("id").gt(datafusion::prelude::lit(1_i64));
+    let err = provider.supports_filters_pushdown(&[&filter]).unwrap_err();
+    assert!(err.to_string().contains("Store::filter_pushdown"), "{err}");
   }
 
   #[tokio::test]

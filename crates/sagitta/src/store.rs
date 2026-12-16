@@ -30,7 +30,8 @@ pub struct ScanRequest<'a> {
   pub projection: Option<&'a [usize]>,
   /// Predicates DataFusion offered for pushdown. The engine re-applies every
   /// filter, so a store may honour any subset, except those
-  /// [`Store::filter_pushdown`] reported `Exact`, which the store must apply.
+  /// [`Store::filter_pushdown`] reported `Exact`, which the store must apply
+  /// before it projects: they may name columns outside `projection`.
   pub filters: &'a [Expr],
   /// The most rows the caller needs; a store may return more.
   pub limit: Option<usize>,
@@ -495,6 +496,12 @@ pub trait Store: Send + Sync {
   /// them, and a row that does not match reaches the client. Report `Exact`
   /// only for filters the store evaluates row by row, such as a time range
   /// or key equality, never for one it uses only to skip files.
+  ///
+  /// An exact filter may name columns the scan's projection leaves out, so
+  /// apply it before projecting; with an empty projection, as
+  /// `COUNT(*) ... WHERE` sends, count only the matching rows. Evaluate it with
+  /// SQL's null semantics: `DELETE` pushes `pred IS NOT TRUE`, which keeps the
+  /// rows where `pred` is null.
   ///
   /// The default reports every filter `Inexact`.
   fn filter_pushdown(
