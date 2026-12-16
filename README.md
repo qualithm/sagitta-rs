@@ -255,6 +255,7 @@ See the [`examples/`](crates/sagitta/examples/) directory for runnable examples:
 | Example                                                        | Description                       |
 | -------------------------------------------------------------- | --------------------------------- |
 | [`custom_server.rs`](crates/sagitta/examples/custom_server.rs) | Custom server with custom actions |
+| [`custom_store.rs`](crates/sagitta/examples/custom_store.rs)   | A `Store` of your own             |
 
 ```bash
 ALICE_PASSWORD=<password> BOB_PASSWORD=<password> cargo run --example custom_server

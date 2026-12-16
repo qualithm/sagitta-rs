@@ -90,6 +90,11 @@ tempfile = "3"
 criterion = { workspace = true }
 metrics-util = { version = "0.19", features = ["debugging"] }
 
+# Its tests run with the crate's.
+[[example]]
+name = "custom_store"
+test = true
+
 [[bench]]
 name = "sagitta_bench"
 harness = false
