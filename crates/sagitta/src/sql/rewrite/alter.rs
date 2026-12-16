@@ -250,7 +250,7 @@ impl SqlEngine {
 
     store.put(path.clone(), new_schema, new_batches).await?;
 
-    self.register_table_in_catalog(&path).await;
+    self.catalog.add_table(&path);
 
     info!(path = %path, "alter_table_executed");
 
