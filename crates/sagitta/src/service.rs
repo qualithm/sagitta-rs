@@ -17,7 +17,7 @@ use arrow_flight::{
   sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest, Any, Command,
     CommandPreparedStatementQuery, CommandPreparedStatementUpdate, DoPutPreparedStatementResult,
-    DoPutUpdateResult, TicketStatementQuery,
+    DoPutUpdateResult, ProstMessageExt, TicketStatementQuery,
   },
 };
 use arrow_ipc::writer::IpcWriteOptions;
@@ -1656,6 +1656,29 @@ impl SagittaService {
   }
 }
 
+/// The Flight SQL message `action` carries in its `Any` body.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` naming the action when its body is not an `Any`, or holds another
+/// message.
+#[allow(clippy::result_large_err)]
+fn unpack_action<M: ProstMessageExt>(action: &Action) -> Result<M, Status> {
+  let message = Any::decode(action.body.as_ref())
+    .map_err(|e| arrow_schema::ArrowError::from_external_error(Box::new(e)))
+    .and_then(|any| any.unpack());
+  let name = &action.r#type;
+  match message {
+    Ok(Some(message)) => Ok(message),
+    Ok(None) => Err(Status::invalid_argument(format!(
+      "{name} body holds another message"
+    ))),
+    Err(_) => Err(Status::invalid_argument(format!(
+      "{name} body does not decode"
+    ))),
+  }
+}
+
 /// Run `write` in a task of its own, so a client that cancels, times out or disconnects stops only
 /// its answer, never a write between two steps.
 ///
@@ -1987,19 +2010,7 @@ impl FlightServiceTrait for SagittaService {
       "CreatePreparedStatement" => {
         debug!("CreatePreparedStatement action");
 
-        // Decode the request from Any wrapper
-        let any = Any::decode(action.body.as_ref())
-          .map_err(|e| Status::invalid_argument(format!("failed to decode Any: {e}")))?;
-        let request: ActionCreatePreparedStatementRequest = any
-          .unpack()
-          .map_err(|e| {
-            Status::invalid_argument(format!(
-              "failed to decode CreatePreparedStatement request: {e}"
-            ))
-          })?
-          .ok_or_else(|| {
-            Status::invalid_argument("action body is not CreatePreparedStatement request")
-          })?;
+        let request: ActionCreatePreparedStatementRequest = unpack_action(&action)?;
 
         // Create the prepared statement
         let mut result = self
@@ -2027,19 +2038,7 @@ impl FlightServiceTrait for SagittaService {
       "ClosePreparedStatement" => {
         debug!("ClosePreparedStatement action");
 
-        // Decode the request from Any wrapper
-        let any = Any::decode(action.body.as_ref())
-          .map_err(|e| Status::invalid_argument(format!("failed to decode Any: {e}")))?;
-        let request: ActionClosePreparedStatementRequest = any
-          .unpack()
-          .map_err(|e| {
-            Status::invalid_argument(format!(
-              "failed to decode ClosePreparedStatement request: {e}"
-            ))
-          })?
-          .ok_or_else(|| {
-            Status::invalid_argument("action body is not ClosePreparedStatement request")
-          })?;
+        let request: ActionClosePreparedStatementRequest = unpack_action(&action)?;
 
         // Close the prepared statement
         self
@@ -5736,6 +5735,27 @@ mod tests {
     }
     assert!(refused("mine"));
     assert!(!refused("yours"));
+  }
+
+  #[tokio::test]
+  async fn test_an_action_body_that_does_not_fit_is_the_callers_fault() {
+    use arrow_flight::sql::CommandGetCatalogs;
+
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let (service, _, token) = service_with_auth(store).await;
+    let other = CommandGetCatalogs {}.as_any().encode_to_vec();
+    for name in ["CreatePreparedStatement", "ClosePreparedStatement"] {
+      for body in [b"not an any".to_vec(), other.clone()] {
+        let action = Action {
+          r#type: name.to_string(),
+          body: body.into(),
+        };
+        let refused = service.do_action(token_request(action, &token)).await;
+        let (code, message) = refusal(refused);
+        assert_eq!(code, tonic::Code::InvalidArgument);
+        assert!(message.contains(name), "{message}");
+      }
+    }
   }
 
   #[tokio::test]
