@@ -1,10 +1,13 @@
 //! Pluggable statement interception for the SQL engine.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use datafusion::arrow::array::ArrayData;
+use datafusion::arrow::compute::take_record_batch;
 use datafusion::common::ScalarValue;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::memory::MemoryStream;
@@ -52,11 +55,25 @@ impl QueryInterception {
     }
   }
 
-  /// Arrow memory the result holds now: the batches, or nothing for a stream.
+  /// Arrow memory the result keeps alive now: every buffer its batches point
+  /// into, each counted once and whole, or nothing for a stream.
   pub(crate) fn held_bytes(&self) -> usize {
     match self {
-      Self::Batches { batches, .. } => batches.iter().map(|b| b.get_array_memory_size()).sum(),
+      Self::Batches { batches, .. } => referenced_bytes(batches),
       Self::Stream(_) => 0,
+    }
+  }
+
+  /// The result with every batch copied that keeps far more memory alive than
+  /// its rows fill, so holding a small slice does not hold the batch it was cut
+  /// from.
+  pub(crate) fn compacted(self) -> Self {
+    match self {
+      Self::Batches { schema, batches } => Self::Batches {
+        schema,
+        batches: batches.into_iter().map(compact_batch).collect(),
+      },
+      stream @ Self::Stream(_) => stream,
     }
   }
 
@@ -70,6 +87,45 @@ impl QueryInterception {
       Self::Stream(stream) => Ok(stream),
     }
   }
+}
+
+/// A batch is copied only when it keeps at least this much memory alive.
+const COMPACT_MIN_BYTES: usize = 64 * 1024;
+
+/// `batch`, copied when the buffers it points into are more than twice the size
+/// of its rows.
+fn compact_batch(batch: RecordBatch) -> RecordBatch {
+  let held = referenced_bytes(std::slice::from_ref(&batch));
+  let used = batch.columns().iter().fold(0, |total: usize, column| {
+    let used = column.to_data().get_slice_memory_size();
+    total.saturating_add(used.unwrap_or(usize::MAX))
+  });
+  if held < COMPACT_MIN_BYTES || held / 2 <= used {
+    return batch;
+  }
+  let rows = UInt64Array::from_iter_values(0..batch.num_rows() as u64);
+  take_record_batch(&batch, &rows).unwrap_or(batch)
+}
+
+/// Bytes of every distinct buffer `batches` point into, each counted whole.
+fn referenced_bytes(batches: &[RecordBatch]) -> usize {
+  fn add(data: &ArrayData, buffers: &mut HashMap<usize, usize>) {
+    for buffer in data
+      .buffers()
+      .iter()
+      .chain(data.nulls().map(|nulls| nulls.buffer()))
+    {
+      buffers.insert(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+    }
+    for child in data.child_data() {
+      add(child, buffers);
+    }
+  }
+  let mut buffers = HashMap::new();
+  for column in batches.iter().flat_map(RecordBatch::columns) {
+    add(&column.to_data(), &mut buffers);
+  }
+  buffers.values().sum()
 }
 
 /// Request context describing the caller that issued a request.

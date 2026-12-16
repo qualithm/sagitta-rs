@@ -89,9 +89,10 @@ pub struct TlsConfig {
   #[serde(default)]
   pub client_auth_optional: bool,
 
-  /// How often (seconds) the certificate and key files are checked for
-  /// changes and the served identity rebuilt; new connections present the new
-  /// certificate without a restart. 0 disables reloading. Defaults to 300.
+  /// How often (seconds) the certificate, key and client CA files are checked
+  /// for changes and reloaded; new connections present the new certificate, and
+  /// are verified against the new CA, without a restart. 0 disables reloading.
+  /// Defaults to 300.
   #[serde(default = "default_cert_reload_interval_secs")]
   pub cert_reload_interval_secs: u64,
 

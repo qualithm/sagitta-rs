@@ -12,6 +12,7 @@ use arrow_schema::{DataType, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
+use datafusion::common::Statistics;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::Expr;
@@ -303,6 +304,28 @@ pub trait Store: Send + Sync {
       return project_stream(stream, &ScanRequest::new(Some(&[]), &[], None));
     }
     Ok(stream)
+  }
+
+  /// Statistics for the rows a scan of `path` with `filters` pushed down
+  /// would read: the row count and, per column of the dataset's full schema
+  /// in schema order, min, max and null count.
+  ///
+  /// The SQL engine calls this while it plans a scan, and answers `COUNT(*)`,
+  /// `MIN` and `MAX` from statistics marked exact without opening the scan.
+  /// Mark a value exact only when it holds for exactly the rows the scan
+  /// would return: with filters, only when every file or partition the scan
+  /// keeps lies wholly inside them; otherwise mark it inexact. Statistics
+  /// whose column count differs from the schema keep only the row count.
+  ///
+  /// The default returns `None`: no statistics, so every aggregate scans.
+  ///
+  /// # Errors
+  ///
+  /// Returns `Error::NotFound` if the dataset does not exist, or the error
+  /// reading the statistics fails with.
+  async fn scan_statistics(&self, path: &DataPath, filters: &[Expr]) -> Result<Option<Statistics>> {
+    let _ = (path, filters);
+    Ok(None)
   }
 
   /// Store a dataset with its schema and data.
@@ -787,6 +810,13 @@ mod tests {
     let batches = collect_stream(stream).await;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     assert_eq!(batches[0].num_columns(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_default_scan_statistics_reports_none() {
+    let store = make_store_with_data().await;
+    let stats = store.scan_statistics(&test_path(), &[]).await.unwrap();
+    assert!(stats.is_none());
   }
 
   #[tokio::test]

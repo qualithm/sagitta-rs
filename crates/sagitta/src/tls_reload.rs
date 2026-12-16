@@ -1,18 +1,19 @@
-//! Hot-reloading server certificate for Flight TLS.
+//! Hot-reloading server identity and client CA for Flight TLS.
 //!
-//! cert-manager (and rotation generally) rewrites the cert/key files in place;
-//! a rustls [`ServerConfig`] built once at startup would keep serving the old
-//! certificate until the process restarts. [`ReloadingCertResolver`] instead
-//! reads the active identity from a shared holder on every new connection, and
-//! [`watch_identity`] rebuilds that identity whenever the files' mtimes change.
-//! Established connections keep the identity they negotiated.
+//! cert-manager (and rotation generally) rewrites the cert, key and CA files in
+//! place; a rustls [`ServerConfig`] built once at startup would keep serving the
+//! old certificate, and trusting the old CA, until the process restarts.
+//! [`ReloadingTls`] instead hands each new connection the config built from the
+//! files as last loaded, and its watcher rebuilds that config whenever their
+//! mtimes change. Established connections keep what they negotiated.
 
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
@@ -21,43 +22,148 @@ use tracing::{error, info};
 
 use crate::config::TlsConfig;
 
-/// A certificate resolver that serves whichever identity was loaded most
-/// recently. Cloning shares the holder.
-#[derive(Debug, Clone)]
-pub struct ReloadingCertResolver {
-  active: Arc<RwLock<Arc<CertifiedKey>>>,
+/// The listener's TLS state: the identity it serves and the CA it verifies
+/// clients against, each as last loaded from disk. Cloning shares the state.
+#[derive(Clone)]
+pub(crate) struct ReloadingTls {
+  tls: TlsConfig,
+  active: Arc<RwLock<Arc<ServerConfig>>>,
+  loaded: Arc<Mutex<Loaded>>,
 }
 
-impl ReloadingCertResolver {
-  /// Load the initial identity from `cert_path`/`key_path`.
+/// What the active config was built from.
+struct Loaded {
+  identity: Arc<CertifiedKey>,
+  identity_mtimes: [Option<SystemTime>; 2],
+  verifier: Option<Arc<dyn ClientCertVerifier>>,
+  ca_mtime: Option<SystemTime>,
+}
+
+impl ReloadingTls {
+  /// Load the identity, and the client CA when `tls` names one.
   ///
   /// # Errors
   ///
-  /// Returns an error if the files cannot be read or contain no usable
-  /// PEM-encoded certificate chain and private key.
-  pub fn from_paths(cert_path: &str, key_path: &str) -> anyhow::Result<Self> {
-    let identity = load_certified_key(cert_path, key_path)?;
+  /// Returns an error if a file cannot be read or holds no usable PEM.
+  pub(crate) fn load(tls: &TlsConfig) -> anyhow::Result<Self> {
+    // Read the mtimes first, so a rewrite during the load is seen as a change.
+    let identity_mtimes = [mtime(&tls.cert_path), mtime(&tls.key_path)];
+    let ca_mtime = tls.ca_path.as_deref().and_then(mtime);
+    let identity = Arc::new(load_certified_key(&tls.cert_path, &tls.key_path)?);
+    let verifier = match &tls.ca_path {
+      None => None,
+      Some(ca_path) => Some(load_client_verifier(ca_path, tls.client_auth_optional)?),
+    };
+    let loaded = Loaded {
+      identity,
+      identity_mtimes,
+      verifier,
+      ca_mtime,
+    };
     Ok(Self {
-      active: Arc::new(RwLock::new(Arc::new(identity))),
+      tls: tls.clone(),
+      active: Arc::new(RwLock::new(loaded.server_config())),
+      loaded: Arc::new(Mutex::new(loaded)),
     })
   }
 
-  /// Swap in a freshly loaded identity.
-  pub(crate) fn replace(&self, identity: CertifiedKey) {
-    let mut guard = self.active.write().expect("cert resolver lock poisoned");
-    *guard = Arc::new(identity);
-  }
-}
-
-impl ResolvesServerCert for ReloadingCertResolver {
-  fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-    Some(
+  /// The acceptor for one new connection, over the files as last loaded.
+  pub(crate) fn acceptor(&self) -> TlsAcceptor {
+    TlsAcceptor::from(
       self
         .active
         .read()
-        .expect("cert resolver lock poisoned")
+        .expect("tls config lock poisoned")
         .clone(),
     )
+  }
+
+  /// Spawn a task that reloads changed files every `cert_reload_interval_secs`,
+  /// or nothing when that is 0. The files are read off the async workers.
+  pub(crate) fn watch(&self) {
+    if self.tls.cert_reload_interval_secs == 0 {
+      return;
+    }
+    let this = self.clone();
+    tokio::spawn(async move {
+      let interval = Duration::from_secs(this.tls.cert_reload_interval_secs);
+      let mut ticker = tokio::time::interval(interval);
+      ticker.tick().await;
+      loop {
+        ticker.tick().await;
+        let this = this.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || this.reload_changed()).await {
+          error!(error = %e, "tls_reload_task_failed");
+        }
+      }
+    });
+  }
+
+  /// Reload whichever of the identity and the client CA changed on disk. One
+  /// that fails to load is logged and tried again on the next call, and what it
+  /// replaces stays in use.
+  fn reload_changed(&self) {
+    let mut loaded = self.loaded.lock().expect("tls files lock poisoned");
+    let mut changed = false;
+
+    let (cert_path, key_path) = (&self.tls.cert_path, &self.tls.key_path);
+    let identity_mtimes = [mtime(cert_path), mtime(key_path)];
+    if identity_mtimes != loaded.identity_mtimes {
+      match load_certified_key(cert_path, key_path) {
+        Ok(identity) => {
+          loaded.identity = Arc::new(identity);
+          loaded.identity_mtimes = identity_mtimes;
+          changed = true;
+          info!(cert_path, key_path, "tls_identity_reloaded");
+        }
+        // A partially-written rotation must not take the listener down.
+        Err(e) => error!(cert_path, key_path, error = %e, "tls_identity_reload_failed"),
+      }
+    }
+
+    if let Some(ca_path) = &self.tls.ca_path {
+      let ca_mtime = mtime(ca_path);
+      if ca_mtime != loaded.ca_mtime {
+        match load_client_verifier(ca_path, self.tls.client_auth_optional) {
+          Ok(verifier) => {
+            loaded.verifier = Some(verifier);
+            loaded.ca_mtime = ca_mtime;
+            changed = true;
+            info!(ca_path, "tls_client_ca_reloaded");
+          }
+          Err(e) => error!(ca_path, error = %e, "tls_client_ca_reload_failed"),
+        }
+      }
+    }
+
+    if changed {
+      *self.active.write().expect("tls config lock poisoned") = loaded.server_config();
+    }
+  }
+}
+
+impl Loaded {
+  /// A config over this identity and verifier. Each one starts with no resumable
+  /// sessions, so a client the new CA does not trust cannot resume its way in.
+  fn server_config(&self) -> Arc<ServerConfig> {
+    let builder = ServerConfig::builder();
+    let builder = match &self.verifier {
+      None => builder.with_no_client_auth(),
+      Some(verifier) => builder.with_client_cert_verifier(verifier.clone()),
+    };
+    let mut config = builder.with_cert_resolver(Arc::new(FixedCert(self.identity.clone())));
+    config.alpn_protocols.push(b"h2".to_vec());
+    Arc::new(config)
+  }
+}
+
+/// Serves one identity to every client.
+#[derive(Debug)]
+struct FixedCert(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for FixedCert {
+  fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    Some(self.0.clone())
   }
 }
 
@@ -77,7 +183,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// Load a certificate chain and private key from PEM files.
-pub(crate) fn load_certified_key(cert_path: &str, key_path: &str) -> anyhow::Result<CertifiedKey> {
+fn load_certified_key(cert_path: &str, key_path: &str) -> anyhow::Result<CertifiedKey> {
   let cert_pem = std::fs::read(cert_path)?;
   let key_pem = std::fs::read(key_path)?;
 
@@ -95,148 +201,168 @@ pub(crate) fn load_certified_key(cert_path: &str, key_path: &str) -> anyhow::Res
     .map_err(|e| anyhow::anyhow!("certificate/key pair is not usable: {e}"))
 }
 
-/// Build a rustls [`ServerConfig`] whose certificate is re-read from a shared
-/// holder on every new connection.
-///
-/// # Errors
-///
-/// Returns an error if the identity or the client CA root cannot be loaded.
-pub fn reloading_server_config(
-  tls: &TlsConfig,
-  resolver: ReloadingCertResolver,
-) -> anyhow::Result<ServerConfig> {
-  let builder = ServerConfig::builder();
-
-  let builder = match &tls.ca_path {
-    None => builder.with_no_client_auth(),
-    Some(ca_path) => {
-      let ca_pem = std::fs::read(ca_path)?;
-      let mut roots = RootCertStore::empty();
-      let (added, _) = roots.add_parsable_certificates(
-        CertificateDer::pem_slice_iter(&ca_pem)
-          .collect::<Result<Vec<_>, _>>()
-          .map_err(|e| anyhow::anyhow!("parsing CA certificates from {ca_path}: {e}"))?,
-      );
-      if added == 0 {
-        anyhow::bail!("no PEM certificates found in {ca_path}");
-      }
-      let verifier = if tls.client_auth_optional {
-        WebPkiClientVerifier::builder(roots.into()).allow_unauthenticated()
-      } else {
-        WebPkiClientVerifier::builder(roots.into())
-      }
-      .build()
-      .map_err(|e| anyhow::anyhow!("building client certificate verifier: {e}"))?;
-      builder.with_client_cert_verifier(verifier)
-    }
-  };
-
-  let mut config = builder.with_cert_resolver(Arc::new(resolver));
-  config.alpn_protocols.push(b"h2".to_vec());
-  Ok(config)
-}
-
-/// Spawn a task that rebuilds the resolver's identity whenever the cert or key
-/// file's mtime changes. A rewrite that fails to load is logged and skipped —
-/// the previous identity keeps being served.
-pub fn watch_identity(
-  resolver: ReloadingCertResolver,
-  cert_path: String,
-  key_path: String,
-  interval_secs: u64,
-) {
-  if interval_secs == 0 {
-    return;
+/// A verifier for client certificates signed by any CA in the bundle at `ca_path`.
+fn load_client_verifier(
+  ca_path: &str,
+  optional: bool,
+) -> anyhow::Result<Arc<dyn ClientCertVerifier>> {
+  let ca_pem = std::fs::read(ca_path)?;
+  let mut roots = RootCertStore::empty();
+  let (added, _) = roots.add_parsable_certificates(
+    CertificateDer::pem_slice_iter(&ca_pem)
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|e| anyhow::anyhow!("parsing CA certificates from {ca_path}: {e}"))?,
+  );
+  if added == 0 {
+    anyhow::bail!("no PEM certificates found in {ca_path}");
   }
-
-  tokio::spawn(async move {
-    let paths = [PathBuf::from(&cert_path), PathBuf::from(&key_path)];
-    let mut last = mtimes(&paths);
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-    ticker.tick().await;
-
-    loop {
-      ticker.tick().await;
-      let current = mtimes(&paths);
-      if current == last {
-        continue;
-      }
-      match load_certified_key(&cert_path, &key_path) {
-        Ok(identity) => {
-          resolver.replace(identity);
-          info!(cert_path, key_path, "reloaded TLS identity");
-          last = current;
-        }
-        Err(e) => {
-          // A partially-written rotation must not take the listener down.
-          error!(cert_path, key_path, error = %e, "TLS identity reload failed; keeping previous certificate");
-        }
-      }
-    }
-  });
+  let mut builder = WebPkiClientVerifier::builder_with_provider(roots.into(), ring_provider());
+  if optional {
+    builder = builder.allow_unauthenticated();
+  }
+  builder
+    .build()
+    .map_err(|e| anyhow::anyhow!("building client certificate verifier: {e}"))
 }
 
-/// Pair of file mtimes; `None` entries compare unequal so a missing file
-/// triggers a (logging) reload attempt.
-fn mtimes(paths: &[PathBuf]) -> [Option<SystemTime>; 2] {
-  [
-    std::fs::metadata(&paths[0]).and_then(|m| m.modified()).ok(),
-    std::fs::metadata(&paths[1]).and_then(|m| m.modified()).ok(),
-  ]
-}
-
-/// Build a [`TlsAcceptor`] whose served identity follows `resolver`.
-pub fn reloading_acceptor(config: ServerConfig) -> TlsAcceptor {
-  TlsAcceptor::from(Arc::new(config))
+/// When the file at `path` was last modified; `None` when it cannot be read.
+fn mtime(path: impl AsRef<Path>) -> Option<SystemTime> {
+  std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
 
-  #[test]
-  fn resolver_serves_replaced_identity() {
-    let dir = tempfile::tempdir().unwrap();
-    let cert_path = dir.path().join("tls.crt");
-    let key_path = dir.path().join("tls.key");
-
-    write_self_signed(&cert_path, &key_path, "first");
-    let resolver =
-      ReloadingCertResolver::from_paths(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
-        .unwrap();
-
-    let first = resolver
-      .active
-      .read()
-      .expect("cert resolver lock poisoned")
-      .clone()
-      .cert[0]
-      .clone();
-
-    write_self_signed(&cert_path, &key_path, "second");
-    let reloaded =
-      load_certified_key(cert_path.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
-    resolver.replace(reloaded);
-
-    let second = resolver
-      .active
-      .read()
-      .expect("cert resolver lock poisoned")
-      .clone()
-      .cert[0]
-      .clone();
-    assert_ne!(first, second);
+  struct Files {
+    dir: tempfile::TempDir,
+    tls: TlsConfig,
   }
 
-  fn write_self_signed(cert_path: &std::path::Path, key_path: &std::path::Path, cn: &str) {
-    let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    params
-      .distinguished_name
-      .push(rcgen::DnType::CommonName, cn);
+  impl Files {
+    fn new() -> Self {
+      let dir = tempfile::tempdir().unwrap();
+      let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+      let tls = toml::from_str(&format!(
+        "cert_path = \"{}\"\nkey_path = \"{}\"\nca_path = \"{}\"\n",
+        path("tls.crt"),
+        path("tls.key"),
+        path("ca.crt")
+      ))
+      .unwrap();
+      let files = Self { dir, tls };
+      files.write_identity("first");
+      files.write("ca.crt", &self_signed("ca-one").0);
+      files
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+      let path = self.dir.path().join(name);
+      // Move the mtime on even where the clock is coarser than the test.
+      let last = mtime(&path);
+      std::fs::write(&path, contents).unwrap();
+      if let Some(last) = last {
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(last + Duration::from_secs(2)).unwrap();
+      }
+    }
+
+    fn write_identity(&self, cn: &str) {
+      let (cert, key) = self_signed(cn);
+      self.write("tls.crt", &cert);
+      self.write("tls.key", &key);
+    }
+  }
+
+  fn self_signed(cn: &str) -> (String, String) {
+    let params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
     let key_pair = rcgen::KeyPair::generate().unwrap();
     let cert = params.self_signed(&key_pair).unwrap();
-    std::fs::write(cert_path, cert.pem()).unwrap();
-    std::fs::write(key_path, key_pair.serialize_pem()).unwrap();
+    (cert.pem(), key_pair.serialize_pem())
+  }
+
+  /// The config new connections get, the served leaf and the verifier.
+  fn snapshot(
+    tls: &ReloadingTls,
+  ) -> (
+    Arc<ServerConfig>,
+    CertificateDer<'static>,
+    Arc<dyn ClientCertVerifier>,
+  ) {
+    let active = tls.active.read().unwrap().clone();
+    let loaded = tls.loaded.lock().unwrap();
+    (
+      active,
+      loaded.identity.cert[0].clone(),
+      loaded.verifier.clone().unwrap(),
+    )
+  }
+
+  #[test]
+  fn unchanged_files_keep_the_active_config() {
+    let files = Files::new();
+    let tls = ReloadingTls::load(&files.tls).unwrap();
+    let (before, ..) = snapshot(&tls);
+    tls.reload_changed();
+    assert!(Arc::ptr_eq(&before, &snapshot(&tls).0));
+  }
+
+  #[test]
+  fn a_new_ca_replaces_the_verifier_and_keeps_the_identity() {
+    let files = Files::new();
+    let tls = ReloadingTls::load(&files.tls).unwrap();
+    let (config, leaf, verifier) = snapshot(&tls);
+
+    files.write("ca.crt", "not a certificate");
+    tls.reload_changed();
+    let kept = snapshot(&tls);
+    assert!(Arc::ptr_eq(&config, &kept.0));
+    assert!(Arc::ptr_eq(&verifier, &kept.2));
+
+    let bundle = self_signed("ca-one").0 + &self_signed("ca-two").0;
+    files.write("ca.crt", &bundle);
+    tls.reload_changed();
+    let reloaded = snapshot(&tls);
+    assert!(!Arc::ptr_eq(&config, &reloaded.0));
+    assert!(!Arc::ptr_eq(&verifier, &reloaded.2));
+    assert_eq!(leaf, reloaded.1);
+  }
+
+  #[test]
+  fn a_bad_ca_does_not_hold_back_a_new_identity() {
+    let files = Files::new();
+    let tls = ReloadingTls::load(&files.tls).unwrap();
+    let (_, leaf, verifier) = snapshot(&tls);
+
+    files.write("ca.crt", "");
+    files.write_identity("second");
+    tls.reload_changed();
+    let reloaded = snapshot(&tls);
+    assert_ne!(leaf, reloaded.1);
+    assert!(Arc::ptr_eq(&verifier, &reloaded.2));
+  }
+
+  #[test]
+  fn a_mismatched_identity_is_kept_out_until_it_is_fixed() {
+    let files = Files::new();
+    let tls = ReloadingTls::load(&files.tls).unwrap();
+    let (_, leaf, _) = snapshot(&tls);
+
+    files.write("tls.key", &self_signed("other").1);
+    tls.reload_changed();
+    assert_eq!(leaf, snapshot(&tls).1);
+
+    files.write_identity("second");
+    tls.reload_changed();
+    assert_ne!(leaf, snapshot(&tls).1);
+  }
+
+  #[test]
+  fn load_refuses_a_missing_or_empty_ca() {
+    let files = Files::new();
+    files.write("ca.crt", "");
+    assert!(ReloadingTls::load(&files.tls).is_err());
+    std::fs::remove_file(files.dir.path().join("ca.crt")).unwrap();
+    assert!(ReloadingTls::load(&files.tls).is_err());
   }
 }
