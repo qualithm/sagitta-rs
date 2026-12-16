@@ -385,7 +385,9 @@ impl Sagitta {
       .with_max_concurrent_authentications(config.server.max_concurrent_authentications)
       .with_demo_rpcs(config.enable_demo_rpcs);
 
-    service = service.with_ipc_limits(config.server.ipc_limits());
+    service = service
+      .with_ipc_limits(config.server.ipc_limits())
+      .with_canonical_types(config.server.canonical_types);
 
     let mut server = transport(&config.server);
     let max_connections = config.server.max_connections;

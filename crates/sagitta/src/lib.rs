@@ -27,6 +27,7 @@ mod store;
 mod ticket;
 mod tls_reload;
 mod types;
+mod wire;
 
 pub use auth::{
   AccessLevel, AuthToken, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS_PER_USER, InMemoryUserStore,

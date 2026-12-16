@@ -208,6 +208,11 @@ pub struct ServerConfig {
   #[serde(default = "default_max_connection_age_secs")]
   pub max_connection_age_secs: u64,
 
+  /// Whether results send each string, binary or list view column as the plain type it views, which
+  /// clients without view types, such as apache-arrow JS, can decode. Defaults to true.
+  #[serde(default = "default_canonical_types")]
+  pub canonical_types: bool,
+
   /// The most one compressed Arrow IPC message may declare it decompresses to, in bytes. Raise it
   /// with a larger gRPC message limit.
   #[serde(default = "default_max_decompressed_message_bytes")]
@@ -278,6 +283,7 @@ impl Default for ServerConfig {
       http2_keepalive_timeout_secs: default_http2_keepalive_timeout_secs(),
       max_connections: 0,
       max_connection_age_secs: default_max_connection_age_secs(),
+      canonical_types: default_canonical_types(),
       max_decompressed_message_bytes: default_max_decompressed_message_bytes(),
       max_decoded_stream_bytes: 0,
       max_concurrent_authentications: crate::service::default_max_concurrent_authentications(),
@@ -301,6 +307,10 @@ impl ServerConfig {
       max_decoded_stream_bytes: self.max_decoded_stream_bytes,
     }
   }
+}
+
+fn default_canonical_types() -> bool {
+  true
 }
 
 fn default_max_concurrent_streams() -> u32 {
@@ -723,6 +733,7 @@ handle_idle_timeout_ms = 1500
       4 * 1024 * 1024
     );
     assert_eq!(config.server.max_encoding_message_size_bytes, 0);
+    assert!(config.server.canonical_types);
     assert_eq!(config.server.max_connection_age_secs, 300);
     assert_eq!(config.server.ipc_limits(), IpcLimits::default());
     assert_eq!(
