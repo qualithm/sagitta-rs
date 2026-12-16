@@ -5,17 +5,21 @@ use std::sync::Arc;
 use crate::DataPath;
 use crate::Store;
 use crate::store::ScanRequest;
-use arrow_schema::SchemaRef;
+use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
-use datafusion::common::Result as DfResult;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{Result as DfResult, Statistics, internal_err};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::TableProviderFilterPushDown;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::physical_plan::{
+  DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, StatisticsArgs,
+};
 use datafusion::prelude::Expr;
 use futures::TryStreamExt;
 
@@ -61,6 +65,96 @@ impl PartitionStream for StoreScan {
     .try_flatten();
     Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), opened))
   }
+}
+
+/// A store scan that reports the statistics [`Store::scan_statistics`] gave
+/// for it, so the optimizer can answer aggregates from exact ones.
+#[derive(Debug)]
+struct StatisticsExec {
+  inner: Arc<dyn ExecutionPlan>,
+  statistics: Arc<Statistics>,
+}
+
+impl DisplayAs for StatisticsExec {
+  fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    self.inner.fmt_as(t, f)?;
+    write!(f, ", store_statistics=true")
+  }
+}
+
+impl ExecutionPlan for StatisticsExec {
+  fn name(&self) -> &str {
+    "StatisticsExec"
+  }
+
+  fn properties(&self) -> &Arc<PlanProperties> {
+    self.inner.properties()
+  }
+
+  fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+    vec![]
+  }
+
+  fn apply_expressions(
+    &self,
+    _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+  ) -> DfResult<TreeNodeRecursion> {
+    Ok(TreeNodeRecursion::Continue)
+  }
+
+  fn with_new_children(
+    self: Arc<Self>,
+    children: Vec<Arc<dyn ExecutionPlan>>,
+  ) -> DfResult<Arc<dyn ExecutionPlan>> {
+    if children.is_empty() {
+      Ok(self)
+    } else {
+      internal_err!("StatisticsExec has no children to replace")
+    }
+  }
+
+  fn execute(
+    &self,
+    partition: usize,
+    ctx: Arc<TaskContext>,
+  ) -> DfResult<SendableRecordBatchStream> {
+    self.inner.execute(partition, ctx)
+  }
+
+  fn metrics(&self) -> Option<MetricsSet> {
+    self.inner.metrics()
+  }
+
+  fn fetch(&self) -> Option<usize> {
+    self.inner.fetch()
+  }
+
+  fn statistics_from_inputs(
+    &self,
+    _input_stats: &[Arc<Statistics>],
+    _args: &StatisticsArgs,
+  ) -> DfResult<Arc<Statistics>> {
+    Ok(self.statistics.clone())
+  }
+}
+
+/// Fit table-wide `statistics` to a scan's `projection` and `limit`. Column
+/// statistics that do not match `schema` are dropped as unknown.
+fn scan_statistics(
+  mut statistics: Statistics,
+  schema: &Schema,
+  projection: Option<&[usize]>,
+  limit: Option<usize>,
+) -> DfResult<Statistics> {
+  if statistics.column_statistics.len() != schema.fields().len() {
+    statistics.column_statistics = Statistics::unknown_column(schema);
+  }
+  if projection.is_some() {
+    statistics.total_byte_size = statistics.total_byte_size.to_inexact();
+  }
+  statistics
+    .project(projection.as_ref())
+    .with_fetch(limit, 0, 1)
 }
 
 /// A DataFusion `TableProvider` backed by a [`Store`] entry.
@@ -128,6 +222,8 @@ impl TableProvider for StoreTableProvider {
   /// Plan a lazy scan: nothing is read until the plan executes, and then only
   /// the projected columns, through [`Store::scan_stream`]. An empty
   /// projection, as `COUNT(*)` sends, reaches the store as row counts only.
+  /// Statistics from [`Store::scan_statistics`] are read now and reported on
+  /// the plan.
   async fn scan(
     &self,
     _state: &dyn Session,
@@ -147,8 +243,27 @@ impl TableProvider for StoreTableProvider {
       filters: filters.to_vec(),
       limit,
     };
-    let exec = StreamingTableExec::try_new(schema, vec![Arc::new(scan)], None, [], false, limit)?;
-    Ok(Arc::new(exec))
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(StreamingTableExec::try_new(
+      schema,
+      vec![Arc::new(scan)],
+      None,
+      [],
+      false,
+      limit,
+    )?);
+    let statistics = self
+      .store
+      .scan_statistics(&self.path, filters)
+      .await
+      .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let Some(statistics) = statistics else {
+      return Ok(exec);
+    };
+    let statistics = scan_statistics(statistics, &self.schema, projection, limit)?;
+    Ok(Arc::new(StatisticsExec {
+      inner: exec,
+      statistics: Arc::new(statistics),
+    }))
   }
 }
 
@@ -162,6 +277,8 @@ mod tests {
   use arrow_array::RecordBatch;
   use arrow_array::builder::Int64Builder;
   use arrow_schema::{DataType, Field, Schema};
+  use datafusion::common::stats::Precision;
+  use datafusion::common::{ColumnStatistics, ScalarValue};
   use datafusion::prelude::SessionContext;
 
   async fn create_test_store() -> Arc<MemoryStore> {
@@ -307,15 +424,35 @@ mod tests {
 
   /// A store over [`MemoryStore`] that streams lazily and counts the batches
   /// pulled from it, the `scan_stream` calls, and the projections asked for.
+  /// With `statistics`, it reports them as given when no filter is pushed and
+  /// as inexact otherwise, recording the filter count of each request.
   struct CountingStore {
     inner: MemoryStore,
     pulled: Arc<AtomicUsize>,
     opened: AtomicUsize,
     projections: StdMutex<Vec<Option<Vec<usize>>>>,
+    statistics: Option<Statistics>,
+    statistics_filters: StdMutex<Vec<usize>>,
   }
 
   #[async_trait]
   impl Store for CountingStore {
+    async fn scan_statistics(
+      &self,
+      path: &DataPath,
+      filters: &[Expr],
+    ) -> crate::Result<Option<Statistics>> {
+      let Some(statistics) = &self.statistics else {
+        return Ok(None);
+      };
+      self.inner.get(path).await?;
+      self.statistics_filters.lock().unwrap().push(filters.len());
+      if filters.is_empty() {
+        Ok(Some(statistics.clone()))
+      } else {
+        Ok(Some(statistics.clone().to_inexact()))
+      }
+    }
     async fn scan_stream(
       &self,
       path: &DataPath,
@@ -397,6 +534,13 @@ mod tests {
 
   /// A context over a counting store holding four batches of three rows.
   async fn counting_context() -> (SessionContext, Arc<CountingStore>) {
+    counting_context_with(None).await
+  }
+
+  /// [`counting_context`] over a store that reports `statistics`.
+  async fn counting_context_with(
+    statistics: Option<Statistics>,
+  ) -> (SessionContext, Arc<CountingStore>) {
     let schema = Arc::new(Schema::new(vec![
       Field::new("id", DataType::Int64, false),
       Field::new("value", DataType::Int64, false),
@@ -422,6 +566,8 @@ mod tests {
       pulled: Arc::default(),
       opened: AtomicUsize::new(0),
       projections: StdMutex::default(),
+      statistics,
+      statistics_filters: StdMutex::default(),
     });
     let path = DataPath::from(vec!["test", "data"]);
     store.put(path.clone(), schema, batches).await.unwrap();
@@ -525,6 +671,195 @@ mod tests {
       limit: Some(1),
     };
     assert!(format!("{scan:?}").contains("StoreScan"));
+  }
+
+  /// Statistics for the counting store's rows: `id` runs 0 to 11 and `value`
+  /// 0 to 3, marked `precision`.
+  fn counting_statistics(precision: fn(usize) -> Precision<usize>) -> Statistics {
+    let column = |min: i64, max: i64| {
+      let value = |v: i64| match precision(0) {
+        Precision::Exact(_) => Precision::Exact(ScalarValue::Int64(Some(v))),
+        _ => Precision::Inexact(ScalarValue::Int64(Some(v))),
+      };
+      ColumnStatistics::new_unknown()
+        .with_null_count(precision(0))
+        .with_min_value(value(min))
+        .with_max_value(value(max))
+    };
+    let mut statistics = Statistics::new_unknown(&Schema::empty()).with_num_rows(precision(12));
+    statistics.column_statistics = vec![column(0, 11), column(0, 3)];
+    statistics
+  }
+
+  /// The single row of `sql`'s result, as `i64`s.
+  async fn one_row(ctx: &SessionContext, sql: &str) -> Vec<i64> {
+    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let batch = batches.iter().find(|b| b.num_rows() == 1).unwrap();
+    batch
+      .columns()
+      .iter()
+      .map(|c| {
+        c.as_any()
+          .downcast_ref::<arrow_array::Int64Array>()
+          .unwrap()
+          .value(0)
+      })
+      .collect()
+  }
+
+  #[tokio::test]
+  async fn test_exact_statistics_answer_count_and_max_without_a_scan() {
+    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+    assert_eq!(
+      one_row(&ctx, "SELECT COUNT(*) FROM test_data").await,
+      vec![12]
+    );
+    assert_eq!(
+      one_row(&ctx, "SELECT MAX(id) FROM test_data").await,
+      vec![11]
+    );
+    assert_eq!(
+      one_row(
+        &ctx,
+        "SELECT COUNT(*), MIN(value), MAX(value) FROM test_data"
+      )
+      .await,
+      vec![12, 0, 3]
+    );
+    assert_eq!(store.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(store.pulled.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test]
+  async fn test_inexact_statistics_still_scan() {
+    let mut statistics = counting_statistics(Precision::Inexact);
+    statistics.num_rows = Precision::Inexact(99);
+    statistics.column_statistics[0].max_value = Precision::Inexact(ScalarValue::Int64(Some(500)));
+    let (ctx, store) = counting_context_with(Some(statistics)).await;
+    assert_eq!(
+      one_row(&ctx, "SELECT COUNT(*), MAX(id) FROM test_data").await,
+      vec![12, 11]
+    );
+    assert_eq!(store.opened.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn test_filtered_statistics_reach_the_store_and_still_scan() {
+    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+    assert_eq!(
+      one_row(&ctx, "SELECT COUNT(*) FROM test_data WHERE id > 5").await,
+      vec![6]
+    );
+    assert_eq!(store.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(*store.statistics_filters.lock().unwrap(), vec![1]);
+  }
+
+  #[tokio::test]
+  async fn test_statistics_scan_returns_rows_and_shows_in_explain() {
+    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+    assert_eq!(
+      one_row(&ctx, "SELECT SUM(value) FROM test_data").await,
+      vec![18]
+    );
+    assert_eq!(store.opened.load(Ordering::SeqCst), 1);
+    let batches = ctx
+      .sql("EXPLAIN SELECT id FROM test_data")
+      .await
+      .unwrap()
+      .collect()
+      .await
+      .unwrap();
+    let plan = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+      .unwrap()
+      .to_string();
+    assert!(plan.contains("store_statistics=true"), "{plan}");
+  }
+
+  #[tokio::test]
+  async fn test_statistics_error_fails_planning() {
+    let (ctx, store) = counting_context_with(Some(counting_statistics(Precision::Exact))).await;
+    store
+      .remove(&DataPath::from(vec!["test", "data"]))
+      .await
+      .unwrap();
+    let df = ctx.sql("SELECT id FROM test_data").await.unwrap();
+    let err = df.create_physical_plan().await.unwrap_err();
+    assert!(err.to_string().contains("test"), "{err}");
+  }
+
+  #[test]
+  fn test_scan_statistics_fits_projection_and_limit() {
+    let schema = Schema::new(vec![
+      Field::new("id", DataType::Int64, false),
+      Field::new("value", DataType::Int64, false),
+    ]);
+    let fitted = scan_statistics(
+      counting_statistics(Precision::Exact),
+      &schema,
+      Some(&[1]),
+      None,
+    )
+    .unwrap();
+    assert_eq!(fitted.num_rows, Precision::Exact(12));
+    assert_eq!(fitted.column_statistics.len(), 1);
+    assert_eq!(
+      fitted.column_statistics[0].max_value,
+      Precision::Exact(ScalarValue::Int64(Some(3)))
+    );
+
+    // Column statistics that do not match the schema are dropped.
+    let mismatched = Statistics::new_unknown(&Schema::empty()).with_num_rows(Precision::Exact(12));
+    let fitted = scan_statistics(mismatched, &schema, None, Some(5)).unwrap();
+    assert_eq!(fitted.num_rows, Precision::Exact(5));
+    assert_eq!(fitted.column_statistics.len(), 2);
+    assert_eq!(fitted.column_statistics[0].max_value, Precision::Absent);
+  }
+
+  #[tokio::test]
+  async fn test_statistics_exec_delegates_to_its_scan() {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let scan = StoreScan {
+      store: Arc::new(MemoryStore::new()),
+      path: DataPath::from(vec!["test", "data"]),
+      schema: schema.clone(),
+      projection: None,
+      filters: vec![],
+      limit: Some(3),
+    };
+    let inner = Arc::new(
+      StreamingTableExec::try_new(
+        schema.clone(),
+        vec![Arc::new(scan)],
+        None,
+        [],
+        false,
+        Some(3),
+      )
+      .unwrap(),
+    );
+    let exec = Arc::new(StatisticsExec {
+      inner,
+      statistics: Arc::new(Statistics::new_unknown(&schema)),
+    });
+    assert_eq!(exec.name(), "StatisticsExec");
+    assert_eq!(exec.fetch(), Some(3));
+    assert!(exec.children().is_empty());
+    assert!(exec.metrics().is_some());
+    let mut visited = 0;
+    exec
+      .apply_expressions(&mut |_: &Arc<dyn PhysicalExpr>| {
+        visited += 1;
+        Ok(TreeNodeRecursion::Continue)
+      })
+      .unwrap();
+    assert_eq!(visited, 0);
+    #[allow(deprecated)]
+    let same = exec.clone().with_new_children(vec![]).unwrap();
+    assert_eq!(same.name(), "StatisticsExec");
+    #[allow(deprecated)]
+    let refused = exec.clone().with_new_children(vec![same]);
+    assert!(refused.is_err());
   }
 
   #[tokio::test]
