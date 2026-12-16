@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use crate::DataPath;
+use crate::Error;
 use crate::Store;
-use crate::store::ScanRequest;
+use crate::store::{ScanRequest, conform_batch};
+use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
@@ -58,6 +60,7 @@ impl PartitionStream for StoreScan {
     let projection = self.projection.clone();
     let filters = self.filters.clone();
     let limit = self.limit;
+    let (table, schema) = (self.path.clone(), self.schema.clone());
     let opened = futures::stream::once(async move {
       let req = ScanRequest::new(projection.as_deref(), &filters, limit);
       store
@@ -65,7 +68,8 @@ impl PartitionStream for StoreScan {
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))
     })
-    .try_flatten();
+    .try_flatten()
+    .and_then(move |batch| std::future::ready(conform_scanned(batch, &schema, &table)));
     Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), opened))
   }
 }
@@ -207,6 +211,37 @@ fn fit_statistics(
   statistics.project(projection.as_ref())
 }
 
+/// `batch`, which a scan of `table` returned, in exactly the `schema` the plan was made with:
+/// DataFusion reads columns by position and does not check them, so a batch in another order would
+/// give wrong rows. With no columns only the row count is kept.
+///
+/// # Errors
+///
+/// Returns an internal error naming the table and the column when [`conform_batch`] refuses it.
+fn conform_scanned(
+  batch: RecordBatch,
+  schema: &SchemaRef,
+  table: &DataPath,
+) -> DfResult<RecordBatch> {
+  if batch.schema_ref() == schema {
+    return Ok(batch);
+  }
+  if schema.fields().is_empty() {
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    return Ok(RecordBatch::try_new_with_options(
+      schema.clone(),
+      vec![],
+      &options,
+    )?);
+  }
+  conform_batch(&batch, schema).map_err(|e| {
+    let error = Error::Internal(format!(
+      "the store returned a batch that does not fit table {table}: {e}"
+    ));
+    DataFusionError::External(Box::new(error))
+  })
+}
+
 /// A DataFusion `TableProvider` backed by a [`Store`] entry.
 pub struct StoreTableProvider {
   store: Arc<dyn Store>,
@@ -326,7 +361,6 @@ mod tests {
 
   use super::*;
   use crate::MemoryStore;
-  use arrow_array::RecordBatch;
   use arrow_array::builder::Int64Builder;
   use arrow_schema::{DataType, Field, Schema};
   use datafusion::common::stats::Precision;
@@ -363,6 +397,131 @@ mod tests {
       .unwrap();
 
     store
+  }
+
+  /// `SELECT *` ordered by `id`, and `SELECT count(*)`, over a table of a nullable `name` and a
+  /// non-null `id` whose store streams `batch`.
+  async fn scan_drifted(batch: RecordBatch) -> DfResult<(Vec<RecordBatch>, i64)> {
+    let declared = Arc::new(Schema::new(vec![
+      Field::new("id", DataType::Int64, false),
+      Field::new("name", DataType::Utf8, true),
+    ]));
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let path = DataPath::from(vec!["test", "drift"]);
+    store
+      .put(path.clone(), declared, vec![])
+      .await
+      .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    store.stream_batches(move || {
+      let batches = futures::stream::iter([Ok(batch.clone())]);
+      Box::pin(RecordBatchStreamAdapter::new(batch.schema(), batches))
+    });
+    let provider = StoreTableProvider::new(store, path).await?;
+    let ctx = SessionContext::new();
+    ctx.register_table("drift", Arc::new(provider))?;
+    let rows = ctx.sql("SELECT * FROM drift ORDER BY id").await?;
+    let rows = rows.collect().await?;
+    let count = ctx.sql("SELECT count(*) FROM drift").await?;
+    let count = count.collect().await?;
+    let count = count[0].column(0).as_any();
+    let count = count.downcast_ref::<arrow_array::Int64Array>().unwrap();
+    Ok((rows, count.value(0)))
+  }
+
+  fn drifted(fields: Vec<Field>, columns: Vec<arrow_array::ArrayRef>) -> RecordBatch {
+    let metadata = std::collections::HashMap::from([("writer".to_string(), "parquet".to_string())]);
+    let schema = Schema::new_with_metadata(fields, metadata);
+    RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+  }
+
+  #[tokio::test]
+  async fn test_a_drifted_batch_reads_back_in_the_table_schema() {
+    use arrow_array::{Int32Array, Int64Array, StringArray};
+
+    let names = || Arc::new(StringArray::from(vec!["a", "b"]));
+    let ids = || Arc::new(Int64Array::from(vec![1, 2]));
+    let metadata = std::collections::HashMap::from([("unit".to_string(), "none".to_string())]);
+    let batches = [
+      // Extra metadata, and a non-null column reported as nullable.
+      drifted(
+        vec![
+          Field::new("id", DataType::Int64, true).with_metadata(metadata),
+          Field::new("name", DataType::Utf8, true),
+        ],
+        vec![ids(), names()],
+      ),
+      // Another order.
+      drifted(
+        vec![
+          Field::new("name", DataType::Utf8, true),
+          Field::new("id", DataType::Int64, false),
+        ],
+        vec![names(), ids()],
+      ),
+      // A type that widens without loss.
+      drifted(
+        vec![
+          Field::new("id", DataType::Int32, false),
+          Field::new("name", DataType::Utf8, true),
+        ],
+        vec![Arc::new(Int32Array::from(vec![1, 2])), names()],
+      ),
+    ];
+    for batch in batches {
+      let (rows, count) = scan_drifted(batch.clone()).await.unwrap();
+      assert_eq!(count, 2, "{batch:?}");
+      assert_eq!(rows.len(), 1, "{batch:?}");
+      let expected: [arrow_array::ArrayRef; 2] = [ids(), names()];
+      assert_eq!(rows[0].columns(), expected);
+    }
+  }
+
+  #[tokio::test]
+  async fn test_a_batch_that_does_not_fit_names_the_table_and_column() {
+    use arrow_array::{Int64Array, StringArray};
+
+    let names = || Arc::new(StringArray::from(vec!["a", "b"]));
+    let null_id = drifted(
+      vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("name", DataType::Utf8, true),
+      ],
+      vec![Arc::new(Int64Array::from(vec![Some(1), None])), names()],
+    );
+    let text_id = drifted(
+      vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("name", DataType::Utf8, true),
+      ],
+      vec![names(), names()],
+    );
+    for batch in [null_id, text_id] {
+      let error = scan_drifted(batch).await.unwrap_err().to_string();
+      assert!(error.contains("drift"), "{error}");
+      assert!(error.contains("id"), "{error}");
+      assert!(!error.contains("Mismatch between schema"), "{error}");
+    }
+  }
+
+  /// The next query on a table SQL created reads the schema the store has by then.
+  #[tokio::test]
+  async fn test_a_schema_the_store_changes_reaches_the_next_query() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let engine = crate::sql::SqlEngine::new(store.clone(), "sagitta", "public").await;
+    let cmd = arrow_flight::sql::CommandStatementUpdate {
+      query: "CREATE TABLE t AS SELECT 1 AS id".to_string(),
+      transaction_id: None,
+    };
+    engine.execute_statement_update(&cmd).await.unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+      Field::new("note", DataType::Utf8, true),
+      Field::new("id", DataType::Int64, false),
+    ]));
+    let path = DataPath::new(vec!["t".to_string()]);
+    store.put(path, schema.clone(), vec![]).await.unwrap();
+    let df = engine.session_ctx().sql("SELECT * FROM t").await.unwrap();
+    assert_eq!(df.schema().fields(), schema.fields());
   }
 
   #[tokio::test]
