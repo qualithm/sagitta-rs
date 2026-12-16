@@ -258,7 +258,7 @@ pub trait ExchangeHandler: Send + Sync {
 pub struct SagittaService {
   store: Arc<dyn Store>,
   user_store: Arc<dyn UserStore>,
-  sql_engine: SqlEngine,
+  sql_engine: Arc<SqlEngine>,
   metadata_engine: MetadataEngine,
   custom_actions: Vec<Arc<dyn CustomAction>>,
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
@@ -432,7 +432,7 @@ impl SagittaServiceBuilder {
     SagittaService {
       metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema)
         .with_views(sql_engine.catalog()),
-      sql_engine,
+      sql_engine: Arc::new(sql_engine),
       store,
       user_store: self
         .user_store
@@ -515,6 +515,11 @@ impl SagittaService {
     self
   }
 
+  /// The engine, to configure it before the service serves.
+  fn engine_mut(&mut self) -> &mut SqlEngine {
+    Arc::get_mut(&mut self.sql_engine).expect("a service is configured before it runs a write")
+  }
+
   /// Set the decode limits for the Arrow IPC that DoPut, the demo DoExchange modes and parameter
   /// streams send. An [`ExchangeHandler`] receives raw messages and applies its own limits.
   /// Returns `self` for chaining.
@@ -528,7 +533,7 @@ impl SagittaService {
   /// Returns `self` for chaining.
   #[must_use]
   pub fn with_handle_limits(mut self, limits: HandleLimits) -> Self {
-    self.sql_engine.set_handle_limits(limits);
+    self.engine_mut().set_handle_limits(limits);
     self
   }
 
@@ -536,7 +541,7 @@ impl SagittaService {
   /// `DoGet`. Set them before serving. Returns `self` for chaining.
   #[must_use]
   pub fn with_interception_limits(mut self, limits: crate::InterceptionLimits) -> Self {
-    self.sql_engine.set_interception_limits(limits);
+    self.engine_mut().set_interception_limits(limits);
     self
   }
 
@@ -565,7 +570,7 @@ impl SagittaService {
   /// by the SQL engine before its default statement handling. Returns `self`
   /// for chaining.
   pub fn with_interceptor(mut self, interceptor: SharedInterceptor) -> Self {
-    self.sql_engine.set_interceptor(interceptor);
+    self.engine_mut().set_interceptor(interceptor);
     self
   }
 
@@ -573,7 +578,7 @@ impl SagittaService {
   /// SQL engine's [`SessionContext`](datafusion::prelude::SessionContext).
   /// Returns `self` for chaining.
   pub fn with_session_extension(mut self, extension: SharedSessionExtension) -> Self {
-    self.sql_engine.set_session_extension(extension);
+    self.engine_mut().set_session_extension(extension);
     self
   }
 
@@ -1019,16 +1024,15 @@ impl SagittaService {
         let total_records: usize = batches.iter().map(|b| b.num_rows()).sum();
 
         // Through ingest_with_context, so the store checks the caller as it does for DoPut.
-        store
-          .ingest_with_context(
-            ctx,
-            &data_path,
-            schema.clone(),
-            batches,
-            bytes::Bytes::new(),
-          )
-          .await
-          .map_err(Status::from)?;
+        ingest_to_completion(
+          &store,
+          ctx,
+          &data_path,
+          schema,
+          batches,
+          bytes::Bytes::new(),
+        )
+        .await?;
 
         info!(
             data_path = %data_path,
@@ -1185,11 +1189,8 @@ impl SagittaService {
 
     // Ingest the batches, forwarding opaque request metadata and returning the
     // store's opaque response metadata to the client.
-    let response_metadata = self
-      .store
-      .ingest_with_context(ctx, &path, schema.clone(), batches, request_metadata)
-      .await
-      .map_err(Status::from)?;
+    let response_metadata =
+      ingest_to_completion(&self.store, ctx, &path, schema, batches, request_metadata).await?;
 
     info!(
         path = %path,
@@ -1303,10 +1304,13 @@ impl SagittaService {
 
     // Decoded in full before anything runs, so a malformed stream writes nothing.
     let batches = self.decode_parameters(first, stream).await?;
-    let result = self
-      .sql_engine
-      .execute_prepared_statement_update_with_parameters(&cmd, &batches, ctx)
-      .await?;
+    let (engine, caller) = (self.sql_engine.clone(), ctx.clone());
+    let result = to_completion(async move {
+      let update =
+        engine.execute_prepared_statement_update_with_parameters(&cmd, &batches, &caller);
+      update.await.map_err(Status::from)
+    })
+    .await?;
 
     let update_result = DoPutUpdateResult {
       record_count: result.record_count,
@@ -1471,10 +1475,12 @@ impl SagittaService {
         let statement_fingerprint = crate::statement_log::statement_fingerprint(&update_cmd.query);
         debug!(statement_fingerprint, "statement_update_received");
 
-        let result = self
-          .sql_engine
-          .execute_statement_update_with_context(&update_cmd, ctx)
-          .await?;
+        let (engine, caller) = (self.sql_engine.clone(), ctx.clone());
+        let result = to_completion(async move {
+          let update = engine.execute_statement_update_with_context(&update_cmd, &caller);
+          update.await.map_err(Status::from)
+        })
+        .await?;
 
         // Return DoPutUpdateResult in app_metadata
         let update_result = DoPutUpdateResult {
@@ -1492,13 +1498,16 @@ impl SagittaService {
         Ok(PutResult { app_metadata })
       }
       Command::CommandPreparedStatementUpdate(prepared_cmd) => {
-        let handle = &prepared_cmd.prepared_statement_handle;
-        debug!(handle = %String::from_utf8_lossy(handle), "CommandPreparedStatementUpdate");
+        let handle = prepared_cmd.prepared_statement_handle.clone();
+        debug!(handle = %String::from_utf8_lossy(&handle), "CommandPreparedStatementUpdate");
 
-        let result = self
-          .sql_engine
-          .execute_prepared_statement_update_with_context(&prepared_cmd, ctx)
-          .await?;
+        let (engine, caller) = (self.sql_engine.clone(), ctx.clone());
+        let result = to_completion(async move {
+          let update =
+            engine.execute_prepared_statement_update_with_context(&prepared_cmd, &caller);
+          update.await.map_err(Status::from)
+        })
+        .await?;
 
         // Return DoPutUpdateResult in app_metadata
         let update_result = DoPutUpdateResult {
@@ -1507,7 +1516,7 @@ impl SagittaService {
         let app_metadata = update_result.encode_to_vec().into();
 
         info!(
-            handle = %String::from_utf8_lossy(handle),
+            handle = %String::from_utf8_lossy(&handle),
             record_count = result.record_count,
             "prepared_statement_update_completed"
         );
@@ -1588,6 +1597,42 @@ impl SagittaService {
 
     Ok(Box::pin(flight_stream))
   }
+}
+
+/// Run `write` in a task of its own, so a client that cancels, times out or disconnects stops only
+/// its answer, never a write between two steps.
+///
+/// # Errors
+///
+/// Returns the write's own error, or `INTERNAL` when it panics.
+#[allow(clippy::result_large_err)]
+async fn to_completion<T: Send + 'static>(
+  write: impl Future<Output = Result<T, Status>> + Send + 'static,
+) -> Result<T, Status> {
+  let written = tokio::spawn(crate::observed::carry_request(write)).await;
+  written.unwrap_or_else(|e| {
+    Err(crate::error::internal_status(format!(
+      "write did not finish: {e}"
+    )))
+  })
+}
+
+/// [`Store::ingest_with_context`](crate::Store::ingest_with_context), [`to_completion`].
+#[allow(clippy::result_large_err)]
+async fn ingest_to_completion(
+  store: &Arc<dyn Store>,
+  ctx: &InterceptContext,
+  path: &DataPath,
+  schema: arrow_schema::SchemaRef,
+  batches: Vec<arrow_array::RecordBatch>,
+  metadata: bytes::Bytes,
+) -> Result<bytes::Bytes, Status> {
+  let (store, ctx, path) = (store.clone(), ctx.clone(), path.clone());
+  to_completion(async move {
+    let ingest = store.ingest_with_context(&ctx, &path, schema, batches, metadata);
+    ingest.await.map_err(Status::from)
+  })
+  .await
 }
 
 /// The status for a call whose inbound stream failed with `error` while `context`: a message over
@@ -8717,6 +8762,82 @@ mod tests {
         "row group is not yours".to_string()
       )
     );
+  }
+
+  /// Poll `call` until it reaches `gate`, drop it as a cancelled request is, then open the gate.
+  async fn cancel_at(gate: &crate::hook_store::Gate, call: impl Future<Output = impl Sized>) {
+    {
+      let mut call = std::pin::pin!(call);
+      tokio::select! {
+        _ = &mut call => panic!("the call ended before its write"),
+        () = gate.entered.notified() => {}
+      }
+    }
+    gate.release.notify_one();
+  }
+
+  /// Wait for the dataset at `path` to hold `rows` rows.
+  async fn assert_becomes(store: &crate::hook_store::HookStore, path: &DataPath, rows: usize) {
+    for _ in 0..200 {
+      if let Ok(dataset) = store.inner.get(path).await
+        && dataset.total_records == rows
+      {
+        return;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{path} never held {rows} rows");
+  }
+
+  #[tokio::test]
+  async fn test_a_cancelled_write_still_finishes() {
+    use arrow_flight::sql::{CommandStatementUpdate, ProstMessageExt};
+
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let service = SagittaService::builder(store.clone()).build().await;
+    let ctx = InterceptContext::default();
+    let sent = async |path: &[&str]| {
+      let messages = exchange_messages(path).await;
+      futures::stream::iter(messages.into_iter().map(Ok))
+    };
+
+    // DoPut, cancelled as its ingest starts to write.
+    let gate = store.gate("put");
+    let stream = sent(&["t"]).await;
+    cancel_at(&gate, service.do_put_inner(stream, &ctx)).await;
+    let path = DataPath::from(vec!["t"]);
+    assert_becomes(&store, &path, 2).await;
+
+    // DoExchange store mode.
+    let gate = store.gate("put");
+    let stream = sent(&["exchange", "store", "u"]).await;
+    cancel_at(&gate, service.do_exchange_inner(stream, &ctx)).await;
+    assert_becomes(&store, &DataPath::from(vec!["u"]), 2).await;
+
+    // An update, cancelled between its read and its write.
+    let gate = store.gate("get");
+    let update = CommandStatementUpdate {
+      query: "DELETE FROM t WHERE 1 = 1".to_string(),
+      transaction_id: None,
+    };
+    let command = update.as_any().encode_to_vec().into();
+    cancel_at(&gate, service.do_put_cmd(command, &ctx)).await;
+    assert_becomes(&store, &path, 0).await;
+  }
+
+  #[tokio::test]
+  async fn test_a_panicking_write_is_internal() {
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let service = SagittaService::builder(store.clone()).build().await;
+    store.fail("put", || panic!("broken store"));
+    let messages = exchange_messages(&["t"]).await;
+    let stream = futures::stream::iter(messages.into_iter().map(Ok));
+    let result = service
+      .do_put_inner(stream, &InterceptContext::default())
+      .await;
+    let (code, message) = refusal(result);
+    assert_eq!(code, tonic::Code::Internal);
+    assert!(!message.contains("broken"), "{message}");
   }
 
   #[tokio::test]

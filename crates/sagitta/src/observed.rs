@@ -34,6 +34,13 @@ pub(crate) fn current_request_id() -> Arc<str> {
     .unwrap_or_else(|_| generate_request_id())
 }
 
+/// `work` under the current request's id and span, to run in a task of its own.
+pub(crate) fn carry_request<F: Future>(work: F) -> impl Future<Output = F::Output> {
+  REQUEST_ID
+    .scope(current_request_id(), work)
+    .instrument(Span::current())
+}
+
 fn generate_request_id() -> Arc<str> {
   format!("{:016x}", rand::random::<u64>()).into()
 }
