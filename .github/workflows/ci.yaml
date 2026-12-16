@@ -47,6 +47,8 @@ jobs:
         steps.f.outputs.code == 'true' || steps.f.outputs.ci == 'true' }}
       is-main: ${{ steps.tier.outputs.is-main }}
       deps: ${{ steps.deps.outputs.deps == 'true' }}
+      image: ${{ steps.f.outputs.image == 'true' && steps.dockerfile.outputs.present == 'true' }}
+      integration: ${{ steps.integration.outputs.integration == 'true' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
@@ -72,6 +74,27 @@ jobs:
             # The one file under .github/ that changes what these jobs run.
             ci:
               - '.github/workflows/ci.yaml'
+            # What the release image is built from, as one pattern: a file must
+            # match all. Not the crates: the job builds from stub binaries.
+            image:
+              - '{docker/**,.dockerignore,.github/workflows/{release,ci}.yaml}'
+      - id: dockerfile
+        run:
+          echo "present=$([ -f docker/Dockerfile.release ] && echo true || echo false)" >>
+          "$GITHUB_OUTPUT"
+      # A repo whose tests need a real backend carries them as a local action,
+      # with the paths that start it beside it.
+      - id: integration-action
+        run:
+          echo "present=$([ -f .github/actions/integration/filters.yaml ] && echo true || echo
+          false)" >> "$GITHUB_OUTPUT"
+      - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
+        id: integration
+        if:
+          steps.integration-action.outputs.present == 'true' && (github.event_name == 'pull_request'
+          || github.event_name == 'merge_group')
+        with:
+          filters: .github/actions/integration/filters.yaml
       # A dependency change must pass the advisory scan before it merges.
       - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
         id: deps
@@ -270,8 +293,11 @@ jobs:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
             'refs/heads/main' }}
       - run: cargo fmt --all -- --check
+      # Every cargo command that resolves dependencies is --locked, as the
+      # release build is, so a Cargo.lock its manifests have outgrown fails the
+      # PR, not the release (qualithm/pm#5484).
       # clippy type-checks every target, so a separate `cargo check` repeats it.
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Coverage runs the unit and integration tests under llvm-cov, which skips
       # doctests on stable, so only those run here (qualithm/pm#3014). A
       # workspace with no library crate has no doctests.
@@ -279,7 +305,7 @@ jobs:
         run: |
           if cargo metadata --no-deps --format-version 1 \
             | jq -e '[.packages[].targets[].kind[]] | any(. == "lib" or . == "proc-macro")' >/dev/null; then
-            cargo test --workspace --doc
+            cargo test --workspace --doc --locked
           else
             echo "no library crate; no doctests"
           fi
@@ -317,7 +343,7 @@ jobs:
       # A binary's main.rs only wires the tested library into a process, as Go's
       # main.go does, so the gate measures the library.
       - run:
-          cargo llvm-cov --workspace --ignore-filename-regex '(^|/)src/main\.rs$' --lcov
+          cargo llvm-cov --workspace --locked --ignore-filename-regex '(^|/)src/main\.rs$' --lcov
           --output-path lcov.info
       - name: Enforce coverage threshold (>=80%)
         run: |
@@ -486,7 +512,7 @@ jobs:
           save-if:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
             'refs/heads/main' }}
-      - run: cargo doc --workspace --no-deps
+      - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: "-Dwarnings"
 
@@ -532,7 +558,7 @@ jobs:
           if ! find target/criterion -path '*/main/estimates.json' -print -quit 2>/dev/null | grep -q .; then
             echo "::warning::No benchmark baseline from main was restored, so nothing was compared. The Benchmark Baseline job saves one on the next push to main."
           fi
-          cargo bench --workspace --bench '*' -- --baseline-lenient main 2>&1 | tee benchmark-comparison.txt
+          cargo bench --workspace --locked --bench '*' -- --baseline-lenient main 2>&1 | tee benchmark-comparison.txt
           if grep -E "Performance has regressed" benchmark-comparison.txt; then
             echo "::warning::Performance regression detected - review benchmark results"
           fi
@@ -567,7 +593,7 @@ jobs:
           key: benchmark-baseline-${{ runner.os }}
           restore-keys: |
             benchmark-baseline-${{ runner.os }}
-      - run: cargo bench --workspace --bench '*' -- --save-baseline main
+      - run: cargo bench --workspace --locked --bench '*' -- --save-baseline main
       - uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: target/criterion
@@ -622,6 +648,61 @@ jobs:
         with:
           command-arguments: licenses bans sources
 
+  # Release builds the image only on a push to main, after a change has passed
+  # every other branch. This builds both architectures from stub binaries, so it
+  # verifies the Dockerfile, its checksums and its stages without compiling Rust,
+  # and pushes nothing (qualithm/pm#5488).
+  image-build:
+    name: Image Build
+    needs: changes
+    if: needs.changes.outputs.image == 'true' && needs.changes.outputs.reuse != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Check the Dockerfile builds without emulation
+        env:
+          DOCKERFILE: ./docker/Dockerfile.release
+        run: |
+          awk '
+            toupper($1) == "FROM" { native = ($0 ~ /--platform=\$BUILDPLATFORM/) }
+            toupper($1) == "RUN" && !native {
+              printf "::error file=%s,line=%d::RUN in a stage built for the target platform; pin the stage to --platform=$BUILDPLATFORM or copy a prebuilt artifact instead\n", FILENAME, NR
+              bad = 1
+            }
+            END { exit bad }
+          ' "$DOCKERFILE"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        with:
+          cleanup: false
+      - name: Lint the Dockerfile
+        run: docker buildx build --check --file docker/Dockerfile.release .
+      - name: Stage stub binaries
+        run: |
+          names=$(sed -nE 's/^  (BINARY_NAME|EXTRA_BINARIES): "?([^"]*)"?$/\2/p' .github/workflows/release.yaml)
+          for arch in amd64 arm64; do
+            mkdir -p "binaries/linux/$arch"
+            for name in $names; do touch "binaries/linux/$arch/$name"; done
+          done
+      - name: Build the image for both architectures
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly \
+            --file docker/Dockerfile.release .
+
+  # A repo's own tests against a real backend, such as an object store started
+  # in Docker. It runs for the paths the action's filters.yaml lists, on a
+  # promotion too.
+  integration:
+    name: Integration Tests
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: ./.github/actions/integration
+
   # Runs only when a job failed or was cancelled, and fails then. On a green
   # run it skips, which bills nothing and still satisfies the required check:
   # GitHub reports a job skipped by its `if` as successful (qualithm/pm#3010).
@@ -637,7 +718,9 @@ jobs:
         doc,
         benchmark-regression,
         benchmarks,
-        dependency-check
+        dependency-check,
+        image-build,
+        integration
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
