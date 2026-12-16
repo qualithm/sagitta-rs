@@ -14,7 +14,7 @@ use crate::DataPath;
 use crate::Store;
 use crate::sql::{
   SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
-  object_name_path, quote_sql_ident, read_only_sql_options, store_error, table_error,
+  object_name_path, quote_sql_ident, read_only_sql_options, sql_error, table_error,
 };
 use crate::store::lock_table;
 
@@ -321,10 +321,8 @@ impl SqlEngine {
         let df = ctx
           .sql_with_options(&sql, read_only_sql_options())
           .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-        df.collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))
+          .map_err(sql_error)?;
+        df.collect().await.map_err(sql_error)
       }
     };
     let row_count =
@@ -421,8 +419,7 @@ impl SqlEngine {
       .collect::<SqlResult<Vec<_>>>()?;
     store
       .put(target_path.clone(), target_schema, all_batches)
-      .await
-      .map_err(store_error)?;
+      .await?;
 
     info!(
         target = %target_path,
