@@ -47,6 +47,11 @@ jobs:
         steps.f.outputs.code == 'true' || steps.f.outputs.ci == 'true' }}
       is-main: ${{ steps.tier.outputs.is-main }}
       deps: ${{ steps.deps.outputs.deps == 'true' }}
+      image: ${{ steps.f.outputs.image == 'true' && steps.dockerfile.outputs.present == 'true' }}
+      integration: ${{ steps.integration.outputs.integration == 'true' }}
+      crates: ${{ steps.crates.outputs.crates }}
+      msrv: ${{ steps.crates.outputs.msrv }}
+      weekly: ${{ steps.tier.outputs.weekly == 'true' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
@@ -72,6 +77,27 @@ jobs:
             # The one file under .github/ that changes what these jobs run.
             ci:
               - '.github/workflows/ci.yaml'
+            # What the release image is built from, as one pattern: a file must
+            # match all. Not the crates: the job builds from stub binaries.
+            image:
+              - '{docker/**,.dockerignore,.github/workflows/{release,ci}.yaml}'
+      - id: dockerfile
+        run:
+          echo "present=$([ -f docker/Dockerfile.release ] && echo true || echo false)" >>
+          "$GITHUB_OUTPUT"
+      # A repo whose tests need a real backend carries them as a local action,
+      # with the paths that start it beside it.
+      - id: integration-action
+        run:
+          echo "present=$([ -f .github/actions/integration/filters.yaml ] && echo true || echo
+          false)" >> "$GITHUB_OUTPUT"
+      - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
+        id: integration
+        if:
+          steps.integration-action.outputs.present == 'true' && (github.event_name == 'pull_request'
+          || github.event_name == 'merge_group')
+        with:
+          filters: .github/actions/integration/filters.yaml
       # A dependency change must pass the advisory scan before it merges.
       - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
         id: deps
@@ -110,6 +136,22 @@ jobs:
           else
             echo "is-main=false" >> "$GITHUB_OUTPUT"
           fi
+          # The schedule runs twice a week; a weekly job takes Monday's run.
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]] ||
+            [[ "$GITHUB_EVENT_NAME" == "schedule" && "$(date -u +%u)" == "1" ]]; then
+            echo "weekly=true" >> "$GITHUB_OUTPUT"
+          fi
+      # The crates Release publishes, and the oldest Rust they declare. Empty in
+      # a repo that publishes none, which skips the jobs that check a published
+      # crate's promises.
+      - id: crates
+        shell: bash
+        run: |
+          grep -qs 'cargo publish' .github/workflows/release.yaml || exit 0
+          cargo metadata --no-deps --format-version 1 | jq -r '
+            [.packages[] | select(.publish != [])] |
+            "crates=\(map(.name) | join(" "))",
+            "msrv=\(map(.rust_version // empty) | first // "")"' >> "$GITHUB_OUTPUT"
       # A promotion PR usually holds a tree an earlier run already tested:
       # a merge_group or push run tests exactly the commit it names. A
       # merge_group run often holds the tree its PR's last run tested, when the
@@ -253,7 +295,7 @@ jobs:
     steps:
       # No "Free disk space" step: measured on varv-rs (qualithm/pm#451), the runner starts
       # at ~15G free and peak target/ is ~5G, so the ~60-115s cleanup freed ~19G the
-      # job never needs. `doc` (below) has always run without it.
+      # job never needs.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
@@ -270,8 +312,11 @@ jobs:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
             'refs/heads/main' }}
       - run: cargo fmt --all -- --check
+      # Every cargo command that resolves dependencies is --locked, as the
+      # release build is, so a Cargo.lock its manifests have outgrown fails the
+      # PR, not the release (qualithm/pm#5484).
       # clippy type-checks every target, so a separate `cargo check` repeats it.
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Coverage runs the unit and integration tests under llvm-cov, which skips
       # doctests on stable, so only those run here (qualithm/pm#3014). A
       # workspace with no library crate has no doctests.
@@ -279,10 +324,15 @@ jobs:
         run: |
           if cargo metadata --no-deps --format-version 1 \
             | jq -e '[.packages[].targets[].kind[]] | any(. == "lib" or . == "proc-macro")' >/dev/null; then
-            cargo test --workspace --doc
+            cargo test --workspace --doc --locked
           else
             echo "no library crate; no doctests"
           fi
+      # Every PR, so a broken doc link never reaches a promotion. In this job
+      # because clippy has already checked the dependencies it needs.
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: "-Dwarnings"
 
   coverage:
     name: Coverage
@@ -317,16 +367,87 @@ jobs:
       # A binary's main.rs only wires the tested library into a process, as Go's
       # main.go does, so the gate measures the library.
       - run:
-          cargo llvm-cov --workspace --ignore-filename-regex '(^|/)src/main\.rs$' --lcov
+          cargo llvm-cov --workspace --locked --ignore-filename-regex '(^|/)src/main\.rs$' --lcov
           --output-path lcov.info
-      - name: Enforce coverage threshold (>=80%)
+      # A unit test runs nearly every line of itself, so inline test modules
+      # lift the ratio and hide untested code (qualithm/pm#5479). This drops
+      # every `#[cfg(test)]` item, and every file one declares, from the report
+      # the gate and Codecov read. rustfmt, checked in CI, puts an item's last
+      # line at the indent it starts at.
+      - name: Keep only production lines in the report
         run: |
-          awk '/^LF:/ {lf+=substr($0,4)} /^LH:/ {lh+=substr($0,4)} END {
-            if (lf == 0) { print "No LF records in lcov.info"; exit 1 }
-            pct = (lh / lf) * 100
-            printf "Line coverage: %.2f%% (%d/%d)\n", pct, lh, lf
-            if (pct + 0 < 80) { print "Coverage below 80% threshold"; exit 1 }
-          }' lcov.info
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def test_code(path):
+              """The line numbers of path's `#[cfg(test)]` items, and the files they declare."""
+              lines = path.read_text(encoding="utf-8").splitlines()
+              numbers, files, at = set(), set(), 0
+              while at < len(lines):
+                  start = re.match(r"(\s*)#\[cfg\(test\)\]", lines[at])
+                  if not start:
+                      at += 1
+                      continue
+                  first, indent, item, opened = at, start[1], "", False
+                  while at < len(lines):
+                      line = lines[at]
+                      item += line + "\n"
+                      own = line.startswith(indent) and not line[len(indent):].startswith((" ", "#", "/"))
+                      end = "}" if opened else (";", "}", ",")
+                      if own and (line[len(indent):].startswith(end) if opened else line.rstrip().endswith(end)):
+                          break
+                      opened = opened or (own and line.rstrip().endswith("{"))
+                      at += 1
+                  at += 1
+                  numbers.update(range(first + 1, at + 1))
+                  module = re.search(r"^\s*(?:pub(?:\([^)]*\))? )?mod (\w+);", item, re.M)
+                  if module:
+                      named = re.search(r'#\[path = "([^"]+)"\]', item)
+                      owner = path.stem in ("lib", "main", "mod")
+                      base = path.parent if owner else path.parent / path.stem
+                      files.update(
+                          [(path.parent / named[1]).resolve()] if named
+                          else [(base / f"{module[1]}.rs").resolve(), (base / module[1] / "mod.rs").resolve()]
+                      )
+              return numbers, files
+
+          report = Path("lcov.info")
+          records = [r for r in report.read_text(encoding="utf-8").split("end_of_record\n") if r.strip()]
+          code = {}
+          for record in records:
+              path = Path(re.search(r"^SF:(.*)$", record, re.M)[1])
+              code[path] = test_code(path)
+          declared = set().union(*(files for _, files in code.values())) if code else set()
+          kept = []
+          for (path, (numbers, _)), record in zip(code.items(), records):
+              if path.resolve() in declared:
+                  continue
+              hits = [m for m in re.findall(r"^DA:(\d+),(\d+)", record, re.M) if int(m[0]) not in numbers]
+              if hits:
+                  covered = sum(1 for _, count in hits if int(count) > 0)
+                  body = "".join(f"DA:{number},{count}\n" for number, count in hits)
+                  kept.append(f"SF:{path}\n{body}LF:{len(hits)}\nLH:{covered}\nend_of_record\n")
+          report.write_text("".join(kept), encoding="utf-8")
+          PY
+      - name: Enforce coverage threshold (>=80%, each crate >=75%)
+        run: |
+          awk '
+            /^SF:/ { crate = substr($0, 4); sub(/\/src\/.*/, "", crate); sub(/.*\//, "", crate) }
+            /^LF:/ { lf += substr($0, 4); of[crate] += substr($0, 4) }
+            /^LH:/ { lh += substr($0, 4); hit[crate] += substr($0, 4) }
+            END {
+              if (lf == 0) { print "No LF records in lcov.info"; exit 1 }
+              for (crate in of) {
+                pct = hit[crate] / of[crate] * 100
+                printf "%s: %.2f%% (%d/%d)\n", crate, pct, hit[crate], of[crate]
+                if (pct < 75) { printf "::error::%s is below its 75%% floor\n", crate; low = 1 }
+              }
+              pct = lh / lf * 100
+              printf "Line coverage, tests excluded: %.2f%% (%d/%d)\n", pct, lh, lf
+              if (pct < 80) { print "::error::Coverage below 80% threshold"; low = 1 }
+              exit low
+            }' lcov.info
       # A reused push to main uploads this report instead of re-running the
       # tests, so record it under the tree it covers (qualithm/pm#3012).
       - name: Record the coverage report
@@ -465,30 +586,104 @@ jobs:
           echo "::warning title=Codecov upload failed::coverage was not uploaded to Codecov after a retry"
           echo "Codecov upload failed after a retry. See the upload steps in this job." >> "$GITHUB_STEP_SUMMARY"
 
-  doc:
-    name: Documentation
+  # A published crate declares the oldest Rust it builds on; nothing else here
+  # runs that version (qualithm/pm#5401).
+  msrv:
+    name: Minimum Rust Version
     needs: changes
-    # is-main is also true on push to main, which is what seeds this cache key.
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.is-main == 'true'
+    if:
+      needs.changes.outputs.crates != '' && needs.changes.outputs.code == 'true' &&
+      needs.changes.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # An older compiler warns about other things; the pinned one is the gate.
+      RUSTFLAGS: ""
     steps:
-      # No "Free disk space" step here either (see the build job): cargo doc
-      # --no-deps does no test/bench codegen, so its target/ footprint is the
-      # smallest of any job — it never needed the cleanup the others dropped.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Require a declared rust-version
+        env:
+          MSRV: ${{ needs.changes.outputs.msrv }}
+        run: |
+          if [[ -z "$MSRV" ]]; then
+            echo "::error file=Cargo.toml::a published crate must declare rust-version"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: ${{ needs.changes.outputs.msrv }}
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          shared-key: "msrv"
+          save-if:
+            ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
+            'refs/heads/main' }}
+      - run: cargo check --workspace --all-targets --locked
+
+  # What crates.io users get: no breaking change without a version that says so,
+  # and a package that builds from its own files. Release would find the second
+  # only after it has cut the tag (qualithm/pm#5401).
+  published-crates:
+    name: Published Crates
+    needs: changes
+    if:
+      needs.changes.outputs.crates != '' && needs.changes.outputs.code == 'true' &&
+      needs.changes.outputs.reuse != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CRATES: ${{ needs.changes.outputs.crates }}
+    steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          shared-key: "doc"
+          shared-key: "published-crates"
           save-if:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
             'refs/heads/main' }}
-      - run: cargo doc --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: "-Dwarnings"
+      - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-semver-checks@0.51.0
+      # Compares with the newest version on crates.io, so a breaking change
+      # passes once the workspace version is a minor (before 1.0) above it.
+      - name: Check semver against crates.io
+        run: |
+          for crate in $CRATES; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "User-Agent: github-actions/$GITHUB_REPOSITORY" "https://crates.io/api/v1/crates/$crate")
+            if [[ "$status" == "404" ]]; then
+              echo "::notice::$crate is not on crates.io yet, so there is nothing to compare"
+              continue
+            fi
+            cargo semver-checks check-release --package "$crate"
+          done
+      - name: Package each crate and build it from the package
+        run: |
+          for crate in $CRATES; do
+            cargo publish --dry-run --locked --package "$crate"
+          done
+
+  # The oldest versions a published crate's manifest allows must build too. The
+  # -Z flag needs a nightly cargo or RUSTC_BOOTSTRAP; the second keeps a broken
+  # nightly from failing this.
+  minimal-versions:
+    name: Minimal Dependency Versions
+    needs: changes
+    if: needs.changes.outputs.crates != '' && needs.changes.outputs.weekly == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Resolve each direct dependency to its oldest allowed version
+        run: RUSTC_BOOTSTRAP=1 cargo update -Z direct-minimal-versions
+      # Not --locked: the step above has just rewritten the lockfile.
+      - run: cargo check --workspace
 
   benchmark-regression:
     name: Benchmark Regression Check
@@ -532,7 +727,7 @@ jobs:
           if ! find target/criterion -path '*/main/estimates.json' -print -quit 2>/dev/null | grep -q .; then
             echo "::warning::No benchmark baseline from main was restored, so nothing was compared. The Benchmark Baseline job saves one on the next push to main."
           fi
-          cargo bench --workspace --bench '*' -- --baseline-lenient main 2>&1 | tee benchmark-comparison.txt
+          cargo bench --workspace --locked --bench '*' -- --baseline-lenient main 2>&1 | tee benchmark-comparison.txt
           if grep -E "Performance has regressed" benchmark-comparison.txt; then
             echo "::warning::Performance regression detected - review benchmark results"
           fi
@@ -567,7 +762,7 @@ jobs:
           key: benchmark-baseline-${{ runner.os }}
           restore-keys: |
             benchmark-baseline-${{ runner.os }}
-      - run: cargo bench --workspace --bench '*' -- --save-baseline main
+      - run: cargo bench --workspace --locked --bench '*' -- --save-baseline main
       - uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: target/criterion
@@ -622,6 +817,61 @@ jobs:
         with:
           command-arguments: licenses bans sources
 
+  # Release builds the image only on a push to main, after a change has passed
+  # every other branch. This builds both architectures from stub binaries, so it
+  # verifies the Dockerfile, its checksums and its stages without compiling Rust,
+  # and pushes nothing (qualithm/pm#5488).
+  image-build:
+    name: Image Build
+    needs: changes
+    if: needs.changes.outputs.image == 'true' && needs.changes.outputs.reuse != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Check the Dockerfile builds without emulation
+        env:
+          DOCKERFILE: ./docker/Dockerfile.release
+        run: |
+          awk '
+            toupper($1) == "FROM" { native = ($0 ~ /--platform=\$BUILDPLATFORM/) }
+            toupper($1) == "RUN" && !native {
+              printf "::error file=%s,line=%d::RUN in a stage built for the target platform; pin the stage to --platform=$BUILDPLATFORM or copy a prebuilt artifact instead\n", FILENAME, NR
+              bad = 1
+            }
+            END { exit bad }
+          ' "$DOCKERFILE"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        with:
+          cleanup: false
+      - name: Lint the Dockerfile
+        run: docker buildx build --check --file docker/Dockerfile.release .
+      - name: Stage stub binaries
+        run: |
+          names=$(sed -nE 's/^  (BINARY_NAME|EXTRA_BINARIES): "?([^"]*)"?$/\2/p' .github/workflows/release.yaml)
+          for arch in amd64 arm64; do
+            mkdir -p "binaries/linux/$arch"
+            for name in $names; do touch "binaries/linux/$arch/$name"; done
+          done
+      - name: Build the image for both architectures
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 --output type=cacheonly \
+            --file docker/Dockerfile.release .
+
+  # A repo's own tests against a real backend, such as an object store started
+  # in Docker. It runs for the paths the action's filters.yaml lists, on a
+  # promotion too.
+  integration:
+    name: Integration Tests
+    needs: changes
+    if: needs.changes.outputs.integration == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: ./.github/actions/integration
+
   # Runs only when a job failed or was cancelled, and fails then. On a green
   # run it skips, which bills nothing and still satisfies the required check:
   # GitHub reports a job skipped by its `if` as successful (qualithm/pm#3010).
@@ -634,10 +884,14 @@ jobs:
         coverage-upload,
         build,
         coverage,
-        doc,
+        msrv,
+        published-crates,
+        minimal-versions,
         benchmark-regression,
         benchmarks,
-        dependency-check
+        dependency-check,
+        image-build,
+        integration
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
