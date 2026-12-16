@@ -385,22 +385,11 @@ impl Sagitta {
     let max_connections = config.server.max_connections;
 
     if let Some(tls_config) = &config.tls {
-      // The acceptor's certificate resolver re-reads the identity from a
-      // shared holder on every new connection, so a cert-manager renewal
-      // (kubelet refreshes the mounted files) takes effect with no restart.
-      // Established connections keep the identity they negotiated.
-      let resolver = crate::tls_reload::ReloadingCertResolver::from_paths(
-        &tls_config.cert_path,
-        &tls_config.key_path,
-      )?;
-      let rustls_config = crate::tls_reload::reloading_server_config(tls_config, resolver.clone())?;
-      crate::tls_reload::watch_identity(
-        resolver,
-        tls_config.cert_path.clone(),
-        tls_config.key_path.clone(),
-        tls_config.cert_reload_interval_secs,
-      );
-      let acceptor = crate::tls_reload::reloading_acceptor(rustls_config);
+      // Each new connection uses the identity and client CA as last loaded, so a
+      // cert-manager renewal (kubelet refreshes the mounted files) takes effect with
+      // no restart. Established connections keep what they negotiated.
+      let reloading = crate::tls_reload::ReloadingTls::load(tls_config)?;
+      reloading.watch();
       info!(
           address = %addr,
           tls = true,
@@ -412,7 +401,7 @@ impl Sagitta {
       let listener = bind(listener, addr).await?;
       let incoming = TlsIncoming::new(
         listener,
-        acceptor,
+        reloading,
         TlsListenerOptions::new(tls_config, &config.server),
       );
       router
@@ -744,7 +733,7 @@ fn tune_accepted(stream: &TcpStream, peer_addr: SocketAddr, keepalive: Option<Du
 }
 
 // ---------------------------------------------------------------------------
-// TLS incoming stream with hot-reloaded identity
+// TLS incoming stream with hot-reloaded identity and client CA
 // ---------------------------------------------------------------------------
 
 /// The shortest gap between two warnings of one kind; those in between are counted and reported
@@ -838,13 +827,13 @@ impl Warnings {
 }
 
 /// A [`TcpListener`] incoming stream that runs each accepted connection's TLS handshake on its own
-/// task under a timeout, using an acceptor whose certificate identity is hot-reloaded from disk. A
+/// task under a timeout, with the identity and client CA last reloaded from disk. A
 /// slow, silent or failing peer never holds up the others. A connection-limit permit is taken at
 /// accept, so a silent peer holds one until its handshake times out; the pending-handshake cap
 /// bounds how many it can hold.
 struct TlsIncoming<L = TcpListener> {
   listener: L,
-  acceptor: tokio_rustls::TlsAcceptor,
+  tls: crate::tls_reload::ReloadingTls,
   semaphore: Option<Arc<Semaphore>>,
   options: TlsListenerOptions,
   handshakes: FuturesUnordered<HandshakeTask>,
@@ -853,11 +842,11 @@ struct TlsIncoming<L = TcpListener> {
 }
 
 impl<L: Accept> TlsIncoming<L> {
-  fn new(listener: L, acceptor: tokio_rustls::TlsAcceptor, options: TlsListenerOptions) -> Self {
+  fn new(listener: L, tls: crate::tls_reload::ReloadingTls, options: TlsListenerOptions) -> Self {
     let max_connections = options.max_connections;
     Self {
       listener,
-      acceptor,
+      tls,
       semaphore: (max_connections > 0).then(|| Arc::new(Semaphore::new(max_connections))),
       options,
       handshakes: FuturesUnordered::new(),
@@ -885,7 +874,7 @@ impl<L: Accept> TlsIncoming<L> {
       },
     };
     tune_accepted(&stream.inner, peer_addr, self.options.keepalive);
-    let acceptor = self.acceptor.clone();
+    let acceptor = self.tls.acceptor();
     let timeout = self.options.handshake_timeout;
     self.handshakes.push(HandshakeTask(tokio::spawn(async move {
       let result = match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
@@ -1677,76 +1666,118 @@ mod tests {
 
   #[test]
   fn test_tls_reload_missing_cert_file() {
-    let result = crate::tls_reload::ReloadingCertResolver::from_paths(
-      "/nonexistent/cert.pem",
-      "/nonexistent/key.pem",
-    );
-    assert!(result.is_err());
+    let tls = toml::from_str(
+      "cert_path = \"/nonexistent/cert.pem\"\nkey_path = \"/nonexistent/key.pem\"\n",
+    )
+    .unwrap();
+    assert!(crate::tls_reload::ReloadingTls::load(&tls).is_err());
   }
 
-  /// Serve with TLS, swap the cert/key files, and assert a new connection
-  /// presents the new leaf — the cert-manager renewal path with no restart.
+  /// Serve with TLS, rewrite the cert and key files, and wait for the watcher to present the new
+  /// leaf: the cert-manager renewal path with no restart.
   #[tokio::test]
   async fn test_served_certificate_follows_file_rewrite() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let dir = tempfile::tempdir().unwrap();
     let cert_path = dir.path().join("tls.crt");
     let key_path = dir.path().join("tls.key");
     write_self_signed(&cert_path, &key_path, "first");
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let tls = crate::config::TlsConfig {
-      cert_path: cert_path.to_str().unwrap().to_string(),
-      key_path: key_path.to_str().unwrap().to_string(),
-      ca_path: None,
-      client_auth_optional: false,
-      cert_reload_interval_secs: 0,
-      tls_handshake_timeout_ms: 10_000,
-      tls_max_pending_handshakes: 256,
-    };
-    let resolver =
-      crate::tls_reload::ReloadingCertResolver::from_paths(&tls.cert_path, &tls.key_path).unwrap();
-    let rustls_config = crate::tls_reload::reloading_server_config(&tls, resolver.clone()).unwrap();
-    let acceptor = crate::tls_reload::reloading_acceptor(rustls_config);
-    let mut incoming =
-      TlsIncoming::new(listener, acceptor, test_options(Duration::from_secs(10), 0));
-
-    // A 1s watcher would keep the test fast enough while still exercising the
-    // file-watch path rather than a manual resolver.replace. Resolver is
-    // Arc-backed, so cloning it for the manual swap below is cheap.
-    crate::tls_reload::watch_identity(
-      resolver.clone(),
-      tls.cert_path.clone(),
-      tls.key_path.clone(),
-      1,
-    );
-
-    let server = tokio::spawn(async move {
-      use futures::StreamExt;
-      while let Some(conn) = incoming.next().await {
-        let mut stream = conn.unwrap();
-        // Drain until the client closes; the handshake is what matters.
-        let mut buf = [0u8; 256];
-        let _ = stream.read(&mut buf).await;
-        let _ = stream.shutdown().await;
-      }
-    });
-
+    let config = Config::parse_toml(&format!(
+      "[tls]\ncert_path = \"{}\"\nkey_path = \"{}\"\ncert_reload_interval_secs = 1\n",
+      cert_path.display(),
+      key_path.display()
+    ))
+    .unwrap();
+    let addr = serve_config(config).await;
     let before = presented_cert(addr, &cert_path, "first").await;
 
-    // Rotate into a "second" identity. The resolver-serving loop is covered
-    // in tls_reload::tests::resolver_serves_replaced_identity; this test wants
-    // the served-handshake to follow the swap, so drive the swap manually
-    // rather than depending on the fs-watcher.
     write_self_signed(&cert_path, &key_path, "second");
-    resolver.replace(crate::tls_reload::load_certified_key(&tls.cert_path, &tls.key_path).unwrap());
-    let after = presented_cert(addr, &cert_path, "second").await;
+    let after = eventually(async || {
+      try_presented_cert(addr, &cert_path, "second")
+        .await
+        .ok()
+        .filter(|leaf| *leaf != before)
+    })
+    .await;
+    assert!(
+      after.is_some(),
+      "the rewritten certificate was never served"
+    );
+  }
 
-    assert_ne!(before, after);
+  /// Poll `attempt` until it returns a value, for at most about ten seconds.
+  async fn eventually<T>(attempt: impl AsyncFn() -> Option<T>) -> Option<T> {
+    for _ in 0..100 {
+      if let Some(value) = attempt().await {
+        return Some(value);
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+  }
 
-    server.abort();
+  /// Whether the server at `addr`, whose certificate `ca_pem` signed, serves a client presenting
+  /// `identity`. Under TLS 1.3 a refused client certificate may only fail the first call.
+  async fn accepts_client(
+    addr: SocketAddr,
+    ca_pem: &str,
+    identity: Option<tonic::transport::Identity>,
+  ) -> bool {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+    let mut tls = ClientTlsConfig::new()
+      .domain_name("localhost")
+      .ca_certificate(Certificate::from_pem(ca_pem));
+    if let Some(identity) = identity {
+      tls = tls.identity(identity);
+    }
+    let endpoint = Endpoint::from_shared(format!("https://{addr}"))
+      .unwrap()
+      .tls_config(tls)
+      .unwrap();
+    let Ok(channel) = endpoint.connect().await else {
+      return false;
+    };
+    arrow_flight::flight_service_client::FlightServiceClient::new(channel)
+      .do_action(arrow_flight::Action {
+        r#type: "healthcheck".to_string(),
+        body: bytes::Bytes::new(),
+      })
+      .await
+      .is_ok()
+  }
+
+  /// Rotate the client CA on disk: clients of the new CA are let in with no restart, and a bundle
+  /// that does not parse changes nothing.
+  #[tokio::test]
+  async fn test_client_ca_follows_file_rewrite() {
+    let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pki, other) = (write_pki(dir.path()), write_pki(other_dir.path()));
+    let config = Config::parse_toml(&format!(
+      "[tls]\ncert_path = \"{}\"\nkey_path = \"{}\"\nca_path = \"{}\"\n\
+       cert_reload_interval_secs = 1\n",
+      pki.cert_path, pki.key_path, pki.ca_path
+    ))
+    .unwrap();
+    let addr = serve_config(config).await;
+    let accepts = async |pki_of: &TestPki| {
+      accepts_client(addr, &pki.ca_pem, Some(pki_of.client_identity("c"))).await
+    };
+    assert!(accepts(&pki).await);
+    assert!(!accepts(&other).await);
+
+    std::fs::write(&pki.ca_path, &other.ca_pem).unwrap();
+    let reloaded = eventually(async || accepts(&other).await.then_some(())).await;
+    assert!(reloaded.is_some(), "the new CA was never trusted");
+    assert!(!accepts(&pki).await);
+
+    std::fs::write(&pki.ca_path, "half a bundle").unwrap();
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    assert!(accepts(&other).await);
+
+    std::fs::write(&pki.ca_path, format!("{}{}", pki.ca_pem, other.ca_pem)).unwrap();
+    let reloaded = eventually(async || accepts(&pki).await.then_some(())).await;
+    assert!(reloaded.is_some(), "the CA bundle was never trusted");
+    assert!(accepts(&other).await);
   }
 
   /// A CA plus a server identity for `localhost` and a client identity it signed.
@@ -2248,13 +2279,10 @@ mod tests {
       tls_handshake_timeout_ms: 10_000,
       tls_max_pending_handshakes: 256,
     };
-    let resolver =
-      crate::tls_reload::ReloadingCertResolver::from_paths(&tls.cert_path, &tls.key_path).unwrap();
-    let rustls_config = crate::tls_reload::reloading_server_config(&tls, resolver).unwrap();
-    let acceptor = crate::tls_reload::reloading_acceptor(rustls_config);
+    let tls = crate::tls_reload::ReloadingTls::load(&tls).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut incoming = TlsIncoming::new(wrap(listener), acceptor, options);
+    let mut incoming = TlsIncoming::new(wrap(listener), tls, options);
     let (keepalive_tx, keepalive_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
       while let Some(conn) = incoming.next().await {
