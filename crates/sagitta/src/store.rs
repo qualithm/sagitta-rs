@@ -315,14 +315,16 @@ pub trait Store: Send + Sync {
   /// Mark a value exact only when it holds for exactly the rows the scan
   /// would return: with filters, only when every file or partition the scan
   /// keeps lies wholly inside them; otherwise mark it inexact. Statistics
-  /// whose column count differs from the schema keep only the row count.
+  /// whose column count differs from the schema keep only the row count, and
+  /// a min or max whose type is not its column's is dropped. Statistics are
+  /// read at planning, so an exact answer reflects the table at that time.
   ///
   /// The default returns `None`: no statistics, so every aggregate scans.
   ///
   /// # Errors
   ///
-  /// Returns `Error::NotFound` if the dataset does not exist, or the error
-  /// reading the statistics fails with.
+  /// Returns the error reading the statistics fails with; the SQL engine
+  /// then plans the scan without statistics.
   async fn scan_statistics(&self, path: &DataPath, filters: &[Expr]) -> Result<Option<Statistics>> {
     let _ = (path, filters);
     Ok(None)
