@@ -178,163 +178,87 @@ static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyL
   builder.build().expect("valid sql info data")
 });
 
-/// Static XDBC type info data for the server.
+/// A type info row every SQL type shares the shape of: nullable, searchable and not a money type.
+fn xdbc_type(type_name: &str, data_type: XdbcDataType) -> XdbcTypeInfo {
+  XdbcTypeInfo {
+    type_name: type_name.into(),
+    sql_data_type: data_type,
+    data_type,
+    nullable: Nullable::NullabilityNullable,
+    searchable: Searchable::Full,
+    ..Default::default()
+  }
+}
+
+/// A binary number of `bits`.
+fn xdbc_number(
+  type_name: &str,
+  data_type: XdbcDataType,
+  bits: i32,
+  unsigned: bool,
+) -> XdbcTypeInfo {
+  XdbcTypeInfo {
+    column_size: Some(bits),
+    unsigned_attribute: Some(unsigned),
+    auto_increment: Some(false),
+    num_prec_radix: Some(2),
+    ..xdbc_type(type_name, data_type)
+  }
+}
+
+/// A type whose literals sit between `prefix` and a closing quote.
+fn xdbc_quoted(type_name: &str, data_type: XdbcDataType, prefix: &str) -> XdbcTypeInfo {
+  XdbcTypeInfo {
+    literal_prefix: Some(prefix.into()),
+    literal_suffix: Some("'".into()),
+    ..xdbc_type(type_name, data_type)
+  }
+}
+
+/// Static XDBC type info data for the server. Each `type_name` is one `CREATE TABLE` takes, and
+/// makes a column of the row's `data_type`.
 static XDBC_TYPE_INFO_DATA: LazyLock<arrow_flight::sql::metadata::XdbcTypeInfoData> =
   LazyLock::new(|| {
     let mut builder = XdbcTypeInfoDataBuilder::new();
-
-    // Integer types
+    for (name, data_type, bits) in [
+      ("TINYINT", XdbcDataType::XdbcTinyint, 8),
+      ("SMALLINT", XdbcDataType::XdbcSmallint, 16),
+      ("INTEGER", XdbcDataType::XdbcInteger, 32),
+      ("BIGINT", XdbcDataType::XdbcBigint, 64),
+    ] {
+      let unsigned = format!("{name} UNSIGNED");
+      builder.append(xdbc_number(name, data_type, bits, false));
+      builder.append(xdbc_number(&unsigned, data_type, bits, true));
+    }
+    builder.append(xdbc_number("REAL", XdbcDataType::XdbcReal, 32, false));
+    builder.append(xdbc_number("DOUBLE", XdbcDataType::XdbcDouble, 64, false));
     builder.append(XdbcTypeInfo {
-      type_name: "INT8".into(),
-      data_type: XdbcDataType::XdbcTinyint,
-      column_size: Some(8),
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
+      column_size: Some(76),
+      create_params: Some(vec!["precision".into(), "scale".into()]),
       unsigned_attribute: Some(false),
-      fixed_prec_scale: false,
       auto_increment: Some(false),
-      sql_data_type: XdbcDataType::XdbcTinyint,
-      num_prec_radix: Some(2),
-      ..Default::default()
+      minimum_scale: Some(0),
+      maximum_scale: Some(76),
+      num_prec_radix: Some(10),
+      ..xdbc_type("DECIMAL", XdbcDataType::XdbcDecimal)
     });
-
     builder.append(XdbcTypeInfo {
-      type_name: "INT16".into(),
-      data_type: XdbcDataType::XdbcSmallint,
-      column_size: Some(16),
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      unsigned_attribute: Some(false),
-      fixed_prec_scale: false,
-      auto_increment: Some(false),
-      sql_data_type: XdbcDataType::XdbcSmallint,
-      num_prec_radix: Some(2),
-      ..Default::default()
-    });
-
-    builder.append(XdbcTypeInfo {
-      type_name: "INT32".into(),
-      data_type: XdbcDataType::XdbcInteger,
-      column_size: Some(32),
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      unsigned_attribute: Some(false),
-      fixed_prec_scale: false,
-      auto_increment: Some(false),
-      sql_data_type: XdbcDataType::XdbcInteger,
-      num_prec_radix: Some(2),
-      ..Default::default()
-    });
-
-    builder.append(XdbcTypeInfo {
-      type_name: "INT64".into(),
-      data_type: XdbcDataType::XdbcBigint,
-      column_size: Some(64),
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      unsigned_attribute: Some(false),
-      fixed_prec_scale: false,
-      auto_increment: Some(false),
-      sql_data_type: XdbcDataType::XdbcBigint,
-      num_prec_radix: Some(2),
-      ..Default::default()
-    });
-
-    // Float types
-    builder.append(XdbcTypeInfo {
-      type_name: "FLOAT32".into(),
-      data_type: XdbcDataType::XdbcFloat,
-      column_size: Some(32),
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      unsigned_attribute: Some(false),
-      fixed_prec_scale: false,
-      auto_increment: Some(false),
-      sql_data_type: XdbcDataType::XdbcFloat,
-      num_prec_radix: Some(2),
-      ..Default::default()
-    });
-
-    builder.append(XdbcTypeInfo {
-      type_name: "FLOAT64".into(),
-      data_type: XdbcDataType::XdbcDouble,
-      column_size: Some(64),
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      unsigned_attribute: Some(false),
-      fixed_prec_scale: false,
-      auto_increment: Some(false),
-      sql_data_type: XdbcDataType::XdbcDouble,
-      num_prec_radix: Some(2),
-      ..Default::default()
-    });
-
-    // String type
-    builder.append(XdbcTypeInfo {
-      type_name: "UTF8".into(),
-      data_type: XdbcDataType::XdbcVarchar,
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: true,
-      searchable: Searchable::Full,
-      fixed_prec_scale: false,
-      sql_data_type: XdbcDataType::XdbcVarchar,
-      ..Default::default()
-    });
-
-    // Binary type
-    builder.append(XdbcTypeInfo {
-      type_name: "BINARY".into(),
-      data_type: XdbcDataType::XdbcVarbinary,
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      fixed_prec_scale: false,
-      sql_data_type: XdbcDataType::XdbcVarbinary,
-      ..Default::default()
-    });
-
-    // Boolean type
-    builder.append(XdbcTypeInfo {
-      type_name: "BOOLEAN".into(),
-      data_type: XdbcDataType::XdbcBit,
       column_size: Some(1),
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      fixed_prec_scale: false,
-      sql_data_type: XdbcDataType::XdbcBit,
-      ..Default::default()
+      ..xdbc_type("BOOLEAN", XdbcDataType::XdbcBit)
     });
-
-    // Date/Time types
     builder.append(XdbcTypeInfo {
-      type_name: "DATE32".into(),
-      data_type: XdbcDataType::XdbcDate,
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      fixed_prec_scale: false,
-      sql_data_type: XdbcDataType::XdbcDate,
-      ..Default::default()
+      case_sensitive: true,
+      ..xdbc_quoted("VARCHAR", XdbcDataType::XdbcVarchar, "'")
     });
-
-    builder.append(XdbcTypeInfo {
-      type_name: "TIMESTAMP".into(),
-      data_type: XdbcDataType::XdbcTimestamp,
-      nullable: Nullable::NullabilityNullable,
-      case_sensitive: false,
-      searchable: Searchable::Full,
-      fixed_prec_scale: false,
-      sql_data_type: XdbcDataType::XdbcTimestamp,
-      ..Default::default()
-    });
-
+    builder.append(xdbc_quoted("BYTEA", XdbcDataType::XdbcVarbinary, "X'"));
+    for (name, data_type) in [
+      ("DATE", XdbcDataType::XdbcDate),
+      ("TIME", XdbcDataType::XdbcTime),
+      ("TIMESTAMP", XdbcDataType::XdbcTimestamp),
+      ("INTERVAL", XdbcDataType::XdbcInterval),
+    ] {
+      builder.append(xdbc_quoted(name, data_type, "'"));
+    }
     builder.build().expect("valid xdbc type info data")
   });
 
@@ -1497,6 +1421,99 @@ mod tests {
     let (schema, batches) = engine.get_xdbc_type_info(None).unwrap();
     assert!(!schema.fields().is_empty());
     assert!(batches[0].num_rows() > 0);
+  }
+
+  /// Every advertised type name makes a column of the type its row says.
+  #[tokio::test]
+  async fn test_xdbc_type_names_create_the_types_they_advertise() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let sql = crate::sql::SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let (_, batches) = create_test_engine().get_xdbc_type_info(None).unwrap();
+    let rows = &batches[0];
+    let column = |name: &str| rows.column_by_name(name).unwrap();
+    let names = column("type_name").as_string::<i32>();
+    let codes = column("data_type").as_primitive::<Int32Type>();
+    let unsigned = column("unsigned_attribute").as_boolean();
+
+    for row in 0..rows.num_rows() {
+      let (name, unsigned) = (
+        names.value(row),
+        unsigned.is_valid(row) && unsigned.value(row),
+      );
+      let path = crate::DataPath::new(vec![format!("t{row}")]);
+      let cmd = arrow_flight::sql::CommandStatementUpdate {
+        query: format!("CREATE TABLE t{row} (c {name})"),
+        transaction_id: None,
+      };
+      sql
+        .execute_statement_update(&cmd)
+        .await
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+      let schema = store.get_schema(&path).await.unwrap();
+      let made = schema.field(0).data_type();
+      let code = codes.value(row);
+      let matches = match made {
+        DataType::Int8 => code == XdbcDataType::XdbcTinyint as i32 && !unsigned,
+        DataType::UInt8 => code == XdbcDataType::XdbcTinyint as i32 && unsigned,
+        DataType::Int16 => code == XdbcDataType::XdbcSmallint as i32 && !unsigned,
+        DataType::UInt16 => code == XdbcDataType::XdbcSmallint as i32 && unsigned,
+        DataType::Int32 => code == XdbcDataType::XdbcInteger as i32 && !unsigned,
+        DataType::UInt32 => code == XdbcDataType::XdbcInteger as i32 && unsigned,
+        DataType::Int64 => code == XdbcDataType::XdbcBigint as i32 && !unsigned,
+        DataType::UInt64 => code == XdbcDataType::XdbcBigint as i32 && unsigned,
+        DataType::Float32 => code == XdbcDataType::XdbcReal as i32,
+        DataType::Float64 => code == XdbcDataType::XdbcDouble as i32,
+        DataType::Decimal128(..) => code == XdbcDataType::XdbcDecimal as i32,
+        DataType::Boolean => code == XdbcDataType::XdbcBit as i32,
+        DataType::Utf8 | DataType::Utf8View => code == XdbcDataType::XdbcVarchar as i32,
+        DataType::Binary => code == XdbcDataType::XdbcVarbinary as i32,
+        DataType::Date32 => code == XdbcDataType::XdbcDate as i32,
+        DataType::Time64(_) => code == XdbcDataType::XdbcTime as i32,
+        DataType::Timestamp(..) => code == XdbcDataType::XdbcTimestamp as i32,
+        DataType::Interval(_) => code == XdbcDataType::XdbcInterval as i32,
+        _ => false,
+      };
+      assert!(matches, "{name} (type {code}) made a {made} column");
+    }
+    assert_eq!(rows.num_rows(), 18);
+  }
+
+  #[test]
+  fn test_xdbc_literals_and_create_params() {
+    use arrow_array::cast::AsArray;
+
+    let (_, batches) = create_test_engine().get_xdbc_type_info(None).unwrap();
+    let rows = &batches[0];
+    let column = |name: &str| rows.column_by_name(name).unwrap();
+    let names = column("type_name").as_string::<i32>();
+    let prefixes = column("literal_prefix").as_string::<i32>();
+    let suffixes = column("literal_suffix").as_string::<i32>();
+    let params = column("create_params").as_list::<i32>();
+    for row in 0..rows.num_rows() {
+      let name = names.value(row);
+      let quoted = ["VARCHAR", "DATE", "TIME", "TIMESTAMP", "INTERVAL"].contains(&name);
+      if quoted {
+        assert_eq!((prefixes.value(row), suffixes.value(row)), ("'", "'"));
+      } else if name != "BYTEA" {
+        assert!(prefixes.is_null(row) && suffixes.is_null(row), "{name}");
+      }
+      assert_eq!(params.is_valid(row), name == "DECIMAL", "{name}");
+    }
+  }
+
+  #[test]
+  fn test_xdbc_type_info_filters_by_data_type() {
+    use arrow_array::cast::AsArray;
+
+    let engine = create_test_engine();
+    let code = XdbcDataType::XdbcTinyint as i32;
+    let (_, batches) = engine.get_xdbc_type_info(Some(code)).unwrap();
+    let names = batches[0].column_by_name("type_name").unwrap();
+    let names: Vec<_> = names.as_string::<i32>().iter().flatten().collect();
+    assert_eq!(names, ["TINYINT", "TINYINT UNSIGNED"]);
   }
 
   #[tokio::test]
