@@ -57,6 +57,17 @@ fn same_values(a: &DataType, b: &DataType) -> bool {
   wire_type(a, true).equals_datatype(&wire_type(b, true))
 }
 
+/// Whether a stream of `actual` is what a client told to expect `advertised` can read: the same
+/// columns, in order, holding the same values.
+pub(crate) fn matches_advertised(advertised: &Schema, actual: &Schema) -> bool {
+  advertised.fields().len() == actual.fields().len()
+    && advertised
+      .fields()
+      .iter()
+      .zip(actual.fields())
+      .all(|(a, b)| a.name() == b.name() && same_values(a.data_type(), b.data_type()))
+}
+
 /// `batch` as `wire`'s columns. Columns in another order are matched by name, and only a
 /// dictionary or view of the declared values is converted: the encoder would relabel columns by
 /// position and turn values that do not cast into nulls, without an error.
@@ -270,5 +281,20 @@ mod tests {
       let err = conform_to_wire(&batch, &schema(wire)).unwrap_err();
       assert!(err.contains(reason), "{reason}: {err}");
     }
+  }
+
+  #[test]
+  fn advertised_schemas_match_on_names_and_values() {
+    let told = schema(vec![Field::new("a", DataType::Utf8, true)]);
+    for (field, matches) in [
+      (Field::new("a", DataType::Utf8View, false), true),
+      (Field::new("a", dictionary(), true), true),
+      (Field::new("b", DataType::Utf8, true), false),
+      (Field::new("a", DataType::Int64, true), false),
+    ] {
+      let actual = schema(vec![field.clone()]);
+      assert_eq!(matches_advertised(&told, &actual), matches, "{field}");
+    }
+    assert!(!matches_advertised(&told, &schema(vec![])));
   }
 }

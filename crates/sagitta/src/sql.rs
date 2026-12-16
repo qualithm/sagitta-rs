@@ -134,6 +134,10 @@ pub enum SqlError {
   #[error("cancelled: {0}")]
   Cancelled(String),
 
+  /// The result's columns changed after `GetFlightInfo` advertised them.
+  #[error("result schema changed since GetFlightInfo; request the flight again")]
+  SchemaChanged,
+
   /// The store failed or refused the statement; its gRPC status is the store error's.
   #[error(transparent)]
   Store(#[from] crate::Error),
@@ -160,6 +164,9 @@ impl From<SqlError> for tonic::Status {
       SqlError::Unauthenticated(msg) => tonic::Status::unauthenticated(msg),
       SqlError::Unavailable(msg) => tonic::Status::unavailable(msg),
       SqlError::Cancelled(msg) => tonic::Status::cancelled(msg),
+      SqlError::SchemaChanged => {
+        tonic::Status::failed_precondition(SqlError::SchemaChanged.to_string())
+      }
       SqlError::Store(e) => tonic::Status::from(e),
     }
   }
@@ -229,6 +236,17 @@ async fn missing_table(session: &SessionContext, query: &str) -> Option<String> 
     }
   }
   None
+}
+
+/// Refuse a result whose columns are not the ones `advertised` at `GetFlightInfo`, if any were:
+/// the client has already set itself up to read those.
+fn check_advertised(advertised: Option<&SchemaRef>, actual: &SchemaRef) -> SqlResult<()> {
+  match advertised {
+    Some(advertised) if !crate::wire::matches_advertised(advertised, actual) => {
+      Err(SqlError::SchemaChanged)
+    }
+    _ => Ok(()),
+  }
 }
 
 /// `stream` with its first batch already read, so a scan that fails as it opens fails the call
@@ -304,6 +322,7 @@ fn copy_sql_error(error: &SqlError) -> Option<SqlError> {
     SqlError::StatementNotFound(m) => SqlError::StatementNotFound(m.clone()),
     SqlError::PreparedStatementNotFound(m) => SqlError::PreparedStatementNotFound(m.clone()),
     SqlError::TransactionsUnsupported => SqlError::TransactionsUnsupported,
+    SqlError::SchemaChanged => SqlError::SchemaChanged,
     SqlError::ResourceExhausted(m) => SqlError::ResourceExhausted(m.clone()),
     SqlError::PermissionDenied(m) => SqlError::PermissionDenied(m.clone()),
     SqlError::Unauthenticated(m) => SqlError::Unauthenticated(m.clone()),
@@ -505,6 +524,8 @@ struct PreparedStatement {
   /// Interceptor results held at `GetFlightInfo` for `DoGet`, by the handle
   /// (statement or binding) they were produced for.
   held: HashMap<Bytes, Bytes>,
+  /// The result schema `GetFlightInfo` last advertised for each handle.
+  advertised: HashMap<Bytes, SchemaRef>,
   /// When the statement was last used, for idle expiry.
   last_used: Instant,
 }
@@ -617,6 +638,8 @@ struct PreparedQuery {
   key: String,
   /// The interceptor result held for this handle, if it was taken.
   held: Option<Bytes>,
+  /// The result schema `GetFlightInfo` last advertised for this handle.
+  advertised: Option<SchemaRef>,
 }
 
 /// Default most prepared statements one principal may hold open.
@@ -784,6 +807,11 @@ impl SqlEngine {
       interception: limits,
       ..StatementCacheLimits::default()
     });
+  }
+
+  /// Release the interceptor results held for the caller in `ctx`, after a write of its own.
+  pub(crate) fn release_held(&self, ctx: &InterceptContext) {
+    self.statements.release_held(&ctx.principal);
   }
 
   /// The limits on held interceptor results.
@@ -976,6 +1004,7 @@ impl SqlEngine {
       let schema = interception.schema();
       let total_records = interception.total_records();
       let handle = self.statements.insert(ctx, query, Some(interception))?;
+      self.statements.advertise(&handle, schema.clone());
       info!(
         statement_kind,
         statement_fingerprint,
@@ -996,6 +1025,7 @@ impl SqlEngine {
 
     // The handle names the query held here; it never carries the SQL.
     let handle = self.statements.insert(ctx, query, None)?;
+    self.statements.advertise(&handle, schema.clone());
 
     // Total records is unknown until execution (-1 per Flight SQL spec)
     info!(
@@ -1059,6 +1089,7 @@ impl SqlEngine {
       .statements
       .get(&ticket.statement_handle, ctx)
       .ok_or_else(|| SqlError::StatementNotFound("unknown or expired handle".to_string()))?;
+    let advertised = self.statements.advertised(&ticket.statement_handle);
 
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(&query);
@@ -1078,6 +1109,7 @@ impl SqlEngine {
     };
     if let Some(interception) = interception {
       let schema = interception.schema();
+      check_advertised(advertised.as_ref(), &schema)?;
       let stream = opened(interception.into_stream()?).await?;
       info!(
         statement_kind,
@@ -1092,6 +1124,7 @@ impl SqlEngine {
     let df = self.plan_client_query(ctx, &query).await?;
 
     let schema = df.schema().inner().clone();
+    check_advertised(advertised.as_ref(), &schema)?;
 
     // Get a streaming result instead of collecting all batches
     let stream = opened(df.execute_stream().await.map_err(sql_error)?).await?;
@@ -1157,12 +1190,14 @@ impl SqlEngine {
         duration_ms = started.elapsed().as_millis(),
         "update_intercepted"
       );
+      self.release_held(ctx);
       return Ok(UpdateResult { record_count });
     }
 
     // The statement reads and writes through the caller's store.
     let store = store_for_caller(&self.store, ctx).await?;
     let (path, record_count) = self.parse_and_execute_update_async(&store, query).await?;
+    self.release_held(ctx);
 
     info!(
       statement_kind,
@@ -2141,6 +2176,7 @@ impl SqlEngine {
       bindings: Bindings::default(),
       owner: ctx.principal.clone(),
       held: HashMap::new(),
+      advertised: HashMap::new(),
       last_used: now,
     };
 
@@ -2282,7 +2318,10 @@ impl SqlEngine {
         handle: binding.clone(),
         rows,
       }));
-      let dropped = dropped.and_then(|dropped| stmt.held.remove(&dropped));
+      let dropped = dropped.and_then(|dropped| {
+        stmt.advertised.remove(&dropped);
+        stmt.held.remove(&dropped)
+      });
       Ok((binding, dropped))
     })?;
     if let Some(dropped) = dropped {
@@ -2342,6 +2381,7 @@ impl SqlEngine {
         .insert(ctx, &prepared.key, Some(interception))
         .ok();
       let replaced = self.with_prepared_statement(&handle, ctx, |stmt| {
+        stmt.advertised.insert(handle.clone(), schema.clone());
         Ok(match held {
           Some(held) => stmt.held.insert(handle.clone(), held),
           None => stmt.held.remove(&handle),
@@ -2370,6 +2410,10 @@ impl SqlEngine {
       df.clone().into_optimized_plan().map_err(binding_error)?;
     }
     let schema = df.schema().inner().clone();
+    self.with_prepared_statement(&handle, ctx, |stmt| {
+      stmt.advertised.insert(handle.clone(), schema.clone());
+      Ok(())
+    })?;
 
     info!(
         handle = %String::from_utf8_lossy(&handle),
@@ -2432,7 +2476,8 @@ impl SqlEngine {
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_stream_requested");
 
-    let prepared = self.prepared_query(handle, ctx, true)?;
+    let mut prepared = self.prepared_query(handle, ctx, true)?;
+    let advertised = prepared.advertised.take();
 
     // Stream the result the interceptor produced for this caller at
     // GetFlightInfo, if it is still held and was produced from this binding.
@@ -2451,6 +2496,7 @@ impl SqlEngine {
     };
     if let Some(interception) = interception {
       let schema = interception.schema();
+      check_advertised(advertised.as_ref(), &schema)?;
       let stream = opened(interception.into_stream()?).await?;
       info!(
           handle = %String::from_utf8_lossy(handle),
@@ -2464,6 +2510,7 @@ impl SqlEngine {
       .await?;
 
     let schema = df.schema().inner().clone();
+    check_advertised(advertised.as_ref(), &schema)?;
 
     // Get a streaming result instead of collecting all batches
     let stream = opened(df.execute_stream().await.map_err(sql_error)?).await?;
@@ -2563,6 +2610,7 @@ impl SqlEngine {
           .await?
       {
         record_count += count;
+        self.release_held(ctx);
         continue;
       }
       if caller_store.is_none() {
@@ -2573,6 +2621,7 @@ impl SqlEngine {
       };
       let (_, count) = self.execute_update(store, &query, row).await?;
       record_count += count;
+      self.release_held(ctx);
     }
 
     info!(
@@ -2638,7 +2687,7 @@ impl SqlEngine {
     ctx: &InterceptContext,
     take_held: bool,
   ) -> SqlResult<PreparedQuery> {
-    let (query, parameter_count, binding, held) =
+    let (query, parameter_count, binding, held, advertised) =
       self.with_prepared_statement(handle, ctx, |stmt| {
         if !stmt.is_query {
           return Err(SqlError::InvalidCommand(
@@ -2651,7 +2700,14 @@ impl SqlEngine {
         } else {
           None
         };
-        Ok((stmt.query.clone(), stmt.parameter_count, binding, held))
+        let advertised = stmt.advertised.get(handle).cloned();
+        Ok((
+          stmt.query.clone(),
+          stmt.parameter_count,
+          binding,
+          held,
+          advertised,
+        ))
       })?;
     let (params, key) = match binding {
       Some(binding) => (
@@ -2668,6 +2724,7 @@ impl SqlEngine {
       params,
       key,
       held,
+      advertised,
     })
   }
 }
