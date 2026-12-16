@@ -145,10 +145,74 @@ impl Dataset {
 ///
 /// This trait abstracts over different storage implementations,
 /// allowing Sagitta to use in-memory storage, persistent storage,
-/// or other backends.
+/// or other backends. `examples/custom_store.rs` in the repository is a small
+/// one. A method added after a release ships with a default implementation, so a
+/// store keeps compiling when it takes a new sagitta.
 ///
-/// A method added after a release ships with a default implementation, so a store keeps compiling
-/// when it takes a new sagitta.
+/// # Implementing a store
+///
+/// ## Which call reaches which method
+///
+/// | Call | Methods |
+/// | --- | --- |
+/// | `ListFlights`, `GetDbSchemas`, `GetTables` | [`list`](Self::list), [`list_schemas`](Self::list_schemas) |
+/// | `GetFlightInfo`, `PollFlightInfo` on a path | [`get`](Self::get) |
+/// | `GetSchema` | [`get_schema`](Self::get_schema) |
+/// | `DoGet` on a path | [`get_schema`](Self::get_schema), [`get_batches`](Self::get_batches) |
+/// | `DoPut` on a path, the demo `DoExchange` store mode | [`authorize_put`](Self::authorize_put), [`ingest_with_context`](Self::ingest_with_context) |
+/// | Any SQL statement, planned | [`list`](Self::list), [`list_schemas`](Self::list_schemas), [`get_schema`](Self::get_schema), [`scan_statistics`](Self::scan_statistics) |
+/// | `SELECT` | [`scan_stream`](Self::scan_stream) |
+/// | `INSERT` | [`append_batches`](Self::append_batches) |
+/// | `INSERT OVERWRITE` | [`put`](Self::put), whole table |
+/// | `UPDATE`, `MERGE`, `INSERT ... ON CONFLICT`, `ALTER TABLE` | a read of the table, then [`put`](Self::put), whole table |
+/// | `DELETE` with a `WHERE` | a read of the table, then [`put`](Self::put), whole table |
+/// | `DELETE` without one, `TRUNCATE` | [`get`](Self::get), [`truncate`](Self::truncate) |
+/// | `CREATE TABLE` | [`contains`](Self::contains), [`create_if_absent`](Self::create_if_absent) |
+/// | `CREATE OR REPLACE TABLE` | [`put`](Self::put), whole table |
+/// | `DROP TABLE` | [`contains`](Self::contains), [`remove`](Self::remove) |
+/// | `CREATE SCHEMA` | [`schema_exists`](Self::schema_exists), [`create_schema`](Self::create_schema) |
+/// | `DROP SCHEMA` | [`list`](Self::list), [`drop_schema`](Self::drop_schema), and [`remove`](Self::remove) per table with `CASCADE` |
+///
+/// A one-row `UPDATE` therefore writes the whole table. A store where that is too
+/// dear refuses `put` and claims the statement with a
+/// [`StatementInterceptor`](crate::StatementInterceptor). Views live in the
+/// engine and never reach a store, and nothing calls [`copy`](Self::copy),
+/// [`rename`](Self::rename), [`update_schema`](Self::update_schema) or the
+/// transaction hooks.
+///
+/// ## Atomicity
+///
+/// One [`put`](Self::put), [`append_batches`](Self::append_batches) or
+/// [`truncate`](Self::truncate) must take effect whole or not at all, and a scan
+/// must see the table as it was before or after one. The engine holds a table's
+/// lock from a statement's read to its write, but only within this process: two
+/// servers writing one table need a backend that detects the conflict and
+/// returns [`Error::Aborted`].
+///
+/// A write the server starts runs to its end: a client that cancels, times out
+/// or disconnects loses only the answer. So no method that writes is dropped
+/// midway unless the process stops.
+///
+/// ## Names
+///
+/// A two-segment path `[schema, table]` is the SQL table `schema.table`, a
+/// one-segment path is a table in the default schema, and `[catalog, schema,
+/// table]` is one when `catalog` is the server's own. When several paths name one
+/// table, SQL uses the first in that order. Any other path is served by path only.
+///
+/// ## Who is calling
+///
+/// [`for_caller`](Self::for_caller), [`authorize_put`](Self::authorize_put) and
+/// [`ingest_with_context`](Self::ingest_with_context) receive the caller. Every
+/// other method runs without one, on the store `for_caller` returned.
+///
+/// ## Errors
+///
+/// Each [`Error`] reaches the client as the gRPC code of the same name, with its
+/// message: `NotFound`, `AlreadyExists`, `PermissionDenied`, `Unauthenticated`, `Unimplemented`,
+/// `Aborted`, `Unavailable`, `DeadlineExceeded`, `Cancelled` and
+/// `ResourceExhausted`. `InvalidRequest` is `INVALID_ARGUMENT`. `Internal`,
+/// `Arrow` and `Flight` are `INTERNAL`, with the detail only in the server's log.
 #[async_trait]
 pub trait Store: Send + Sync {
   /// The store a request from this caller reads and writes through.
@@ -344,6 +408,12 @@ pub trait Store: Send + Sync {
   /// carry `req.projection`'s columns; for an empty projection they carry no
   /// columns, only row counts. `req.filters` and `req.limit` are hints, as on
   /// [`Self::scan_with_filters`].
+  ///
+  /// The engine fits each batch to [`Self::get_schema`] with [`conform_batch`]:
+  /// columns may come in any order and carry other metadata, report a non-null
+  /// column as nullable, or have a type that casts without loss. A null in a
+  /// non-null column, or a value that does not cast, fails the query with an
+  /// internal error that names the table and column in the server's log.
   ///
   /// The default implementation calls [`Self::scan_with_filters`], so it
   /// reads the whole result before the first batch; for an empty projection
