@@ -71,11 +71,16 @@ has a Migration section. Every release is on
 
 - A store or interceptor error keeps its gRPC code on every SQL path, so a refusal is
   `PERMISSION_DENIED` where it was `INTERNAL` or `INVALID_ARGUMENT`.
+- In queries, prepared statements, updates and `DoExchange`, a missing table is `NOT_FOUND` and any
+  other statement that cannot be planned is `INVALID_ARGUMENT`. An error part-way through a `DoGet`
+  stream keeps its code too, where it was `INTERNAL`.
 - An interceptor's held result expires after 15 seconds, not 60, and one caller's results no longer
   push out another's.
 
 ### Added
 
+- `SqlError::PermissionDenied`, `Unauthenticated`, `Unavailable` and `Cancelled`, each sent as the
+  gRPC code of that name. `SqlError::Store` now converts from `Error`.
 - `Store::scan_statistics`, which answers `COUNT(*)`, `MIN` and `MAX` without a scan.
 - The client CA file reloads with the certificate.
 - Metrics for held interceptor results.
