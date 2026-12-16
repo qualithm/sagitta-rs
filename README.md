@@ -114,6 +114,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `http2_keepalive_timeout_secs`          | `10`            | Seconds to wait for a PING answer before closing the connection                    |
 | `[server]`   | `max_connections`                       | `0`             | Max concurrent connections (0 = unlimited); under TLS, counted from accept         |
 | `[server]`   | `max_connection_age_secs`               | `300`           | Seconds before GOAWAY makes a client reconnect (0 to disable)                      |
+| `[server]`   | `canonical_types`                       | `true`          | Send view columns as plain types, for clients without view support                 |
 | `[server]`   | `max_decompressed_message_bytes`        | `268435456`     | Most one compressed Arrow IPC message may decompress to                            |
 | `[server]`   | `max_decoded_stream_bytes`              | `0`             | Most one DoPut, DoExchange or parameter stream may decode to (0 = unlimited)       |
 | `[server]`   | `max_concurrent_authentications`        | CPU count       | Most handshakes checking passwords at once; the rest wait                          |
@@ -237,6 +238,12 @@ and units. `Sagitta` records them for every RPC it serves, including one refused
 Send `x-request-id` to name a request; without one sagitta makes one up. It comes back on every
 response, is in the message of an `INTERNAL` error, and is on the server's log events for the call:
 one `rpc_failed` at warn for a server fault, or one `rpc_refused` or `rpc_completed` at debug.
+
+### What a result carries
+
+`GetFlightInfo`, `GetSchema` and `CreatePreparedStatement` advertise exactly the schema `DoGet`
+streams. A dictionary column travels as its plain value type and, unless `canonical_types` is off, a
+view column as the type it views.
 
 ## API Reference
 
