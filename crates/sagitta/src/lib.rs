@@ -55,8 +55,9 @@ pub use service::{
   SagittaServiceBuilder, default_max_concurrent_authentications,
 };
 pub use sql::{
-  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL, HandleLimits,
-  SqlError, SqlResult, read_only_sql_options, restricted_session_state,
+  DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,
+  DEFAULT_QUERY_MEMORY_BYTES, HandleLimits, QueryLimits, SqlError, SqlResult,
+  read_only_sql_options, restricted_session_state,
 };
 pub use statement_cache::{
   DEFAULT_INTERCEPTION_HELD_TTL, DEFAULT_INTERCEPTION_MAX_HELD,
