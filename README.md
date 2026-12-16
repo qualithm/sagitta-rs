@@ -208,6 +208,21 @@ on the engine's context with no listing.
 Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and auth errors implement
 `std::error::Error` and are propagated through the Flight RPC status codes.
 
+### Metrics
+
+sagitta records metrics through the [`metrics`](https://docs.rs/metrics) facade. Install a recorder,
+such as a Prometheus exporter, to collect them.
+
+| Metric                                         | Type    | Counts                                                                      |
+| ---------------------------------------------- | ------- | --------------------------------------------------------------------------- |
+| `sagitta_interception_cache_hits_total`        | counter | Intercepted queries whose `DoGet` streamed the held result                  |
+| `sagitta_interception_cache_misses_total`      | counter | Intercepted queries whose `DoGet` ran the interceptor again                 |
+| `sagitta_interception_cache_evictions_total`   | counter | Held results released early to make room                                    |
+| `sagitta_interception_cache_expirations_total` | counter | Held results released because no `DoGet` came in time                       |
+| `sagitta_interception_cache_oversize_total`    | counter | Results not held because they did not fit                                   |
+| `sagitta_interception_cache_bytes`             | gauge   | Arrow memory held for intercepted queries, in bytes                         |
+| `sagitta_interception_cache_entries`           | gauge   | Results held for intercepted queries                                        |
+
 ## API Reference
 
 Full API documentation is generated with `cargo doc`:

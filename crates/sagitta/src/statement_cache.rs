@@ -1,10 +1,11 @@
 //! Short-lived store for client statements awaiting their `DoGet`.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use metrics::{counter, gauge};
 use tracing::{debug, warn};
 
 use crate::interceptor::{InterceptContext, QueryInterception};
@@ -17,13 +18,19 @@ const HANDLE_LEN: usize = 16;
 const DEFAULT_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Default time an interceptor result is held for its caller.
-pub const DEFAULT_INTERCEPTION_HELD_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_INTERCEPTION_HELD_TTL: Duration = Duration::from_secs(15);
 
 /// Default most interceptor results held at once.
 pub const DEFAULT_INTERCEPTION_MAX_HELD: usize = 128;
 
 /// Default most Arrow memory held across all interceptor results.
 pub const DEFAULT_INTERCEPTION_MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// One principal's share of the held-result limits: one part in this many.
+const HELD_SHARES: usize = 4;
+
+/// Shortest and longest wait between sweeps for expired entries.
+const SWEEP_INTERVAL: (Duration, Duration) = (Duration::from_millis(10), Duration::from_secs(60));
 
 /// Default most statements held for one principal.
 const DEFAULT_MAX_STATEMENTS_PER_PRINCIPAL: usize = 1024;
@@ -43,14 +50,19 @@ const DEFAULT_MAX_QUERY_BYTES: usize = 256 * 1024 * 1024;
 /// A result that is not held, or is released, makes `DoGet` consult the
 /// interceptor again. A [`QueryInterception::Stream`] holds no Arrow memory
 /// until it is redeemed, so only `held_ttl` and `max_held` bound it.
+///
+/// Each principal's share is a quarter of `max_held` and of `max_held_bytes`. One
+/// may hold more while there is room; once a limit is reached, a principal past
+/// its share loses its own oldest result first, and never pushes out the results
+/// of one within its share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterceptionLimits {
   /// How long a result is held for the caller that produced it.
   pub held_ttl: Duration,
-  /// The most results held at once; the oldest is released past this (0 holds none).
+  /// The most results held at once; one is released past this (0 holds none).
   pub max_held: usize,
-  /// The most Arrow memory held across all results; the oldest is released
-  /// past this, and a result larger than this is not held.
+  /// The most Arrow memory held across all results; some are released past
+  /// this, and a result larger than this is not held.
   pub max_held_bytes: usize,
 }
 
@@ -61,6 +73,13 @@ impl Default for InterceptionLimits {
       max_held: DEFAULT_INTERCEPTION_MAX_HELD,
       max_held_bytes: DEFAULT_INTERCEPTION_MAX_HELD_BYTES,
     }
+  }
+}
+
+impl InterceptionLimits {
+  /// Whether `count` results of `bytes` in all are more than one principal's share.
+  fn over_share(&self, count: usize, bytes: usize) -> bool {
+    count > self.max_held.div_ceil(HELD_SHARES) || bytes > self.max_held_bytes.div_ceil(HELD_SHARES)
   }
 }
 
@@ -107,6 +126,8 @@ struct Held {
 struct Entry {
   owner: Option<String>,
   query: String,
+  /// Whether an interceptor answered it, so `DoGet` needs its result.
+  intercepted: bool,
   held: Option<Held>,
   inserted: Instant,
 }
@@ -116,6 +137,8 @@ struct Entry {
 struct Usage {
   statements: usize,
   query_bytes: usize,
+  held_count: usize,
+  held_bytes: usize,
 }
 
 #[derive(Default)]
@@ -147,6 +170,10 @@ impl State {
     let held = entry.held.take()?;
     self.held_bytes -= held.bytes;
     self.held_count -= 1;
+    if let Some(usage) = self.usage.get_mut(&entry.owner) {
+      usage.held_bytes -= held.bytes;
+      usage.held_count -= 1;
+    }
     Some(held)
   }
 
@@ -160,20 +187,19 @@ impl State {
     for id in expired {
       self.remove(id);
     }
-    let mut released = 0;
-    let mut count = 0;
-    for entry in self.entries.values_mut() {
-      if entry
-        .held
-        .as_ref()
-        .is_some_and(|h| now.duration_since(h.inserted) >= limits.interception.held_ttl)
-      {
-        released += entry.held.take().map_or(0, |h| h.bytes);
-        count += 1;
-      }
+    let stale: Vec<u128> = self
+      .entries
+      .iter()
+      .filter(|(_, e)| {
+        let held = e.held.as_ref();
+        held.is_some_and(|h| now.duration_since(h.inserted) >= limits.interception.held_ttl)
+      })
+      .map(|(id, _)| *id)
+      .collect();
+    counter!("sagitta_interception_cache_expirations_total").increment(stale.len() as u64);
+    for id in stale {
+      self.release(id);
     }
-    self.held_bytes -= released;
-    self.held_count -= count;
   }
 
   /// Drop the oldest statement `owner` holds; `false` when it holds none.
@@ -187,21 +213,96 @@ impl State {
     oldest.is_some_and(|id| self.remove(id).is_some())
   }
 
-  /// Release the oldest held interceptor result, keeping its statement;
-  /// `false` when none is held.
-  fn release_oldest_held(&mut self) -> bool {
-    let oldest = self
-      .entries
-      .iter_mut()
-      .filter(|(_, e)| e.held.is_some())
-      .min_by_key(|(_, e)| e.held.as_ref().map(|h| h.inserted));
-    let released = oldest.and_then(|(_, e)| e.held.take()).map(|h| h.bytes);
-    released.is_some_and(|bytes| {
-      self.held_bytes -= bytes;
-      self.held_count -= 1;
-      true
-    })
+  /// Release the interceptor result held with statement `id`, keeping the statement.
+  fn release(&mut self, id: u128) {
+    if let Some(mut entry) = self.entries.remove(&id) {
+      self.drop_held(&mut entry);
+      self.entries.insert(id, entry);
+    }
   }
+
+  /// The statement with the oldest held result among the owners `of` picks.
+  fn oldest_held(&self, of: impl Fn(&Option<String>) -> bool) -> Option<u128> {
+    self
+      .entries
+      .iter()
+      .filter_map(|(id, e)| e.held.as_ref().map(|h| (id, &e.owner, h.inserted)))
+      .filter(|(_, owner, _)| of(owner))
+      .min_by_key(|(_, _, inserted)| *inserted)
+      .map(|(id, ..)| *id)
+  }
+
+  /// Release held results until `owner` can hold one more of `bytes`: its own
+  /// oldest when that takes it past its share, else the oldest of any principal
+  /// past its share, else the oldest of all. `false` when it does not fit
+  /// without releasing a result of a principal within its share.
+  fn make_room(
+    &mut self,
+    owner: &Option<String>,
+    bytes: usize,
+    limits: &InterceptionLimits,
+  ) -> bool {
+    while self.held_count >= limits.max_held || self.held_bytes + bytes > limits.max_held_bytes {
+      let over_share = |owner: &Option<String>, count: usize, bytes: usize| {
+        self.usage.get(owner).map_or_else(
+          || limits.over_share(count, bytes),
+          |u| limits.over_share(u.held_count + count, u.held_bytes + bytes),
+        )
+      };
+      let owner_over = over_share(owner, 1, bytes);
+      let mut victim = None;
+      if owner_over {
+        victim = self.oldest_held(|o| o == owner);
+      }
+      if victim.is_none() {
+        victim = self.oldest_held(|o| over_share(o, 0, 0));
+      }
+      if victim.is_none() && !owner_over {
+        victim = self.oldest_held(|_| true);
+      }
+      let Some(victim) = victim else {
+        return false;
+      };
+      self.release(victim);
+      counter!("sagitta_interception_cache_evictions_total").increment(1);
+    }
+    true
+  }
+
+  /// Report what is held now.
+  fn publish(&self) {
+    gauge!("sagitta_interception_cache_bytes").set(self.held_bytes as f64);
+    gauge!("sagitta_interception_cache_entries").set(self.held_count as f64);
+  }
+}
+
+/// Lock `state`, even after a panic elsewhere: each change to it is complete
+/// before the lock is dropped.
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+  state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drop what expires in `state` on a timer, so an idle server does not keep it
+/// until the next statement. `None` outside a tokio runtime.
+fn spawn_sweeper(
+  state: &Arc<Mutex<State>>,
+  limits: StatementCacheLimits,
+) -> Option<tokio::task::JoinHandle<()>> {
+  let runtime = tokio::runtime::Handle::try_current().ok()?;
+  let state = Arc::downgrade(state);
+  let (shortest, longest) = SWEEP_INTERVAL;
+  let interval = (limits.interception.held_ttl.min(limits.ttl) / 4).clamp(shortest, longest);
+  Some(runtime.spawn(async move {
+    loop {
+      tokio::time::sleep(interval).await;
+      let Some(state) = state.upgrade() else {
+        return;
+      };
+      let mut state = lock(&state);
+      state.purge_expired(Instant::now(), &limits);
+      state.publish();
+    }
+  }))
 }
 
 /// Decode a statement handle into its id.
@@ -219,8 +320,17 @@ fn handle_id(handle: &[u8]) -> Option<u128> {
 /// out at most once; a result that misses (expired, released, redeemed or
 /// produced under another context) is produced again at `DoGet`.
 pub(crate) struct StatementCache {
-  state: Mutex<State>,
+  state: Arc<Mutex<State>>,
   limits: StatementCacheLimits,
+  sweeper: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for StatementCache {
+  fn drop(&mut self) {
+    if let Some(sweeper) = &self.sweeper {
+      sweeper.abort();
+    }
+  }
 }
 
 impl Default for StatementCache {
@@ -230,10 +340,13 @@ impl Default for StatementCache {
 }
 
 impl StatementCache {
-  /// Create a cache with `limits`.
+  /// Create a cache with `limits`, swept for expired entries in the background
+  /// when called in a tokio runtime.
   pub(crate) fn new(limits: StatementCacheLimits) -> Self {
+    let state = Arc::new(Mutex::new(State::default()));
     Self {
-      state: Mutex::new(State::default()),
+      sweeper: spawn_sweeper(&state, limits),
+      state,
       limits,
     }
   }
@@ -256,8 +369,10 @@ impl StatementCache {
         "statement exceeds the per-principal statement byte limit".to_string(),
       ));
     }
+    let intercepted = interception.is_some();
+    let interception = interception.map(QueryInterception::compacted);
     let now = Instant::now();
-    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = lock(&self.state);
     state.purge_expired(now, &self.limits);
 
     let owner = ctx.principal.clone();
@@ -283,8 +398,12 @@ impl StatementCache {
     let limits = &self.limits.interception;
     let held = interception.and_then(|interception| {
       let bytes = interception.held_bytes();
-      if limits.max_held == 0 || bytes > limits.max_held_bytes {
+      if limits.max_held == 0
+        || bytes > limits.max_held_bytes
+        || !state.make_room(&owner, bytes, limits)
+      {
         debug!(bytes, "interception_not_held");
+        counter!("sagitta_interception_cache_oversize_total").increment(1);
         return None;
       }
       Some(Held {
@@ -294,12 +413,6 @@ impl StatementCache {
         inserted: now,
       })
     });
-    if let Some(held) = &held {
-      while (state.held_count >= limits.max_held
-        || state.held_bytes + held.bytes > limits.max_held_bytes)
-        && state.release_oldest_held()
-      {}
-    }
 
     let mut id = rand::random::<u128>();
     while state.entries.contains_key(&id) {
@@ -313,23 +426,30 @@ impl StatementCache {
     let usage = state.usage.entry(owner.clone()).or_default();
     usage.statements += 1;
     usage.query_bytes += query.len();
+    if let Some(held) = &held {
+      usage.held_bytes += held.bytes;
+      usage.held_count += 1;
+    }
     state.entries.insert(
       id,
       Entry {
         owner,
         query: query.to_string(),
+        intercepted,
         held,
         inserted: now,
       },
     );
+    state.publish();
     Ok(Bytes::copy_from_slice(&id.to_be_bytes()))
   }
 
   /// Forget the statement `handle` names, if any.
   pub(crate) fn discard(&self, handle: &[u8]) {
     if let Some(id) = handle_id(handle) {
-      let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+      let mut state = lock(&self.state);
       state.remove(id);
+      state.publish();
     }
   }
 
@@ -361,7 +481,7 @@ impl StatementCache {
   ) -> Option<(String, Option<QueryInterception>)> {
     let id = handle_id(handle)?;
     let now = Instant::now();
-    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = lock(&self.state);
     state.purge_expired(now, &self.limits);
     if state.entries.get(&id)?.owner != ctx.principal {
       return None;
@@ -375,11 +495,17 @@ impl StatementCache {
       }
       None => None,
     };
+    if held.is_some() {
+      counter!("sagitta_interception_cache_hits_total").increment(1);
+    } else if entry.intercepted {
+      counter!("sagitta_interception_cache_misses_total").increment(1);
+    }
     let query = entry.query.clone();
     state.entries.insert(id, entry);
     if remove {
       state.remove(id);
     }
+    state.publish();
     Some((query, held))
   }
 
@@ -602,6 +728,191 @@ mod tests {
     assert_eq!(rows(cache.get(&second, &user("a")).unwrap().1), Some(2));
     assert_eq!(rows(cache.get(&third, &user("a")).unwrap().1), Some(3));
     assert_eq!(cache.held_len(), 0);
+  }
+
+  fn held_cache(limits: InterceptionLimits) -> StatementCache {
+    StatementCache::new(StatementCacheLimits {
+      interception: limits,
+      ..StatementCacheLimits::default()
+    })
+  }
+
+  fn is_held(cache: &StatementCache, handle: &[u8], name: &str) -> bool {
+    cache.get(handle, &user(name)).unwrap().1.is_some()
+  }
+
+  #[test]
+  fn test_a_full_cache_evicts_the_principal_past_its_share() {
+    // One result is each principal's share.
+    let cache = held_cache(InterceptionLimits {
+      max_held: 4,
+      ..InterceptionLimits::default()
+    });
+    let insert = |name: &str| {
+      cache
+        .insert(&user(name), "q", Some(interception(1)))
+        .unwrap()
+    };
+    let alice = insert("alice");
+    let bob: Vec<_> = (0..4).map(|_| insert("bob")).collect();
+    // Bob's fourth pushed out his own first; carol, within her share, pushes out his second.
+    let carol = insert("carol");
+    assert_eq!(cache.held_len(), 4);
+    assert!(is_held(&cache, &alice, "alice"));
+    assert!(is_held(&cache, &carol, "carol"));
+    let held: Vec<bool> = bob.iter().map(|h| is_held(&cache, h, "bob")).collect();
+    assert_eq!(held, [false, false, true, true]);
+  }
+
+  #[test]
+  fn test_a_result_past_its_owners_share_never_evicts_one_within() {
+    let size = interception(1000).held_bytes();
+    let cache = held_cache(InterceptionLimits {
+      max_held_bytes: size * 4,
+      ..InterceptionLimits::default()
+    });
+    let alice = cache
+      .insert(&user("alice"), "q", Some(interception(1000)))
+      .unwrap();
+    let bob = cache
+      .insert(&user("bob"), "q", Some(interception(4000)))
+      .unwrap();
+    assert!(!is_held(&cache, &bob, "bob"));
+    assert!(is_held(&cache, &alice, "alice"));
+  }
+
+  #[test]
+  fn test_principals_within_their_shares_give_way_oldest_first() {
+    let cache = held_cache(InterceptionLimits {
+      max_held: 2,
+      ..InterceptionLimits::default()
+    });
+    let handles: Vec<_> = ["a", "b", "c"]
+      .map(|name| {
+        let handle = cache.insert(&user(name), "q", Some(interception(1)));
+        (name, handle.unwrap())
+      })
+      .into();
+    let held: Vec<bool> = handles
+      .iter()
+      .map(|(name, handle)| is_held(&cache, handle, name))
+      .collect();
+    assert_eq!(held, [false, true, true]);
+  }
+
+  #[test]
+  fn test_a_slice_is_charged_for_its_own_rows() {
+    let QueryInterception::Batches { schema, batches } = interception(100_000) else {
+      unreachable!()
+    };
+    let slice = |offset| batches[0].slice(offset, 10);
+    let result = QueryInterception::Batches {
+      schema: schema.clone(),
+      batches: vec![slice(0), slice(50_000)],
+    };
+    assert!(result.held_bytes() >= 800_000);
+    assert!(
+      result.held_bytes() < 1_600_000,
+      "a shared buffer counts once"
+    );
+
+    let cache = held_cache(InterceptionLimits::default());
+    let handle = cache.insert(&user("a"), "q", Some(result)).unwrap();
+    assert!(cache.state.lock().unwrap().held_bytes < 4_096);
+    let held = cache.get(&handle, &user("a")).unwrap().1.unwrap();
+    let QueryInterception::Batches { batches: held, .. } = held else {
+      unreachable!()
+    };
+    assert_eq!(held, [slice(0), slice(50_000)]);
+
+    // A batch whose rows fill its buffers is held as it is.
+    let whole = QueryInterception::Batches { schema, batches };
+    let bytes = whole.held_bytes();
+    assert_eq!(whole.compacted().held_bytes(), bytes);
+  }
+
+  #[tokio::test]
+  async fn test_expired_results_are_dropped_with_no_further_call() {
+    let cache = StatementCache::new(StatementCacheLimits {
+      interception: InterceptionLimits {
+        held_ttl: Duration::from_millis(20),
+        ..InterceptionLimits::default()
+      },
+      ..StatementCacheLimits::default()
+    });
+    cache
+      .insert(&user("a"), "q", Some(interception(1000)))
+      .unwrap();
+    for _ in 0..100 {
+      if cache.held_len() == 0 {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let state = cache.state.lock().unwrap();
+    assert_eq!((state.held_count, state.held_bytes), (0, 0));
+    assert_eq!(state.entries.len(), 1, "the statement outlives its result");
+  }
+
+  #[test]
+  fn test_cache_metrics() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let values = || -> HashMap<String, f64> {
+      let metrics = snapshotter.snapshot().into_vec();
+      metrics
+        .into_iter()
+        .map(|(key, _, _, value)| {
+          let name = key
+            .key()
+            .name()
+            .trim_start_matches("sagitta_interception_cache_");
+          let value = match value {
+            DebugValue::Counter(n) => n as f64,
+            DebugValue::Gauge(n) => n.into_inner(),
+            DebugValue::Histogram(_) => unreachable!(),
+          };
+          (name.to_string(), value)
+        })
+        .collect()
+    };
+    let size = interception(1000).held_bytes();
+    metrics::with_local_recorder(&recorder, || {
+      let cache = held_cache(InterceptionLimits {
+        max_held: 1,
+        max_held_bytes: size,
+        ..InterceptionLimits::default()
+      });
+      let a = user("a");
+      let insert = |rows| cache.insert(&a, "q", Some(interception(rows))).unwrap();
+      let first = insert(1000);
+      assert_eq!(values()["bytes"], size as f64);
+      let second = insert(1000);
+      assert_eq!(values()["evictions_total"], 1.0);
+      assert!(cache.get(&first, &a).unwrap().1.is_none());
+      assert!(cache.get(&second, &a).unwrap().1.is_some());
+      let plain = cache.insert(&a, "q", None).unwrap();
+      assert!(cache.get(&plain, &a).unwrap().1.is_none());
+      let after = values();
+      assert_eq!(
+        after["misses_total"], 1.0,
+        "only an intercepted query misses"
+      );
+      assert_eq!(after["hits_total"], 1.0);
+      assert_eq!((after["bytes"], after["entries"]), (0.0, 0.0));
+      insert(100_000);
+      assert_eq!(values()["oversize_total"], 1.0);
+
+      let expiring = held_cache(InterceptionLimits {
+        held_ttl: Duration::ZERO,
+        ..InterceptionLimits::default()
+      });
+      let handle = expiring.insert(&a, "q", Some(interception(1))).unwrap();
+      assert!(expiring.get(&handle, &a).unwrap().1.is_none());
+      assert_eq!(values()["expirations_total"], 1.0);
+    });
   }
 
   #[test]
