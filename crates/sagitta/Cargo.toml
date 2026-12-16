@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
+documentation = "https://docs.rs/sagitta"
+keywords = ["arrow", "flight", "sql", "datafusion", "grpc"]
+categories = ["database-implementations", "network-programming"]
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

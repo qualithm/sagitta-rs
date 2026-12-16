@@ -1,0 +1,265 @@
+# Changelog
+
+Changes an embedder or operator can notice. Before 1.0 a minor version may break; each one that does
+has a Migration section. Every release is on
+[GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
+
+## 0.22.0
+
+### Breaking
+
+- Queries hold at most 1 GiB in sorts, joins and aggregates, then spill to disk or fail with
+  `RESOURCE_EXHAUSTED`. Set `server.query_memory_limit_bytes`, or 0 for no limit.
+
+### Added
+
+- `server.query_timeout_secs`, `server.max_concurrent_queries` and a `RuntimeEnv` of your own.
+
+### Migration
+
+- Size `server.query_memory_limit_bytes` to the host: leave room for rows being written and held
+  results, which it does not count.
+
+## 0.21.0
+
+### Breaking
+
+- `Dataset`, `User`, `AccessLevel`, `Error` and `QueryInterception` are non-exhaustive.
+- String, binary and list view columns are sent as plain string, binary and list columns, which
+  apache-arrow JS can read. Set `server.canonical_types = false` to keep views.
+- Creating a schema that exists returns `Error::AlreadyExists`, not `Error::InvalidRequest`.
+- `DROP SCHEMA` refuses a schema that holds tables or views unless it says `CASCADE`, and refuses the
+  default schema. `INSERT OVERWRITE` replaces the table, and `REPLACE INTO` is refused; both used to
+  append.
+- A custom action named like a built-in one, or registered twice, panics at registration. An unknown
+  action type returns `UNIMPLEMENTED`, not `INVALID_ARGUMENT`.
+- `sagitta_flight_rpc_duration_seconds` and `sagitta_flight_rpc_errors_total` carry a `code` label,
+  every RPC is counted, and a duration runs to the end of the response stream.
+
+### Added
+
+- `TlsConfig::new`, `Config::with_tls` and their like, `Dataset::new` and `QueryInterception::new`,
+  and re-exports of `arrow_array`, `arrow_flight`, `arrow_schema` and `datafusion`.
+- `Store::create_if_absent`, which the default `ingest` and `CREATE TABLE` use.
+- `Store::filter_pushdown`, so a `LIMIT` reaches a scan whose store applies every filter exactly.
+- An `x-request-id` on every response and log event, and `describe_metrics()`.
+- `server.grpc_compression`, `server.ipc_compression`, `server.request_timeout_secs` and HTTP/2
+  window settings. Windows now grow to fit the connection.
+- Any statement the server runs can be prepared: CTEs, `VALUES`, `SHOW`, `EXPLAIN`, `MERGE` and DDL.
+
+### Fixed
+
+- Views survive `CREATE SCHEMA`, `DROP SCHEMA` and a refresh, and GetTables lists them.
+- A table has one store path, however it is named, in reads, writes and metadata.
+- `GetFlightInfo`, `GetSchema` and prepared statements advertise the schema `DoGet` streams, and a
+  ticket whose result changed shape fails with `FAILED_PRECONDITION`.
+- A scanned batch whose columns are in another order is matched by name; it gave wrong rows.
+- A query still runs when its store cannot give statistics.
+- A write finishes when its client cancels or times out.
+- rustls finds one crypto provider, `ring`, so an embedder need not install one.
+
+### Migration
+
+- Build `Dataset` with `Dataset::new(path, schema)` and its `with_*` setters, and `User` with
+  `User::new`. Add a wildcard arm to a `match` on `Error`, `AccessLevel` or `QueryInterception`.
+- Take arrow and DataFusion types through `sagitta::arrow_schema` and `sagitta::datafusion`.
+- Dashboards that sum errors by `method` still work; add `code` to tell refusals from faults.
+
+## 0.20.0
+
+### Breaking
+
+- A store or interceptor error keeps its gRPC code on every SQL path, so a refusal is
+  `PERMISSION_DENIED` where it was `INTERNAL` or `INVALID_ARGUMENT`.
+- An interceptor's held result expires after 15 seconds, not 60, and one caller's results no longer
+  push out another's.
+
+### Added
+
+- `Store::scan_statistics`, which answers `COUNT(*)`, `MIN` and `MAX` without a scan.
+- The client CA file reloads with the certificate.
+- Metrics for held interceptor results.
+
+### Fixed
+
+- GetTypeInfo names types as SQL spells them, such as `BIGINT`.
+
+### Migration
+
+- A client that matched on `INTERNAL` or `INVALID_ARGUMENT` for a refusal matches on
+  `PERMISSION_DENIED`.
+- Call `DoGet` within 15 seconds of `GetFlightInfo`.
+
+## 0.19.0
+
+### Breaking
+
+- `QueryInterception` is an enum: rows already built, or a stream read at `DoGet`.
+
+### Migration
+
+- Return `QueryInterception::Batches { schema, batches }` where you returned the struct.
+
+## 0.18.0
+
+### Added
+
+- `Store::scan_stream`, which reads lazily and only the columns a query needs. `scan`,
+  `scan_with_limit` and `scan_with_filters` are deprecated; their defaults still work.
+- Every SQL and ingest write is matched to the table's schema, and one that would lose data is
+  refused.
+
+### Fixed
+
+- Prepared statement parameters are bound as values, for each row and each handle.
+
+## 0.17.0
+
+### Added
+
+- `serve_with_shutdown`, SIGTERM handling and a limit on the drain.
+- gRPC message size limits.
+
+### Fixed
+
+- Writes to one table no longer overwrite each other.
+
+## 0.16.0
+
+### Breaking
+
+- Transactions and savepoints return `UNIMPLEMENTED`. They were accepted before, and a rollback kept
+  its writes.
+
+### Migration
+
+- Connect with autocommit on.
+
+## 0.15.0
+
+### Added
+
+- `UserStore::authenticate_from`, with the caller's address.
+- Limits on streams and requests per connection.
+- SQL plans and metadata read through the caller's store (0.15.1 to 0.15.3).
+
+## 0.14.0
+
+### Added
+
+- `Store::authorize_put`, asked before any batch is read.
+
+## 0.13.0
+
+### Breaking
+
+- `DoExchange` goes to registered `ExchangeHandler`s. The demo modes need `enable_demo_rpcs`.
+- Internal errors carry a request id instead of their detail, which is logged (0.13.1).
+
+### Migration
+
+- Set `enable_demo_rpcs = true` only where a test relies on the echo or store exchange.
+
+## 0.12.0
+
+### Added
+
+- `Store::for_caller`, which gives each caller its own view of the data.
+
+## 0.11.0
+
+### Breaking
+
+- A missing `SAGITTA_CONFIG` file, an unknown key or an invalid value stops the server.
+
+### Added
+
+- `UserStore::user_for_certificate`, for clients that sign in with a certificate.
+
+### Migration
+
+- Remove keys the server does not know from your file; the error names them.
+
+## 0.10.0
+
+### Breaking
+
+- No users are installed unless you configure them, and the test users' passwords come from the
+  environment.
+
+### Migration
+
+- Pass a `UserStore`, add `[[users]]` entries, or set `enable_test_users` for local testing.
+
+## 0.8.0
+
+### Breaking
+
+- `DataPath` refuses segments such as `..` or ones holding a slash or control character.
+
+### Migration
+
+- Rename datasets whose names hold one, and build paths from outside with `DataPath::try_new`.
+
+## 0.7.0
+
+### Breaking
+
+- Tickets use one versioned format.
+
+### Migration
+
+- Treat a ticket as opaque, and ask `GetFlightInfo` again for one issued before the upgrade.
+
+## 0.6.0
+
+### Breaking
+
+- Prepared statements belong to the user who created them, and a custom action receives its caller.
+
+### Migration
+
+- Implement `CustomAction::execute_with_context` in place of `execute`.
+
+## 0.5.0
+
+### Added
+
+- Limits on the bytes one message and one stream may decode to.
+
+## 0.4.0
+
+### Breaking
+
+- arrow 60 and DataFusion 56.
+
+### Migration
+
+- Move your own arrow and DataFusion dependencies to the same versions.
+
+## 0.3.1
+
+### Fixed
+
+- A compressed message that declares an oversized decompressed length is refused.
+
+## 0.3.0
+
+### Added
+
+- `Store::ingest_with_context`, which `DoPut` calls with the caller.
+- Interceptor results held from `GetFlightInfo` to `DoGet`.
+
+### Migration
+
+- A store that overrides `ingest` still works. Override `ingest_with_context` to check the caller.
+
+## 0.2.0
+
+### Breaking
+
+- arrow 59 and DataFusion 55.
+
+### Migration
+
+- Move your own arrow and DataFusion dependencies to the same versions.

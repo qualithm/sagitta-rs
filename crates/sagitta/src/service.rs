@@ -87,13 +87,27 @@ pub(crate) fn add_action(actions: &mut Vec<Arc<dyn CustomAction>>, action: Arc<d
 /// 1. **Registration** — wrap the implementation in `Arc` and pass it to
 ///    [`SagittaServiceBuilder::action`] or [`SagittaService::register_action`].
 ///    Multiple actions can be chained:
-///    ```ignore
-///    let service = SagittaService::builder(store)
-///        .user_store(user_store)
-///        .action(Arc::new(MyAction))
-///        .action(Arc::new(AnotherAction))
-///        .build()
-///        .await;
+///    ```no_run
+///    # use std::sync::Arc;
+///    # use sagitta::{CustomAction, MemoryStore, SagittaService};
+///    struct Reindex;
+///
+///    impl CustomAction for Reindex {
+///      fn action_type(&self) -> &str {
+///        "reindex"
+///      }
+///
+///      fn description(&self) -> &str {
+///        "Rebuild the index."
+///      }
+///    }
+///
+///    # async fn build() {
+///    let service = SagittaService::builder(Arc::new(MemoryStore::new()))
+///      .action(Arc::new(Reindex))
+///      .build()
+///      .await;
+///    # }
 ///    ```
 /// 2. **Discovery** — the server exposes every registered action to
 ///    authenticated callers through the `ListActions` RPC. [`action_type`](CustomAction::action_type) becomes the
