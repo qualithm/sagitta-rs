@@ -1,17 +1,25 @@
 //! Test-only [`Store`] whose methods can be made to fail or stream chosen batches.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::{DataPath, Dataset, Error, MemoryStore, Result, Store};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
+use tokio::sync::Notify;
 
 type Failure = Box<dyn Fn() -> Error + Send + Sync>;
 type BatchStream = Box<dyn Fn() -> SendableRecordBatchStream + Send + Sync>;
+
+/// Holds one call of a method: it says when the call arrives, then waits to let it on.
+#[derive(Default)]
+pub(crate) struct Gate {
+  pub(crate) entered: Notify,
+  pub(crate) release: Notify,
+}
 
 /// A [`MemoryStore`] that fails the methods named in [`Self::fail`] and streams what
 /// [`Self::stream_batches`] returns from `get_batches`.
@@ -21,6 +29,7 @@ pub(crate) struct HookStore {
   failures: Mutex<HashMap<&'static str, (usize, Failure)>>,
   batches: Mutex<Option<BatchStream>>,
   hidden: AtomicBool,
+  gates: Mutex<HashMap<&'static str, Arc<Gate>>>,
 }
 
 impl HookStore {
@@ -62,6 +71,21 @@ impl HookStore {
     self.hidden.store(true, Ordering::Relaxed);
   }
 
+  /// Hold the next call of `method` at the gate returned.
+  pub(crate) fn gate(&self, method: &'static str) -> Arc<Gate> {
+    let gate = Arc::new(Gate::default());
+    self.gates.lock().unwrap().insert(method, gate.clone());
+    gate
+  }
+
+  async fn pass(&self, method: &'static str) {
+    let gate = self.gates.lock().unwrap().remove(method);
+    if let Some(gate) = gate {
+      gate.entered.notify_one();
+      gate.release.notified().await;
+    }
+  }
+
   fn check(&self, method: &'static str) -> Result<()> {
     let mut failures = self.failures.lock().unwrap();
     match failures.get_mut(method) {
@@ -82,6 +106,7 @@ impl Store for HookStore {
   }
   async fn get(&self, path: &DataPath) -> Result<Dataset> {
     self.check("get")?;
+    self.pass("get").await;
     self.inner.get(path).await
   }
   async fn get_schema(&self, path: &DataPath) -> Result<SchemaRef> {
@@ -97,6 +122,7 @@ impl Store for HookStore {
   }
   async fn put(&self, path: DataPath, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<()> {
     self.check("put")?;
+    self.pass("put").await;
     self.inner.put(path, schema, batches).await
   }
   async fn create_if_absent(
@@ -106,6 +132,7 @@ impl Store for HookStore {
     batches: Vec<RecordBatch>,
   ) -> Result<bool> {
     self.check("put")?;
+    self.pass("put").await;
     self.inner.create_if_absent(path, schema, batches).await
   }
   async fn append_batches(&self, path: &DataPath, batches: Vec<RecordBatch>) -> Result<()> {
