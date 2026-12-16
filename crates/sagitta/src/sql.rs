@@ -30,6 +30,7 @@ use datafusion::execution::object_store::{
   DefaultObjectStoreRegistry, ObjectStoreRegistry, ObjectStoreUrl,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
   CreateCatalogSchema, CreateView, DdlStatement, DmlStatement, DropCatalogSchema, DropTable,
   DropView, LogicalPlan, TableSource, WriteOp,
@@ -1268,7 +1269,19 @@ impl SqlEngine {
         let _write = lock_table(&path).await;
 
         match op {
-          WriteOp::Insert(_insert_op) => {
+          WriteOp::Insert(insert_op) => {
+            // There is no declared key to find the replaced rows by, so running
+            // it as an append would only duplicate them.
+            let overwrite = match insert_op {
+              InsertOp::Append => false,
+              InsertOp::Overwrite => true,
+              InsertOp::Replace => {
+                return Err(SqlError::UnsupportedCommand(
+                  "REPLACE INTO; use INSERT ... ON CONFLICT or INSERT OVERWRITE".to_string(),
+                ));
+              }
+            };
+
             // For INSERT...SELECT, execute the input plan to get the data
             let df = ctx
               .execute_logical_plan(input.as_ref().clone())
@@ -1279,19 +1292,25 @@ impl SqlEngine {
 
             let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
-            // Append in the table's own schema, refusing rows that do not fit.
-            if record_count > 0 {
+            // Write in the table's own schema, refusing rows that do not fit. An
+            // overwrite with no rows still empties the table.
+            if overwrite || record_count > 0 {
               let schema = store
                 .get_schema(&path)
                 .await
                 .map_err(|e| table_error(e, path.to_string()))?;
               let batches = conform_batches(&batches, &schema)?;
-              store.append_batches(&path, batches).await?;
+              if overwrite {
+                store.put(path.clone(), schema, batches).await?;
+              } else {
+                store.append_batches(&path, batches).await?;
+              }
             }
 
             info!(
                 path = %path,
                 record_count,
+                overwrite,
                 "INSERT executed via DataFusion"
             );
 
@@ -7622,6 +7641,45 @@ mod tests {
     );
     assert!(store.schema_exists("s").await.unwrap());
     assert_eq!(query_ids(&engine, "SELECT id FROM s.x").await, [1]);
+  }
+
+  #[tokio::test]
+  async fn test_insert_overwrite_replaces_and_replace_into_is_refused() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    try_update(
+      &engine,
+      "CREATE TABLE io AS SELECT CAST(column1 AS BIGINT) AS id FROM (VALUES (1), (2), (3))",
+    )
+    .await
+    .unwrap();
+
+    let refused = try_update(&engine, "REPLACE INTO io VALUES (7)").await;
+    assert!(
+      matches!(refused, Err(SqlError::UnsupportedCommand(_))),
+      "{refused:?}"
+    );
+    assert_eq!(table_ids(&store, "io").await, [1, 2, 3]);
+
+    let count = try_update(&engine, "INSERT INTO io VALUES (4)").await;
+    assert_eq!(count.unwrap(), 1);
+    assert_eq!(table_ids(&store, "io").await, [1, 2, 3, 4]);
+
+    let count = try_update(&engine, "INSERT OVERWRITE io SELECT 42").await;
+    assert_eq!(count.unwrap(), 1);
+    assert_eq!(table_ids(&store, "io").await, [42]);
+
+    // It may read the table it overwrites.
+    let count = try_update(&engine, "INSERT OVERWRITE io SELECT id + 1 FROM io").await;
+    assert_eq!(count.unwrap(), 1);
+    assert_eq!(table_ids(&store, "io").await, [43]);
+
+    let path = DataPath::from(vec!["io"]);
+    let schema = store.get_schema(&path).await.unwrap();
+    let count = try_update(&engine, "INSERT OVERWRITE io SELECT id FROM io WHERE false").await;
+    assert_eq!(count.unwrap(), 0);
+    assert_eq!(table_ids(&store, "io").await, Vec::<i64>::new());
+    assert_eq!(store.get_schema(&path).await.unwrap(), schema);
   }
 
   #[tokio::test]
