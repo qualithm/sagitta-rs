@@ -130,7 +130,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[tls]`      | `key_path`                              | —               | Server private key path                                                            |
 | `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS; gates the transport, identity comes from the `UserStore`  |
 | `[tls]`      | `client_auth_optional`                  | `false`         | Allow missing client certs in mTLS                                                 |
-| `[tls]`      | `cert_reload_interval_secs`             | `300`           | Certificate reload check interval (0 to disable)                                   |
+| `[tls]`      | `cert_reload_interval_secs`             | `300`           | Certificate, key and client CA reload check interval (0 to disable)                |
 | `[tls]`      | `tls_handshake_timeout_ms`              | `10000`         | Milliseconds a new connection has to finish its TLS handshake (must be > 0)        |
 | `[tls]`      | `tls_max_pending_handshakes`            | `256`           | Most TLS handshakes in flight; at the cap accepting pauses (must be > 0)           |
 
