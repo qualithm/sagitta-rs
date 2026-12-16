@@ -284,6 +284,7 @@ fn copy_store_error(error: &crate::Error) -> Option<crate::Error> {
     Error::DeadlineExceeded(m) => Error::DeadlineExceeded(m.clone()),
     Error::Cancelled(m) => Error::Cancelled(m.clone()),
     Error::ResourceExhausted(m) => Error::ResourceExhausted(m.clone()),
+    Error::AlreadyExists(m) => Error::AlreadyExists(m.clone()),
     Error::Internal(_) | Error::Arrow(_) | Error::Flight(_) => return None,
   })
 }

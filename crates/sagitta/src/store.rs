@@ -47,7 +47,33 @@ impl<'a> ScanRequest<'a> {
 }
 
 /// Metadata about a stored dataset.
+///
+/// Built with [`Dataset::new`] and the `with_*` setters, so a field added later breaks no store:
+///
+/// ```
+/// use sagitta::arrow_schema::{Schema, SchemaRef};
+/// use sagitta::{DataPath, Dataset};
+///
+/// let path = DataPath::new(vec!["sales".to_string()]);
+/// let dataset = Dataset::new(path, SchemaRef::new(Schema::empty())).with_total_records(3);
+/// assert_eq!(dataset.total_records, 3);
+/// ```
+///
+/// ```compile_fail,E0639
+/// # use sagitta::arrow_schema::{Schema, SchemaRef};
+/// # use sagitta::{DataPath, Dataset};
+/// let dataset = Dataset {
+///   path: DataPath::new(vec!["sales".to_string()]),
+///   schema: SchemaRef::new(Schema::empty()),
+///   total_records: 0,
+///   total_bytes: 0,
+///   created_at: None,
+///   updated_at: None,
+///   tags: Default::default(),
+/// };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Dataset {
   /// The data path.
   pub path: DataPath,
@@ -65,11 +91,64 @@ pub struct Dataset {
   pub tags: std::collections::HashMap<String, String>,
 }
 
+impl Dataset {
+  /// The dataset at `path`, with no records, times or tags.
+  pub fn new(path: DataPath, schema: SchemaRef) -> Self {
+    Self {
+      path,
+      schema,
+      total_records: 0,
+      total_bytes: 0,
+      created_at: None,
+      updated_at: None,
+      tags: HashMap::new(),
+    }
+  }
+
+  /// Set the number of records.
+  #[must_use]
+  pub fn with_total_records(mut self, total_records: usize) -> Self {
+    self.total_records = total_records;
+    self
+  }
+
+  /// Set the approximate size in bytes.
+  #[must_use]
+  pub fn with_total_bytes(mut self, total_bytes: usize) -> Self {
+    self.total_bytes = total_bytes;
+    self
+  }
+
+  /// Set when the dataset was created, as a Unix timestamp in seconds.
+  #[must_use]
+  pub fn with_created_at(mut self, created_at: i64) -> Self {
+    self.created_at = Some(created_at);
+    self
+  }
+
+  /// Set when the dataset was last modified, as a Unix timestamp in seconds.
+  #[must_use]
+  pub fn with_updated_at(mut self, updated_at: i64) -> Self {
+    self.updated_at = Some(updated_at);
+    self
+  }
+
+  /// Set the metadata tags.
+  #[must_use]
+  pub fn with_tags(mut self, tags: HashMap<String, String>) -> Self {
+    self.tags = tags;
+    self
+  }
+}
+
 /// Trait for storage backends.
 ///
 /// This trait abstracts over different storage implementations,
 /// allowing Sagitta to use in-memory storage, persistent storage,
 /// or other backends.
+///
+/// A method added after a release ships with a default implementation, so a store keeps compiling
+/// when it takes a new sagitta.
 #[async_trait]
 pub trait Store: Send + Sync {
   /// The store a request from this caller reads and writes through.
@@ -513,7 +592,7 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the schema already exists.
+  /// Returns [`Error::AlreadyExists`] if the schema already exists.
   async fn create_schema(&self, name: &str) -> Result<()>;
 
   /// Drop a named schema.

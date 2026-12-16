@@ -8,17 +8,17 @@
 
 use std::sync::{Arc, OnceLock};
 
-use arrow_flight::flight_service_server::FlightService;
-use arrow_flight::sql::{
-  ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult, Any,
-  CommandPreparedStatementQuery, ProstMessageExt,
-};
-use arrow_flight::{Action, FlightData, FlightDescriptor};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use http_body_util::Full;
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
+use sagitta::arrow_flight::flight_service_server::FlightService;
+use sagitta::arrow_flight::sql::{
+  ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult, Any,
+  CommandPreparedStatementQuery, ProstMessageExt,
+};
+use sagitta::arrow_flight::{Action, FlightData, FlightDescriptor};
 use sagitta::{AccessLevel, AuthToken, MemoryStore, SagittaService, User, UserStore};
 use tonic::Request;
 use tonic::codec::{Codec, Streaming};
@@ -33,17 +33,11 @@ struct Writer;
 
 impl UserStore for Writer {
   fn authenticate(&self, username: &str, _password: &str) -> Option<User> {
-    Some(User {
-      username: username.to_string(),
-      access: AccessLevel::FullAccess,
-    })
+    Some(User::new(username, AccessLevel::FullAccess))
   }
 
   fn user_for_token(&self, _token: &AuthToken) -> Option<User> {
-    Some(User {
-      username: "fuzz".to_string(),
-      access: AccessLevel::FullAccess,
-    })
+    Some(User::new("fuzz", AccessLevel::FullAccess))
   }
 
   fn create_token(&self, _user: &User) -> AuthToken {
@@ -114,7 +108,11 @@ async fn prepare(service: &SagittaService) -> Option<Bytes> {
     r#type: "CreatePreparedStatement".to_string(),
     body: request.as_any().encode_to_vec().into(),
   };
-  let mut results = service.do_action(authorized(action)).await.ok()?.into_inner();
+  let mut results = service
+    .do_action(authorized(action))
+    .await
+    .ok()?
+    .into_inner();
   let result = results.next().await?.ok()?;
   let any = Any::decode(result.body).ok()?;
   let prepared: ActionCreatePreparedStatementResult = any.unpack().ok()??;

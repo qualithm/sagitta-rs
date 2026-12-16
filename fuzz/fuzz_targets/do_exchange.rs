@@ -4,11 +4,11 @@
 
 use std::sync::{Arc, OnceLock};
 
-use arrow_flight::FlightData;
-use arrow_flight::flight_service_server::FlightService;
 use bytes::Bytes;
 use http_body_util::Full;
 use libfuzzer_sys::fuzz_target;
+use sagitta::arrow_flight::FlightData;
+use sagitta::arrow_flight::flight_service_server::FlightService;
 use sagitta::{AccessLevel, AuthToken, MemoryStore, SagittaService, User, UserStore};
 use tonic::Request;
 use tonic::codec::{Codec, Streaming};
@@ -23,17 +23,11 @@ struct Writer;
 
 impl UserStore for Writer {
   fn authenticate(&self, username: &str, _password: &str) -> Option<User> {
-    Some(User {
-      username: username.to_string(),
-      access: AccessLevel::FullAccess,
-    })
+    Some(User::new(username, AccessLevel::FullAccess))
   }
 
   fn user_for_token(&self, _token: &AuthToken) -> Option<User> {
-    Some(User {
-      username: "fuzz".to_string(),
-      access: AccessLevel::FullAccess,
-    })
+    Some(User::new("fuzz", AccessLevel::FullAccess))
   }
 
   fn create_token(&self, _user: &User) -> AuthToken {
@@ -61,10 +55,9 @@ fn default_panic_hook() {
 fuzz_target!(|data: &[u8]| {
   default_panic_hook();
   runtime().block_on(async {
-    let service =
-      SagittaService::with_user_store(Arc::new(MemoryStore::new()), Arc::new(Writer))
-        .await
-        .with_demo_rpcs(true);
+    let service = SagittaService::with_user_store(Arc::new(MemoryStore::new()), Arc::new(Writer))
+      .await
+      .with_demo_rpcs(true);
 
     // The body is gRPC-framed `FlightData` messages; the first one's descriptor picks the mode
     // (`exchange/echo` or `exchange/store/<path>`).

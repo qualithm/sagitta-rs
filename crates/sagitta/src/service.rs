@@ -4855,6 +4855,46 @@ mod tests {
     messages
   }
 
+  /// Every checked-in put seed is stored whole or refused as the client's fault, and never panics.
+  #[tokio::test]
+  async fn test_put_seeds_are_stored_whole_or_refused() {
+    use crate::{MemoryStore, Store};
+
+    let seeds = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(seeds.join("do_put_ingest")).unwrap() {
+      let entry = entry.unwrap();
+      let name = entry.file_name().into_string().unwrap();
+      let messages = grpc_frames(&std::fs::read(entry.path()).unwrap());
+      let descriptor = messages[0].flight_descriptor.clone().unwrap();
+      let store = Arc::new(MemoryStore::new());
+      let service = SagittaService::builder(store.clone()).build().await;
+      let stream = futures::stream::iter(messages.clone().into_iter().map(Ok)).boxed();
+      let result = service
+        .do_put_inner(stream, &InterceptContext::default())
+        .await;
+      match result {
+        Ok(_) => {
+          let sent = futures::stream::iter(messages.into_iter().map(Ok));
+          let mut decoder = FlightRecordBatchStream::new_from_flight_data(sent);
+          let mut rows = 0;
+          while let Some(batch) = decoder.try_next().await.unwrap() {
+            rows += batch.num_rows();
+          }
+          let stored = store.get(&DataPath::new(descriptor.path)).await.unwrap();
+          assert_eq!(stored.total_records, rows, "{name}");
+          let schema = decoder.schema().unwrap();
+          assert_eq!(stored.schema.fields(), schema.fields(), "{name}");
+        }
+        Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}"),
+      }
+      names.push(name);
+    }
+    for name in ["malformed_buffer_offset_overflow", "misaligned_buffer"] {
+      assert!(names.iter().any(|n| n == name), "seed {name} is missing");
+    }
+  }
+
   #[tokio::test]
   async fn test_do_put_refuses_an_oversized_decompressed_length() {
     use crate::MemoryStore;

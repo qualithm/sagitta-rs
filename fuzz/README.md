@@ -9,6 +9,13 @@ body, over a `MemoryStore`:
   input is bound as parameters.
 - `do_exchange`: `SagittaService::do_exchange`; the seeds pick echo and store mode.
 
+An accepted put must also have stored the rows and schema it sent. `fuzz/Cargo.lock` starts from the
+root `Cargo.lock`, so a run uses the versions sagitta ships with; refresh it after a root update:
+
+```bash
+cp Cargo.lock fuzz/Cargo.lock && cargo update --workspace --manifest-path fuzz/Cargo.toml
+```
+
 The weekly audit job runs every target `cargo fuzz list` reports, with its seeds under
 `fuzz/seeds/<target>/`.
 
