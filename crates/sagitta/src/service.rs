@@ -32,7 +32,9 @@ use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
 use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, MetadataQuery};
-use crate::sql::{HandleLimits, SqlEngine, SqlError, create_prepared_statement_result};
+use crate::sql::{
+  HandleLimits, SqlEngine, SqlError, create_prepared_statement_result, status_from_flight_error,
+};
 use crate::ticket::{PathTicket, TicketKind, decode_ticket, ticket};
 
 type BoxedFlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -1529,13 +1531,7 @@ impl SagittaService {
     let flight_stream = FlightDataEncoderBuilder::new()
       .with_schema(schema)
       .build(stream)
-      .map(|result| {
-        result.map_err(|e| match e {
-          // A query stream's error already carries the status the caller sees.
-          FlightError::Tonic(status) => *status,
-          other => crate::error::internal_status(format!("encoding error: {other}")),
-        })
-      });
+      .map_err(status_from_flight_error);
 
     Ok(Box::pin(flight_stream))
   }
@@ -8537,6 +8533,66 @@ mod tests {
         }
       }
     }
+  }
+
+  #[tokio::test]
+  async fn test_path_stream_error_keeps_its_status() {
+    use datafusion::error::DataFusionError;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+      "id",
+      arrow_schema::DataType::Int64,
+      false,
+    )]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::Int64Array::from(vec![1]))],
+    )
+    .unwrap();
+    let path = DataPath::new(vec!["t".to_string()]);
+    crate::Store::put(store.as_ref(), path, schema.clone(), vec![batch.clone()])
+      .await
+      .unwrap();
+    store.stream_batches(move || {
+      let refusal = crate::Error::PermissionDenied("row group is not yours".to_string());
+      Box::pin(RecordBatchStreamAdapter::new(
+        schema.clone(),
+        futures::stream::iter([
+          Ok(batch.clone()),
+          Err(DataFusionError::External(Box::new(refusal))),
+        ]),
+      ))
+    });
+    let (service, _, token) = service_with_auth(store).await;
+    let mut stream = service
+      .do_get(token_request(path_ticket(&["t"]), &token))
+      .await
+      .unwrap()
+      .into_inner();
+    let mut last = None;
+    while let Some(item) = stream.next().await {
+      last = Some(item);
+    }
+    assert_eq!(
+      refusal(last.unwrap()),
+      (
+        tonic::Code::PermissionDenied,
+        "row group is not yours".to_string()
+      )
+    );
+  }
+
+  #[tokio::test]
+  async fn test_list_flights_keeps_the_store_error_code() {
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let (service, _, token) = service_with_auth(store.clone()).await;
+    store.fail("list", || crate::Error::Unavailable("blip".to_string()));
+    let result = service
+      .list_flights(token_request(Criteria::default(), &token))
+      .await;
+    assert_eq!(refusal(result).0, tonic::Code::Unavailable);
   }
 
   #[tokio::test]

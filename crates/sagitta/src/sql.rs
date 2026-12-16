@@ -22,6 +22,7 @@ use bytes::Bytes;
 use datafusion::catalog::MemoryCatalogProviderList;
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
+use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::object_store::{
@@ -34,6 +35,8 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use datafusion::sql::parser::Statement as DfStatement;
+use datafusion::sql::planner::object_name_to_table_reference;
 use datafusion::sql::sqlparser::ast::{
   FromTable, Ident, ObjectName, OnInsert, Statement as SqlStatement, TableFactor as SqlTableFactor,
   TableObject,
@@ -113,10 +116,25 @@ pub enum SqlError {
   #[error("resource exhausted: {0}")]
   ResourceExhausted(String),
 
-  /// The caller's store refused the statement, or could not serve it; its gRPC status is the
-  /// store error's.
-  #[error("{0}")]
-  Store(crate::Error),
+  /// The caller may not run the statement.
+  #[error("permission denied: {0}")]
+  PermissionDenied(String),
+
+  /// The statement needs an authenticated caller.
+  #[error("unauthenticated: {0}")]
+  Unauthenticated(String),
+
+  /// Something the statement needs is unreachable for now; the client may retry.
+  #[error("unavailable: {0}")]
+  Unavailable(String),
+
+  /// The statement was cancelled before it finished.
+  #[error("cancelled: {0}")]
+  Cancelled(String),
+
+  /// The store failed or refused the statement; its gRPC status is the store error's.
+  #[error(transparent)]
+  Store(#[from] crate::Error),
 }
 
 impl From<SqlError> for tonic::Status {
@@ -136,37 +154,79 @@ impl From<SqlError> for tonic::Status {
       SqlError::Arrow(e) => crate::error::internal_status(e),
       SqlError::QueryExecution(msg) => crate::error::internal_status(msg),
       SqlError::ResourceExhausted(msg) => tonic::Status::resource_exhausted(msg),
+      SqlError::PermissionDenied(msg) => tonic::Status::permission_denied(msg),
+      SqlError::Unauthenticated(msg) => tonic::Status::unauthenticated(msg),
+      SqlError::Unavailable(msg) => tonic::Status::unavailable(msg),
+      SqlError::Cancelled(msg) => tonic::Status::cancelled(msg),
       SqlError::Store(e) => tonic::Status::from(e),
     }
   }
 }
 
-/// A planning failure as the caller's error: a store refusal keeps its status, an unknown table
-/// is not found, and anything else is the statement's fault. Planning reads no stored rows, so
-/// the message quotes only the caller's own statement.
-fn planning_error(e: datafusion::error::DataFusionError) -> SqlError {
-  if let Some(refusal) = store_refusal(&e) {
-    return refusal;
+/// A DataFusion failure as a SQL error: an error a store or an interceptor raised inside it keeps
+/// its kind, running out of memory or disk is resource exhausted, and a statement DataFusion
+/// cannot plan is the caller's fault. Anything else is internal, since its message may quote
+/// stored values.
+fn sql_error(e: DataFusionError) -> SqlError {
+  if let Some(carried) = carried_error(&e) {
+    return carried;
   }
-  let msg = e.to_string();
-  if msg.contains("not found") && msg.contains("table") {
-    // Extract the table name from a message like "table 'catalog.schema.table' not found".
-    if let Some(start) = msg.find('\'')
-      && let Some(end) = msg[start + 1..].find('\'')
-    {
-      let table_name = &msg[start + 1..start + 1 + end];
-      return SqlError::TableNotFound(table_name.to_string());
+  match e.find_root() {
+    DataFusionError::ResourcesExhausted(msg) => SqlError::ResourceExhausted(msg.clone()),
+    DataFusionError::Plan(_) | DataFusionError::SQL(..) | DataFusionError::SchemaError(..) => {
+      SqlError::SyntaxError(e.to_string())
     }
-    SqlError::TableNotFound(msg)
-  } else {
-    SqlError::SyntaxError(msg)
+    _ => SqlError::QueryExecution(e.to_string()),
   }
 }
 
-/// An execution failure as the caller's error: a store refusal raised while scanning keeps its
-/// status, and anything else is internal.
-fn execution_error(e: datafusion::error::DataFusionError) -> SqlError {
-  store_refusal(&e).unwrap_or_else(|| SqlError::QueryExecution(e.to_string()))
+/// The error planning `query` in `session` failed with, as the caller's error: [`sql_error`],
+/// except that an unknown table is not found, and any other failure not from the store is the
+/// statement's fault. Planning reads no stored rows, so the message quotes only the caller's own
+/// statement.
+async fn planning_error(session: &SessionContext, query: &str, e: DataFusionError) -> SqlError {
+  let store_failed = matches!(e.find_root(), DataFusionError::External(_));
+  match sql_error(e) {
+    SqlError::SyntaxError(msg) | SqlError::QueryExecution(msg) if !store_failed => {
+      match missing_table(session, query).await {
+        Some(table) => SqlError::TableNotFound(table),
+        None => SqlError::SyntaxError(msg),
+      }
+    }
+    other => other,
+  }
+}
+
+/// The first table `query` reads or writes that does not resolve in `session`, if any. The name a
+/// CREATE statement gives its new table or view is not one.
+async fn missing_table(session: &SessionContext, query: &str) -> Option<String> {
+  let state = session.state();
+  let parser = &state.config_options().sql_parser;
+  let statement = state.sql_to_statement(query, &parser.dialect).ok()?;
+  let created = match &statement {
+    DfStatement::Statement(statement) => match statement.as_ref() {
+      SqlStatement::CreateTable(create) => Some(&create.name),
+      SqlStatement::CreateView(create) => Some(&create.name),
+      _ => None,
+    },
+    _ => None,
+  };
+  let created = created.and_then(|name| {
+    object_name_to_table_reference(name.clone(), parser.enable_ident_normalization).ok()
+  });
+  for table in state.resolve_table_references(&statement).ok()? {
+    if created.as_ref() == Some(&table) || state.table_functions().contains_key(table.table()) {
+      continue;
+    }
+    if let Err(e) = session.table_provider(table.clone()).await
+      && carried_error(&e).is_none()
+    {
+      let defaults = &state.config_options().catalog;
+      let table = table.resolve(&defaults.default_catalog, &defaults.default_schema);
+      return Some(table.to_string());
+    }
+  }
+  None
 }
 
 /// `stream` with its first batch already read, so a scan that fails as it opens fails the call
@@ -179,62 +239,92 @@ async fn opened(mut stream: SendableRecordBatchStream) -> SqlResult<SendableReco
       return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, empty)));
     }
     Some(Ok(batch)) => batch,
-    Some(Err(e)) => return Err(execution_error(e)),
+    Some(Err(e)) => return Err(sql_error(e)),
   };
   let rest = futures::StreamExt::chain(futures::stream::iter([Ok(first)]), stream);
   Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rest)))
 }
 
-/// A store error looking up `table`: a refusal or an unreachable store keeps its status, anything
-/// else means the table is not there.
+/// A store error looking up `table`: a missing dataset is a missing table, and anything else keeps
+/// its status.
 fn table_error(error: crate::Error, table: String) -> SqlError {
-  if is_caller_error(&error) {
-    return SqlError::Store(error);
+  match error {
+    crate::Error::NotFound(_) => SqlError::TableNotFound(table),
+    other => SqlError::Store(other),
   }
-  SqlError::TableNotFound(table)
 }
 
-/// The caller error a store raised inside a DataFusion error (a catalog lookup or a scan through
-/// the caller's store), if there is one.
-fn store_refusal(error: &(dyn std::error::Error + 'static)) -> Option<SqlError> {
+/// The error a store (through a catalog lookup or a scan) or an interceptor's stream raised inside
+/// a DataFusion error, if there is one whose kind the caller should see.
+fn carried_error(error: &(dyn std::error::Error + 'static)) -> Option<SqlError> {
   let mut current = Some(error);
   while let Some(err) = current {
     if let Some(store) = err.downcast_ref::<crate::Error>() {
-      let copy = match store {
-        crate::Error::PermissionDenied(m) => crate::Error::PermissionDenied(m.clone()),
-        crate::Error::Unauthenticated(m) => crate::Error::Unauthenticated(m.clone()),
-        crate::Error::Unavailable(m) => crate::Error::Unavailable(m.clone()),
-        crate::Error::DeadlineExceeded(m) => crate::Error::DeadlineExceeded(m.clone()),
-        crate::Error::ResourceExhausted(m) => crate::Error::ResourceExhausted(m.clone()),
-        _ => return None,
-      };
-      return Some(SqlError::Store(copy));
+      return copy_store_error(store).map(SqlError::Store);
+    }
+    if let Some(sql) = err.downcast_ref::<SqlError>() {
+      return copy_sql_error(sql);
     }
     current = err.source();
   }
   None
 }
 
-/// Whether a store error is about the caller or the store's reachability rather than the data:
-/// those keep their own gRPC status on the SQL path, as on the RPCs.
-fn is_caller_error(error: &crate::Error) -> bool {
-  matches!(
-    error,
-    crate::Error::PermissionDenied(_)
-      | crate::Error::Unauthenticated(_)
-      | crate::Error::Unavailable(_)
-      | crate::Error::DeadlineExceeded(_)
-      | crate::Error::ResourceExhausted(_)
-  )
+/// A copy of a store error seen through a shared reference; `None` for the kinds that reach a
+/// client as internal.
+fn copy_store_error(error: &crate::Error) -> Option<crate::Error> {
+  use crate::Error;
+  Some(match error {
+    Error::NotFound(m) => Error::NotFound(m.clone()),
+    Error::InvalidRequest(m) => Error::InvalidRequest(m.clone()),
+    Error::Unauthenticated(m) => Error::Unauthenticated(m.clone()),
+    Error::PermissionDenied(m) => Error::PermissionDenied(m.clone()),
+    Error::Unimplemented(m) => Error::Unimplemented(m.clone()),
+    Error::Aborted(m) => Error::Aborted(m.clone()),
+    Error::Unavailable(m) => Error::Unavailable(m.clone()),
+    Error::DeadlineExceeded(m) => Error::DeadlineExceeded(m.clone()),
+    Error::Cancelled(m) => Error::Cancelled(m.clone()),
+    Error::ResourceExhausted(m) => Error::ResourceExhausted(m.clone()),
+    Error::Internal(_) | Error::Arrow(_) | Error::Flight(_) => return None,
+  })
 }
 
-/// A store error from a statement's read or write: a refusal stays a refusal, anything else is
-/// internal.
-pub(crate) fn store_error(error: crate::Error) -> SqlError {
-  if is_caller_error(&error) {
-    return SqlError::Store(error);
+/// A copy of a SQL error seen through a shared reference; `None` for the kinds that reach a client
+/// as internal.
+fn copy_sql_error(error: &SqlError) -> Option<SqlError> {
+  Some(match error {
+    SqlError::InvalidCommand(m) => SqlError::InvalidCommand(m.clone()),
+    SqlError::UnsupportedCommand(m) => SqlError::UnsupportedCommand(m.clone()),
+    SqlError::SyntaxError(m) => SqlError::SyntaxError(m.clone()),
+    SqlError::TableNotFound(m) => SqlError::TableNotFound(m.clone()),
+    SqlError::TableAlreadyExists(m) => SqlError::TableAlreadyExists(m.clone()),
+    SqlError::StatementNotFound(m) => SqlError::StatementNotFound(m.clone()),
+    SqlError::PreparedStatementNotFound(m) => SqlError::PreparedStatementNotFound(m.clone()),
+    SqlError::TransactionsUnsupported => SqlError::TransactionsUnsupported,
+    SqlError::ResourceExhausted(m) => SqlError::ResourceExhausted(m.clone()),
+    SqlError::PermissionDenied(m) => SqlError::PermissionDenied(m.clone()),
+    SqlError::Unauthenticated(m) => SqlError::Unauthenticated(m.clone()),
+    SqlError::Unavailable(m) => SqlError::Unavailable(m.clone()),
+    SqlError::Cancelled(m) => SqlError::Cancelled(m.clone()),
+    SqlError::Store(e) => SqlError::Store(copy_store_error(e)?),
+    SqlError::Internal(_) | SqlError::Arrow(_) | SqlError::QueryExecution(_) => return None,
+  })
+}
+
+/// A batch stream's error as the status the caller sees: one that already carries a status keeps
+/// it, and one wrapping a store or DataFusion error keeps that error's.
+pub(crate) fn status_from_flight_error(error: FlightError) -> tonic::Status {
+  match error {
+    FlightError::Tonic(status) => *status,
+    FlightError::ExternalError(e) => match e.downcast::<DataFusionError>() {
+      Ok(e) => sql_error(*e).into(),
+      Err(e) => match e.downcast::<crate::Error>() {
+        Ok(e) => (*e).into(),
+        Err(e) => crate::error::internal_status(e),
+      },
+    },
+    other => crate::error::internal_status(other),
   }
-  SqlError::Internal(error.to_string())
 }
 
 /// The store path a SQL table name names, refusing a segment
@@ -314,7 +404,7 @@ fn conform_batch(batch: &RecordBatch, schema: &SchemaRef) -> SqlResult<RecordBat
   )?;
   crate::store::conform_batch(&named, schema).map_err(|e| match e {
     crate::Error::InvalidRequest(msg) => SqlError::InvalidCommand(msg),
-    other => store_error(other),
+    other => other.into(),
   })
 }
 
@@ -371,9 +461,9 @@ impl Stream for QueryDataStream {
     match Pin::new(&mut self.inner).poll_next(cx) {
       Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
       Poll::Ready(Some(Err(e))) => {
-        // A store refusal raised mid-stream keeps its status, as one raised before the
-        // first batch does; anything else is internal.
-        let status = tonic::Status::from(execution_error(e));
+        // An error raised mid-stream keeps its status, as one raised before the first batch
+        // does.
+        let status = tonic::Status::from(sql_error(e));
         Poll::Ready(Some(Err(FlightError::Tonic(Box::new(status)))))
       }
       Poll::Ready(None) => Poll::Ready(None),
@@ -509,7 +599,7 @@ fn binding_handle(statement: &Bytes) -> Bytes {
 }
 
 /// A binding error from DataFusion as the caller's error.
-fn binding_error(e: datafusion::error::DataFusionError) -> SqlError {
+fn binding_error(e: DataFusionError) -> SqlError {
   SqlError::InvalidCommand(format!("cannot bind parameters: {e}"))
 }
 
@@ -802,9 +892,8 @@ impl SqlEngine {
       .with_catalog_list(Arc::new(MemoryCatalogProviderList::new()))
       .build();
     let ctx = SessionContext::new_with_state(state);
-    let catalog = StoreCatalog::try_new(store.clone(), &self.catalog_name, &self.default_schema)
-      .await
-      .map_err(store_error)?;
+    let catalog =
+      StoreCatalog::try_new(store.clone(), &self.catalog_name, &self.default_schema).await?;
     ctx.register_catalog(&self.catalog_name, Arc::new(catalog));
     Ok(ctx)
   }
@@ -813,14 +902,15 @@ impl SqlEngine {
   /// ([`Store::for_caller`]), with [`read_only_sql_options`], so it can only read: DDL, DML and
   /// session statements are refused.
   async fn plan_client_query(&self, ctx: &InterceptContext, query: &str) -> SqlResult<DataFrame> {
-    let store = store_for_caller(&self.store, ctx)
-      .await
-      .map_err(store_error)?;
+    let store = store_for_caller(&self.store, ctx).await?;
     let session = self.statement_context(&store).await?;
-    session
+    match session
       .sql_with_options(query, read_only_sql_options())
       .await
-      .map_err(planning_error)
+    {
+      Ok(df) => Ok(df),
+      Err(e) => Err(planning_error(&session, query, e).await),
+    }
   }
 
   /// Parse a CMD descriptor into a Flight SQL command.
@@ -924,7 +1014,7 @@ impl SqlEngine {
     let (schema, stream) = self.get_statement_query_data_stream(ticket).await?;
     let batches = datafusion::physical_plan::common::collect(stream.inner)
       .await
-      .map_err(execution_error)?;
+      .map_err(sql_error)?;
     Ok((schema, batches.into_iter().map(Arc::new).collect()))
   }
 
@@ -991,7 +1081,7 @@ impl SqlEngine {
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = opened(df.execute_stream().await.map_err(execution_error)?).await?;
+    let stream = opened(df.execute_stream().await.map_err(sql_error)?).await?;
 
     info!(
       statement_kind,
@@ -1058,9 +1148,7 @@ impl SqlEngine {
     }
 
     // The statement reads and writes through the caller's store.
-    let store = store_for_caller(&self.store, ctx)
-      .await
-      .map_err(store_error)?;
+    let store = store_for_caller(&self.store, ctx).await?;
     let (path, record_count) = self.parse_and_execute_update_async(&store, query).await?;
 
     info!(
@@ -1138,11 +1226,10 @@ impl SqlEngine {
     let ctx = self.statement_context(store).await?;
 
     // Use DataFusion to create a logical plan - this handles qualified name resolution
-    let plan = ctx
-      .state()
-      .create_logical_plan(query)
-      .await
-      .map_err(planning_error)?;
+    let plan = match ctx.state().create_logical_plan(query).await {
+      Ok(plan) => plan,
+      Err(e) => return Err(planning_error(&ctx, query, e).await),
+    };
     let plan = if params.is_empty() {
       plan
     } else {
@@ -1170,12 +1257,9 @@ impl SqlEngine {
             let df = ctx
               .execute_logical_plan(input.as_ref().clone())
               .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+              .map_err(sql_error)?;
 
-            let batches = df
-              .collect()
-              .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+            let batches = df.collect().await.map_err(sql_error)?;
 
             let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
@@ -1186,10 +1270,7 @@ impl SqlEngine {
                 .await
                 .map_err(|e| table_error(e, path.to_string()))?;
               let batches = conform_batches(&batches, &schema)?;
-              store
-                .append_batches(&path, batches)
-                .await
-                .map_err(store_error)?;
+              store.append_batches(&path, batches).await?;
             }
 
             info!(
@@ -1205,20 +1286,14 @@ impl SqlEngine {
             let df = ctx
               .execute_logical_plan(input.as_ref().clone())
               .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+              .map_err(sql_error)?;
 
             let schema = df.schema().inner().clone();
-            let batches = df
-              .collect()
-              .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+            let batches = df.collect().await.map_err(sql_error)?;
 
             let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
-            store
-              .put(path.clone(), schema, batches)
-              .await
-              .map_err(store_error)?;
+            store.put(path.clone(), schema, batches).await?;
 
             self.register_table_in_catalog(&path).await;
 
@@ -1249,14 +1324,8 @@ impl SqlEngine {
             } else {
               input.as_ref().clone()
             };
-            let modified_df = ctx
-              .execute_logical_plan(plan)
-              .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-            let mut modified_batches = modified_df
-              .collect()
-              .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+            let modified_df = ctx.execute_logical_plan(plan).await.map_err(sql_error)?;
+            let mut modified_batches = modified_df.collect().await.map_err(sql_error)?;
 
             let mut affected_count: i64 = 0;
             if has_filter {
@@ -1278,10 +1347,7 @@ impl SqlEngine {
             }
 
             let modified_batches = conform_batches(&modified_batches, &schema)?;
-            store
-              .put(path.clone(), schema, modified_batches)
-              .await
-              .map_err(store_error)?;
+            store.put(path.clone(), schema, modified_batches).await?;
 
             let record_count = if has_filter {
               affected_count
@@ -1310,7 +1376,7 @@ impl SqlEngine {
 
             if Self::dml_filter(input)?.is_none() {
               // DELETE without WHERE: remove all rows
-              store.truncate(&path).await.map_err(store_error)?;
+              store.truncate(&path).await?;
 
               info!(
                   path = %path,
@@ -1326,21 +1392,15 @@ impl SqlEngine {
             let sdf = ctx
               .execute_logical_plan(Self::delete_survivors_plan(input)?)
               .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
-            let surviving_batches = sdf
-              .collect()
-              .await
-              .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+              .map_err(sql_error)?;
+            let surviving_batches = sdf.collect().await.map_err(sql_error)?;
             let new_count: i64 = surviving_batches.iter().map(|b| b.num_rows() as i64).sum();
             // Survivors are exactly the non-matching rows, so the difference
             // is the number of rows that matched.
             let deleted_count = old_count - new_count;
 
             let surviving_batches = conform_batches(&surviving_batches, &schema)?;
-            store
-              .put(path.clone(), schema, surviving_batches)
-              .await
-              .map_err(store_error)?;
+            store.put(path.clone(), schema, surviving_batches).await?;
 
             info!(
                 path = %path,
@@ -1357,7 +1417,7 @@ impl SqlEngine {
               .map_err(|e| table_error(e, path.to_string()))?;
             let old_count = info.total_records as i64;
 
-            store.truncate(&path).await.map_err(store_error)?;
+            store.truncate(&path).await?;
 
             info!(
                 path = %path,
@@ -1390,7 +1450,7 @@ impl SqlEngine {
         let _write = lock_table(&path).await;
 
         // Check if table already exists
-        if store.contains(&path).await.map_err(store_error)? {
+        if store.contains(&path).await? {
           if create.if_not_exists {
             info!(
                 path = %path,
@@ -1414,20 +1474,14 @@ impl SqlEngine {
         let df = ctx
           .execute_logical_plan(create.input.as_ref().clone())
           .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+          .map_err(sql_error)?;
 
-        let batches = df
-          .collect()
-          .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+        let batches = df.collect().await.map_err(sql_error)?;
 
         let record_count: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
         // Store the table
-        store
-          .put(path.clone(), arrow_schema, batches)
-          .await
-          .map_err(store_error)?;
+        store.put(path.clone(), arrow_schema, batches).await?;
 
         self.register_table_in_catalog(&path).await;
 
@@ -1445,7 +1499,7 @@ impl SqlEngine {
         let path = self.table_reference_to_path(name)?;
         let _write = lock_table(&path).await;
 
-        if !store.contains(&path).await.map_err(store_error)? {
+        if !store.contains(&path).await? {
           if *if_exists {
             info!(
                 path = %path,
@@ -1457,7 +1511,7 @@ impl SqlEngine {
         }
 
         // Remove the table
-        store.remove(&path).await.map_err(store_error)?;
+        store.remove(&path).await?;
 
         self.deregister_table_from_catalog(&path);
 
@@ -1485,7 +1539,7 @@ impl SqlEngine {
         let df = ctx
           .execute_logical_plan(input.as_ref().clone())
           .await
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+          .map_err(sql_error)?;
 
         // Register the view
         ctx
@@ -1530,11 +1584,7 @@ impl SqlEngine {
       }) => {
         let schema_name_str = schema_name.to_string();
 
-        if store
-          .schema_exists(&schema_name_str)
-          .await
-          .map_err(store_error)?
-        {
+        if store.schema_exists(&schema_name_str).await? {
           if *if_not_exists {
             info!(
                 schema_name = %schema_name_str,
@@ -1547,10 +1597,7 @@ impl SqlEngine {
           )));
         }
 
-        store
-          .create_schema(&schema_name_str)
-          .await
-          .map_err(store_error)?;
+        store.create_schema(&schema_name_str).await?;
         self.rebuild_catalog().await;
 
         info!(
@@ -1565,10 +1612,7 @@ impl SqlEngine {
       }) => {
         let schema_name_str = name.to_string();
 
-        let existed = store
-          .drop_schema(&schema_name_str)
-          .await
-          .map_err(store_error)?;
+        let existed = store.drop_schema(&schema_name_str).await?;
 
         if !existed && !*if_exists {
           return Err(SqlError::TableNotFound(format!(
@@ -1728,7 +1772,7 @@ impl SqlEngine {
     LogicalPlanBuilder::from(filter.input.as_ref().clone())
       .filter(filter.predicate.clone().is_not_true())
       .and_then(|b| b.build())
-      .map_err(|e| SqlError::QueryExecution(e.to_string()))
+      .map_err(sql_error)
   }
 
   /// Rewrite an UPDATE input of the form `Projection(set, Filter(cond, scan))`
@@ -1772,12 +1816,12 @@ impl SqlEngine {
       let old_value = Expr::Column(
         scan_schema
           .qualified_field_with_unqualified_name(name)
-          .map_err(|e| SqlError::QueryExecution(e.to_string()))?
+          .map_err(sql_error)?
           .into(),
       );
       let value = when(col(UPDATE_MATCH_COLUMN), new_value)
         .otherwise(old_value)
-        .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+        .map_err(sql_error)?;
       outer.push(value.alias(name));
     }
     outer.push(col(UPDATE_MATCH_COLUMN));
@@ -1786,7 +1830,7 @@ impl SqlEngine {
       .project(inner)
       .and_then(|b| b.project(outer))
       .and_then(|b| b.build())
-      .map_err(|e| SqlError::QueryExecution(e.to_string()))
+      .map_err(sql_error)
   }
 
   /// Parse a simple SELECT query to extract table path.
@@ -1974,9 +2018,7 @@ impl SqlEngine {
     {
       // For DML statements, validate the table exists in the caller's store
       let path = self.parse_dml_table_name(query)?;
-      let store = store_for_caller(&self.store, ctx)
-        .await
-        .map_err(store_error)?;
+      let store = store_for_caller(&self.store, ctx).await?;
       store
         .get_schema(&path)
         .await
@@ -2260,7 +2302,7 @@ impl SqlEngine {
     let (schema, stream) = self.get_prepared_statement_data_stream(handle).await?;
     let batches = datafusion::physical_plan::common::collect(stream.inner)
       .await
-      .map_err(execution_error)?;
+      .map_err(sql_error)?;
 
     // Convert to Arc<RecordBatch>
     let batches: Vec<Arc<RecordBatch>> = batches.into_iter().map(Arc::new).collect();
@@ -2330,7 +2372,7 @@ impl SqlEngine {
     let schema = df.schema().inner().clone();
 
     // Get a streaming result instead of collecting all batches
-    let stream = opened(df.execute_stream().await.map_err(execution_error)?).await?;
+    let stream = opened(df.execute_stream().await.map_err(sql_error)?).await?;
 
     info!(
         handle = %String::from_utf8_lossy(handle),
@@ -2430,11 +2472,7 @@ impl SqlEngine {
         continue;
       }
       if caller_store.is_none() {
-        caller_store = Some(
-          store_for_caller(&self.store, ctx)
-            .await
-            .map_err(store_error)?,
-        );
+        caller_store = Some(store_for_caller(&self.store, ctx).await?);
       }
       let Some(store) = &caller_store else {
         unreachable!("the caller's store was just resolved");
@@ -2641,6 +2679,7 @@ pub fn create_prepared_statement_result(
 mod tests {
   use super::*;
   use crate::MemoryStore;
+  use crate::hook_store::HookStore;
   use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
   use arrow_array::{Int64Array, RecordBatch};
   use arrow_flight::sql::CommandStatementQuery;
@@ -3426,77 +3465,6 @@ mod tests {
       .create_prepared_statement_with_context(&request, &alice)
       .await
       .unwrap();
-  }
-
-  /// A store whose `put` can be made to fail.
-  #[derive(Default)]
-  struct HookStore {
-    inner: MemoryStore,
-    fail_put: std::sync::atomic::AtomicBool,
-  }
-
-  #[async_trait::async_trait]
-  impl Store for HookStore {
-    async fn list(&self, schema_filter: Option<&str>) -> crate::Result<Vec<crate::Dataset>> {
-      self.inner.list(schema_filter).await
-    }
-    async fn get(&self, path: &DataPath) -> crate::Result<crate::Dataset> {
-      self.inner.get(path).await
-    }
-    async fn get_schema(&self, path: &DataPath) -> crate::Result<SchemaRef> {
-      self.inner.get_schema(path).await
-    }
-    async fn get_batches(&self, path: &DataPath) -> crate::Result<SendableRecordBatchStream> {
-      self.inner.get_batches(path).await
-    }
-    async fn put(
-      &self,
-      path: DataPath,
-      schema: SchemaRef,
-      batches: Vec<RecordBatch>,
-    ) -> crate::Result<()> {
-      if self.fail_put.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err(crate::Error::Internal("put refused".to_string()));
-      }
-      self.inner.put(path, schema, batches).await
-    }
-    async fn append_batches(
-      &self,
-      path: &DataPath,
-      batches: Vec<RecordBatch>,
-    ) -> crate::Result<()> {
-      self.inner.append_batches(path, batches).await
-    }
-    async fn truncate(&self, path: &DataPath) -> crate::Result<()> {
-      self.inner.truncate(path).await
-    }
-    async fn update_schema(&self, path: &DataPath, schema: SchemaRef) -> crate::Result<()> {
-      self.inner.update_schema(path, schema).await
-    }
-    async fn contains(&self, path: &DataPath) -> crate::Result<bool> {
-      self.inner.contains(path).await
-    }
-    async fn remove(&self, path: &DataPath) -> crate::Result<()> {
-      self.inner.remove(path).await
-    }
-    async fn copy(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
-      self.inner.copy(src, dst).await
-    }
-    async fn rename(&self, src: &DataPath, dst: DataPath) -> crate::Result<()> {
-      self.inner.rename(src, dst).await
-    }
-    async fn create_schema(&self, name: &str) -> crate::Result<()> {
-      self.inner.create_schema(name).await
-    }
-    async fn schema_exists(&self, name: &str) -> crate::Result<bool> {
-      self.inner.schema_exists(name).await
-    }
-    async fn drop_schema(&self, name: &str) -> crate::Result<bool> {
-      self.inner.drop_schema(name).await
-    }
-    async fn list_schemas(&self) -> crate::Result<Vec<String>> {
-      self.inner.list_schemas().await
-    }
   }
 
   #[tokio::test]
@@ -7247,14 +7215,10 @@ mod tests {
     .unwrap();
     store.put(path.clone(), schema, vec![batch]).await.unwrap();
 
-    hook_store
-      .fail_put
-      .store(true, std::sync::atomic::Ordering::SeqCst);
+    hook_store.fail("put", || crate::Error::Internal("put refused".to_string()));
     let result = try_update(&engine, "ALTER TABLE r ADD COLUMN note VARCHAR").await;
     assert!(result.is_err(), "{result:?}");
-    hook_store
-      .fail_put
-      .store(false, std::sync::atomic::Ordering::SeqCst);
+    hook_store.restore();
 
     assert_eq!(store.get_schema(&path).await.unwrap().fields().len(), 1);
     assert_eq!(table_ids(&store, "r").await, vec![1, 2, 3]);
@@ -8934,6 +8898,24 @@ mod tests {
         SqlError::TransactionsUnsupported,
         tonic::Code::Unimplemented,
       ),
+      (
+        SqlError::PermissionDenied("p".into()),
+        tonic::Code::PermissionDenied,
+      ),
+      (
+        SqlError::Unauthenticated("u".into()),
+        tonic::Code::Unauthenticated,
+      ),
+      (
+        SqlError::ResourceExhausted("r".into()),
+        tonic::Code::ResourceExhausted,
+      ),
+      (SqlError::Unavailable("u".into()), tonic::Code::Unavailable),
+      (SqlError::Cancelled("c".into()), tonic::Code::Cancelled),
+      (
+        crate::Error::Aborted("a".into()).into(),
+        tonic::Code::Aborted,
+      ),
       (SqlError::Internal("x".into()), tonic::Code::Internal),
       (SqlError::QueryExecution("q".into()), tonic::Code::Internal),
     ];
@@ -8941,6 +8923,221 @@ mod tests {
     for (err, expected_code) in cases {
       let status: Status = err.into();
       assert_eq!(status.code(), expected_code);
+    }
+  }
+
+  #[test]
+  fn test_sql_error_keeps_the_kind_raised_inside_datafusion() {
+    use tonic::Code;
+
+    let external = |e: crate::Error| DataFusionError::External(Box::new(e));
+    let msg = || "m".to_string();
+    let cases = vec![
+      (external(crate::Error::NotFound(msg())), Code::NotFound),
+      (
+        external(crate::Error::InvalidRequest(msg())),
+        Code::InvalidArgument,
+      ),
+      (
+        external(crate::Error::Unauthenticated(msg())),
+        Code::Unauthenticated,
+      ),
+      (
+        external(crate::Error::PermissionDenied(msg())),
+        Code::PermissionDenied,
+      ),
+      (
+        external(crate::Error::Unimplemented(msg())),
+        Code::Unimplemented,
+      ),
+      (external(crate::Error::Aborted(msg())), Code::Aborted),
+      (
+        external(crate::Error::Unavailable(msg())),
+        Code::Unavailable,
+      ),
+      (
+        external(crate::Error::DeadlineExceeded(msg())),
+        Code::DeadlineExceeded,
+      ),
+      (external(crate::Error::Cancelled(msg())), Code::Cancelled),
+      (
+        external(crate::Error::ResourceExhausted(msg())),
+        Code::ResourceExhausted,
+      ),
+      (external(crate::Error::Internal(msg())), Code::Internal),
+      (
+        external(crate::Error::PermissionDenied(msg())).context("while scanning"),
+        Code::PermissionDenied,
+      ),
+      (
+        DataFusionError::ResourcesExhausted(msg()),
+        Code::ResourceExhausted,
+      ),
+      (DataFusionError::Plan(msg()), Code::InvalidArgument),
+      (DataFusionError::Execution(msg()), Code::Internal),
+      (
+        DataFusionError::from(ArrowError::DivideByZero),
+        Code::Internal,
+      ),
+    ];
+    for (error, code) in cases {
+      let text = error.to_string();
+      assert_eq!(tonic::Status::from(sql_error(error)).code(), code, "{text}");
+    }
+  }
+
+  #[test]
+  fn test_sql_error_keeps_an_interceptor_error() {
+    let msg = || "m".to_string();
+    let kept: Vec<fn(String) -> SqlError> = vec![
+      SqlError::InvalidCommand,
+      SqlError::UnsupportedCommand,
+      SqlError::SyntaxError,
+      SqlError::TableNotFound,
+      SqlError::TableAlreadyExists,
+      SqlError::StatementNotFound,
+      SqlError::PreparedStatementNotFound,
+      SqlError::ResourceExhausted,
+      SqlError::PermissionDenied,
+      SqlError::Unauthenticated,
+      SqlError::Unavailable,
+      SqlError::Cancelled,
+      |m| SqlError::Store(crate::Error::Aborted(m)),
+      |_| SqlError::TransactionsUnsupported,
+    ];
+    for make in kept {
+      let carried = sql_error(DataFusionError::External(Box::new(make(msg()))));
+      assert_eq!(carried.to_string(), make(msg()).to_string());
+    }
+    for hidden in [SqlError::Internal(msg()), SqlError::QueryExecution(msg())] {
+      let error = sql_error(DataFusionError::External(Box::new(hidden)));
+      assert!(matches!(error, SqlError::QueryExecution(_)), "{error}");
+    }
+  }
+
+  #[test]
+  fn test_stream_errors_become_the_status_they_carry() {
+    use tonic::Code;
+
+    let denied = || crate::Error::PermissionDenied("not yours".to_string());
+    let cases = [
+      (
+        FlightError::ExternalError(Box::new(DataFusionError::External(Box::new(denied())))),
+        Code::PermissionDenied,
+      ),
+      (
+        FlightError::ExternalError(Box::new(denied())),
+        Code::PermissionDenied,
+      ),
+      (
+        FlightError::Tonic(Box::new(tonic::Status::unavailable("down"))),
+        Code::Unavailable,
+      ),
+      (
+        FlightError::ExternalError(Box::new(std::fmt::Error)),
+        Code::Internal,
+      ),
+      (FlightError::Arrow(ArrowError::DivideByZero), Code::Internal),
+    ];
+    for (error, code) in cases {
+      assert_eq!(status_from_flight_error(error).code(), code);
+    }
+  }
+
+  #[tokio::test]
+  async fn test_planning_errors_are_the_callers() {
+    let engine = create_test_engine().await;
+    let query = async |sql: &str| {
+      let cmd = CommandStatementQuery {
+        query: sql.to_string(),
+        transaction_id: None,
+      };
+      engine.execute_statement_query(&cmd).await.unwrap_err()
+    };
+    for sql in [
+      "SELECT * FROM nonexistent",
+      "SELECT * FROM nowhere.nonexistent",
+      "SELECT t.id FROM test.\"table\" t JOIN nonexistent n ON n.id = t.id",
+      "WITH c AS (SELECT * FROM nonexistent) SELECT * FROM c",
+    ] {
+      let err = query(sql).await;
+      assert!(matches!(err, SqlError::TableNotFound(_)), "{sql}: {err}");
+    }
+    for sql in [
+      "SELEC 1",
+      "SELECT nope FROM test.\"table\"",
+      "SELECT nope FROM generate_series(1, 3)",
+      "WITH c AS (SELECT 1 AS a) SELECT nope FROM c",
+    ] {
+      let err = query(sql).await;
+      assert!(matches!(err, SqlError::SyntaxError(_)), "{sql}: {err}");
+    }
+
+    // The name a CREATE gives its new table is not a missing table.
+    let err = try_update(
+      &engine,
+      "CREATE TABLE made AS SELECT nope FROM test.\"table\"",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SqlError::SyntaxError(_)), "{err}");
+    let err = try_update(&engine, "INSERT INTO nonexistent VALUES (1)")
+      .await
+      .unwrap_err();
+    assert!(matches!(err, SqlError::TableNotFound(_)), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_planning_over_a_failing_store_is_not_a_missing_table() {
+    let store = Arc::new(HookStore::default());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let cmd = CommandStatementQuery {
+      query: "SELECT * FROM t".to_string(),
+      transaction_id: None,
+    };
+    store.fail("contains", || crate::Error::Internal("disk".to_string()));
+    let err = engine.execute_statement_query(&cmd).await.unwrap_err();
+    assert!(matches!(err, SqlError::QueryExecution(_)), "{err}");
+    store.fail("contains", || crate::Error::Unavailable("blip".to_string()));
+    let err = engine.execute_statement_query(&cmd).await.unwrap_err();
+    assert!(
+      matches!(err, SqlError::Store(crate::Error::Unavailable(_))),
+      "{err}"
+    );
+  }
+
+  #[tokio::test]
+  async fn test_writes_keep_the_store_error_kind() {
+    type Make = fn() -> crate::Error;
+    let cases: [(Make, tonic::Code); 3] = [
+      (
+        || crate::Error::PermissionDenied("no".to_string()),
+        tonic::Code::PermissionDenied,
+      ),
+      (
+        || crate::Error::NotFound("gone".to_string()),
+        tonic::Code::NotFound,
+      ),
+      (
+        || crate::Error::Unimplemented("read-only store".to_string()),
+        tonic::Code::Unimplemented,
+      ),
+    ];
+    let store = Arc::new(HookStore::default());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    try_update(&engine, "CREATE TABLE t AS SELECT 1 AS id")
+      .await
+      .unwrap();
+    for (error, code) in cases {
+      store.fail("append_batches", error);
+      store.fail("put", error);
+      for sql in [
+        "INSERT INTO t VALUES (2)",
+        "CREATE TABLE u AS SELECT 1 AS id",
+      ] {
+        let err = try_update(&engine, sql).await.unwrap_err();
+        assert_eq!(tonic::Status::from(err).code(), code, "{sql}");
+      }
     }
   }
 
