@@ -13,6 +13,7 @@ mod interceptor;
 mod ipc_guard;
 mod memory;
 mod metadata;
+mod observed;
 mod provider;
 mod rpc_metrics;
 mod server;
@@ -40,6 +41,10 @@ pub use interceptor::{
 };
 pub use ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 pub use memory::MemoryStore;
+pub use rpc_metrics::{
+  FLIGHT_RPC_DURATION_SECONDS, FLIGHT_RPC_ERRORS_TOTAL, FLIGHT_RPC_HANDSHAKES_TOTAL,
+  FLIGHT_RPC_REQUESTS_TOTAL, FLIGHT_RPC_SHED_TOTAL, describe_metrics,
+};
 pub use server::Sagitta;
 pub use service::{
   CustomAction, ExchangeHandler, ExchangeInput, ExchangeOutput, SagittaService,
@@ -58,6 +63,9 @@ pub use store::{Dataset, ScanRequest, Store, conform_batch, project_stream, stor
 /// implementors need no matching `tonic` dependency.
 pub use tonic::transport::CertificateDer;
 pub use types::{DataPath, FlightDescriptorExt};
+/// The Arrow, Flight and DataFusion versions sagitta's API is built on. Take them from here, so an
+/// embedder's types are the ones the traits name.
+pub use {arrow_array, arrow_flight, arrow_schema, datafusion};
 
 /// Internal implementation details.
 ///

@@ -24,6 +24,7 @@ use tracing::{info, warn};
 use crate::config::{Config, ServerConfig, TlsConfig};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::SharedInterceptor;
+use crate::observed::Observed;
 use crate::service::{CustomAction, SagittaService};
 
 // ---------------------------------------------------------------------------
@@ -498,11 +499,11 @@ impl Admission {
 const SHED_MESSAGE: &str = "too many active requests on this connection";
 
 /// `service` as the Flight gRPC service, under `server`'s message size limits and per-connection
-/// request limit.
+/// request limit, with every call counted, timed and logged.
 fn flight_service(
   service: SagittaService,
   server: &ServerConfig,
-) -> Admitted<FlightServiceServer<SagittaService>> {
+) -> Observed<Admitted<FlightServiceServer<SagittaService>>> {
   let bytes = |limit: u64| usize::try_from(limit).unwrap_or(usize::MAX);
   let encoding = match server.max_encoding_message_size_bytes {
     0 => usize::MAX,
@@ -511,7 +512,7 @@ fn flight_service(
   let service = FlightServiceServer::new(service)
     .max_decoding_message_size(bytes(server.max_decoding_message_size_bytes))
     .max_encoding_message_size(encoding);
-  Admitted::new(service, Admission::new(server))
+  Observed::new(Admitted::new(service, Admission::new(server)))
 }
 
 /// A service that admits at most `concurrency_limit_per_connection` calls per connection whose
@@ -566,7 +567,7 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for Admitted<S>
 
 /// The local and remote address of the connection `request` arrived on, from the connect info
 /// every listener here attaches.
-fn connection_key<B>(request: &http::Request<B>) -> Option<(SocketAddr, SocketAddr)> {
+pub(crate) fn connection_key<B>(request: &http::Request<B>) -> Option<(SocketAddr, SocketAddr)> {
   let extensions = request.extensions();
   let tcp = extensions.get::<TcpConnectInfo>().or_else(|| {
     extensions
@@ -2821,6 +2822,395 @@ mod tests {
     assert!(logs.contains("WARN"), "{logs}");
     assert!(logs.contains("test_users_installed"), "{logs}");
     assert!(logs.contains("admin,reader"), "{logs}");
+  }
+
+  /// What one run of a server recorded: its metrics and its debug log, as JSON lines.
+  struct Recorded {
+    metrics: Vec<(
+      String,
+      std::collections::BTreeMap<String, String>,
+      metrics_util::debugging::DebugValue,
+    )>,
+    log: String,
+  }
+
+  impl Recorded {
+    /// The label sets `name` was recorded with, each with its value.
+    fn of(
+      &self,
+      name: &str,
+    ) -> Vec<(
+      &std::collections::BTreeMap<String, String>,
+      &metrics_util::debugging::DebugValue,
+    )> {
+      self
+        .metrics
+        .iter()
+        .filter(|(n, ..)| n == name)
+        .map(|(_, labels, value)| (labels, value))
+        .collect()
+    }
+
+    /// The `code` labels recorded for `method` under `name`.
+    fn codes(&self, name: &str, method: &str) -> Vec<&str> {
+      self
+        .of(name)
+        .into_iter()
+        .filter(|(labels, _)| labels["method"] == method)
+        .map(|(labels, _)| labels["code"].as_str())
+        .collect()
+    }
+
+    /// The log events named `name`.
+    fn events(&self, name: &str) -> Vec<&str> {
+      let message = format!("\"message\":\"{name}\"");
+      self.log.lines().filter(|l| l.contains(&message)).collect()
+    }
+  }
+
+  /// A server over `store` with an admin and a reader, whose tokens `run` gets.
+  struct ObservedServer {
+    client: arrow_flight::flight_service_client::FlightServiceClient<tonic::transport::Channel>,
+    admin: AuthToken,
+    reader: AuthToken,
+  }
+
+  impl ObservedServer {
+    fn request<T>(message: T, token: &AuthToken) -> tonic::Request<T> {
+      let mut request = tonic::Request::new(message);
+      let bearer = format!("Bearer {}", token.as_str()).parse().unwrap();
+      request.metadata_mut().insert("authorization", bearer);
+      request
+    }
+  }
+
+  /// Serve `store` on this thread while `run` calls it, and return what was recorded.
+  fn observe(store: Arc<dyn Store>, run: impl AsyncFnOnce(ObservedServer)) -> Recorded {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+      fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+      .json()
+      .with_max_level(tracing::Level::DEBUG)
+      .with_writer(move || writer.clone())
+      .finish();
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+      tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+          let users = InMemoryUserStore::new();
+          let admin = users.create_token(&User::new("admin", AccessLevel::FullAccess));
+          let reader = users.create_token(&User::new("reader", AccessLevel::ReadOnly));
+          let service = SagittaService::builder(store)
+            .user_store(Arc::new(users))
+            .build()
+            .await
+            .with_demo_rpcs(true);
+          let server = ServerConfig::default();
+          let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+          let addr = listener.local_addr().unwrap();
+          let router = transport(&server).add_service(flight_service(service, &server));
+          tokio::spawn(
+            router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+          );
+          run(ObservedServer {
+            client: flight_client(addr).await,
+            admin,
+            reader,
+          })
+          .await;
+          // Let the server see the end of the last stream.
+          tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+      });
+    });
+    let metrics = snapshotter
+      .snapshot()
+      .into_vec()
+      .into_iter()
+      .map(|(key, _, _, value)| {
+        let labels = key.key().labels();
+        let labels = labels.map(|l| (l.key().to_string(), l.value().to_string()));
+        (key.key().name().to_string(), labels.collect(), value)
+      })
+      .collect();
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    Recorded { metrics, log }
+  }
+
+  /// Every Flight RPC is counted and timed under its own name, refused before its handler or not.
+  #[test]
+  fn test_every_rpc_is_observed() {
+    let observed = observe(Arc::new(MemoryStore::new()), async |server| {
+      let mut client = server.client;
+      let descriptor = || arrow_flight::FlightDescriptor::new_path(vec!["t".to_string()]);
+      let data = || futures::stream::iter([arrow_flight::FlightData::default()]);
+      let handshake = futures::stream::iter([arrow_flight::HandshakeRequest::default()]);
+      assert!(client.handshake(handshake).await.is_err());
+      assert!(
+        client
+          .list_flights(arrow_flight::Criteria::default())
+          .await
+          .is_err()
+      );
+      assert!(client.get_flight_info(descriptor()).await.is_err());
+      assert!(client.poll_flight_info(descriptor()).await.is_err());
+      assert!(client.get_schema(descriptor()).await.is_err());
+      assert!(
+        client
+          .do_get(arrow_flight::Ticket::default())
+          .await
+          .is_err()
+      );
+      assert!(client.do_put(data()).await.is_err());
+      assert!(client.do_exchange(data()).await.is_err());
+      assert!(
+        client
+          .do_action(arrow_flight::Action::default())
+          .await
+          .is_err()
+      );
+      assert!(
+        client
+          .list_actions(arrow_flight::Empty::default())
+          .await
+          .is_err()
+      );
+    });
+    let methods = [
+      "handshake",
+      "list_flights",
+      "get_flight_info",
+      "poll_flight_info",
+      "get_schema",
+      "do_get",
+      "do_put",
+      "do_exchange",
+      "do_action",
+      "list_actions",
+    ];
+    for method in methods {
+      for name in [
+        crate::FLIGHT_RPC_ERRORS_TOTAL,
+        crate::FLIGHT_RPC_DURATION_SECONDS,
+      ] {
+        assert_eq!(
+          observed.codes(name, method),
+          ["Unauthenticated"],
+          "{method}"
+        );
+      }
+      let requests = observed.of(crate::FLIGHT_RPC_REQUESTS_TOTAL);
+      let counted = requests.iter().filter(|(l, _)| l["method"] == method);
+      assert_eq!(counted.count(), 1, "{method}");
+    }
+    assert_eq!(observed.events("rpc_refused").len(), methods.len());
+  }
+
+  #[test]
+  fn test_read_only_exchange_is_counted_as_refused() {
+    let observed = observe(Arc::new(MemoryStore::new()), async |server| {
+      let mut client = server.client;
+      let path = vec!["exchange".to_string(), "echo".to_string()];
+      let first = arrow_flight::FlightData::new()
+        .with_descriptor(arrow_flight::FlightDescriptor::new_path(path));
+      let request = ObservedServer::request(futures::stream::iter([first]), &server.reader);
+      assert!(client.do_exchange(request).await.is_err());
+    });
+    assert_eq!(
+      observed.codes(crate::FLIGHT_RPC_ERRORS_TOTAL, "do_exchange"),
+      ["PermissionDenied"]
+    );
+    let events = observed.events("rpc_refused");
+    assert!(events[0].contains("\"user\":\"reader\""), "{events:?}");
+    assert!(
+      events[0].contains("\"peer_addr\":\"127.0.0.1:"),
+      "{events:?}"
+    );
+  }
+
+  /// A store whose table `t` streams one batch and then `end`.
+  async fn store_ending_in(
+    end: impl Fn() -> futures::stream::BoxStream<
+      'static,
+      datafusion::common::Result<arrow_array::RecordBatch>,
+    > + Send
+    + Sync
+    + 'static,
+  ) -> Arc<dyn Store> {
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::StreamExt;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let batch = arrow_array::RecordBatch::try_new(
+      schema.clone(),
+      vec![Arc::new(arrow_array::Int64Array::from(vec![1]))],
+    )
+    .unwrap();
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let path = crate::DataPath::new(vec!["t".to_string()]);
+    store
+      .put(path, schema.clone(), vec![batch.clone()])
+      .await
+      .unwrap();
+    store.stream_batches(move || {
+      let first = futures::stream::iter([Ok(batch.clone())]);
+      Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+          schema.clone(),
+          first.chain(end()),
+        ),
+      )
+    });
+    store
+  }
+
+  fn ticket_for_t() -> arrow_flight::Ticket {
+    use crate::ticket::{PathTicket, TicketKind, ticket};
+
+    ticket(TicketKind::Path(PathTicket {
+      segments: vec!["t".to_string()],
+    }))
+  }
+
+  /// A DoGet counts how its stream ended and how long all of it took.
+  #[test]
+  fn test_a_stream_is_observed_to_its_end() {
+    use futures::StreamExt;
+
+    let store = futures::executor::block_on(store_ending_in(|| {
+      futures::stream::once(async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let lost = crate::Error::Unavailable("store is unreachable".to_string());
+        Err(datafusion::error::DataFusionError::External(Box::new(lost)))
+      })
+      .boxed()
+    }));
+    let observed = observe(store, async |server| {
+      let mut client = server.client;
+      let mut request = ObservedServer::request(ticket_for_t(), &server.admin);
+      request
+        .metadata_mut()
+        .insert("x-request-id", "req-1".parse().unwrap());
+      let response = client.do_get(request).await.unwrap();
+      assert_eq!(
+        response
+          .metadata()
+          .get("x-request-id")
+          .unwrap()
+          .to_str()
+          .unwrap(),
+        "req-1"
+      );
+      let messages: Vec<_> = response.into_inner().collect().await;
+      let last = messages.into_iter().next_back().unwrap();
+      assert_eq!(last.unwrap_err().code(), tonic::Code::Unavailable);
+    });
+    assert_eq!(
+      observed.codes(crate::FLIGHT_RPC_ERRORS_TOTAL, "do_get"),
+      ["Unavailable"]
+    );
+    let durations = observed.of(crate::FLIGHT_RPC_DURATION_SECONDS);
+    let metrics_util::debugging::DebugValue::Histogram(seconds) = durations[0].1 else {
+      panic!("{:?}", durations[0].1);
+    };
+    assert!(seconds[0].into_inner() >= 0.08, "{seconds:?}");
+
+    let events = observed.events("rpc_failed");
+    assert_eq!(events.len(), 1);
+    for part in [
+      "\"level\":\"WARN\"",
+      "\"method\":\"do_get\"",
+      "\"code\":\"Unavailable\"",
+      "\"request_id\":\"req-1\"",
+      "\"duration_ms\":",
+      "store is unreachable",
+    ] {
+      assert!(events[0].contains(part), "{part}: {}", events[0]);
+    }
+  }
+
+  #[test]
+  fn test_a_dropped_stream_is_counted_as_cancelled() {
+    use futures::StreamExt;
+
+    let store = futures::executor::block_on(store_ending_in(|| futures::stream::pending().boxed()));
+    let observed = observe(store, async |server| {
+      let mut client = server.client;
+      let request = ObservedServer::request(ticket_for_t(), &server.admin);
+      let mut stream = client.do_get(request).await.unwrap().into_inner();
+      assert!(stream.message().await.unwrap().is_some());
+      drop(stream);
+      // One more round trip, so the reset has arrived.
+      healthcheck(&mut client).await;
+    });
+    assert_eq!(
+      observed.codes(crate::FLIGHT_RPC_ERRORS_TOTAL, "do_get"),
+      ["Cancelled"]
+    );
+  }
+
+  /// A request without an id, or with one unsafe to log, gets a fresh one, which an internal
+  /// error's message and log line name too; and nothing logged at info or above quotes SQL.
+  #[test]
+  fn test_request_ids_and_sql_text_in_logs() {
+    use arrow_flight::sql::ProstMessageExt;
+    use prost::Message;
+
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    store.fail("contains", || {
+      crate::Error::Internal("disk gone".to_string())
+    });
+    let observed = observe(store, async |server| {
+      let mut client = server.client;
+      for id in [None, Some("has spaces and \"quotes\"")] {
+        let cmd = arrow_flight::sql::CommandStatementQuery {
+          query: "SELECT * FROM t WHERE secret = 'hunter2'".to_string(),
+          transaction_id: None,
+        };
+        let descriptor = arrow_flight::FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
+        let mut request = ObservedServer::request(descriptor, &server.admin);
+        if let Some(id) = id {
+          request
+            .metadata_mut()
+            .insert("x-request-id", id.parse().unwrap());
+        }
+        let status = client.get_flight_info(request).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Internal);
+        let echoed = status
+          .metadata()
+          .get("x-request-id")
+          .unwrap()
+          .to_str()
+          .unwrap();
+        assert_eq!(echoed.len(), 16, "{echoed}");
+        assert!(status.message().contains(echoed), "{}", status.message());
+      }
+      healthcheck(&mut client).await;
+    });
+    assert_eq!(observed.events("rpc_failed").len(), 2);
+    assert_eq!(observed.events("internal_error").len(), 2);
+    let mut logged = observed.log.lines();
+    let quoted = logged.find(|l| !l.contains("\"level\":\"DEBUG\"") && l.contains("hunter2"));
+    assert_eq!(quoted, None);
+    assert!(observed.events("healthcheck").is_empty());
   }
 
   /// An Argon2 hash of `password`.

@@ -22,6 +22,7 @@ use bytes::Bytes;
 use datafusion::catalog::MemoryCatalogProviderList;
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
+use datafusion::datasource::source_as_provider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::SessionStateBuilder;
@@ -31,7 +32,7 @@ use datafusion::execution::object_store::{
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{
   CreateCatalogSchema, CreateView, DdlStatement, DmlStatement, DropCatalogSchema, DropTable,
-  DropView, LogicalPlan, WriteOp,
+  DropView, LogicalPlan, TableSource, WriteOp,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
@@ -285,6 +286,7 @@ fn copy_store_error(error: &crate::Error) -> Option<crate::Error> {
     Error::DeadlineExceeded(m) => Error::DeadlineExceeded(m.clone()),
     Error::Cancelled(m) => Error::Cancelled(m.clone()),
     Error::ResourceExhausted(m) => Error::ResourceExhausted(m.clone()),
+    Error::AlreadyExists(m) => Error::AlreadyExists(m.clone()),
     Error::Internal(_) | Error::Arrow(_) | Error::Flight(_) => return None,
   })
 }
@@ -723,6 +725,7 @@ pub struct SqlEngine {
   store: Arc<dyn Store>,
   catalog_name: String,
   default_schema: String,
+  catalog: Arc<StoreCatalog>,
   ctx: RwLock<SessionContext>,
   handles: Arc<Handles>,
   sweeper: Option<tokio::task::JoinHandle<()>>,
@@ -741,7 +744,9 @@ impl Drop for SqlEngine {
 impl SqlEngine {
   /// Create a new SQL engine.
   pub async fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
-    let ctx = Self::build_session_context(&store, catalog_name, default_schema).await;
+    let catalog = StoreCatalog::new(store.clone(), catalog_name, default_schema).await;
+    let catalog = Arc::new(catalog);
+    let ctx = Self::build_session_context(&catalog, catalog_name, default_schema);
     let handles = Arc::new(Handles {
       limits: RwLock::new(HandleLimits::default()),
       limits_changed: tokio::sync::Notify::new(),
@@ -754,6 +759,7 @@ impl SqlEngine {
       store,
       catalog_name: catalog_name.to_string(),
       default_schema: default_schema.to_string(),
+      catalog,
       ctx: RwLock::new(ctx),
       handles,
       sweeper,
@@ -795,9 +801,9 @@ impl SqlEngine {
   /// embedder DataFusion extensions (`ScalarUDF`s, table functions, optimizer
   /// rules) to the engine's live [`SessionContext`].
   ///
-  /// The extension is applied exactly once, to the current context. Registered
-  /// extensions survive catalog refreshes because [`refresh_tables`] re-registers
-  /// the catalog on the existing context rather than recreating it.
+  /// The extension is applied exactly once, to the engine's context. Its
+  /// registrations survive [`refresh_tables`], which lists the catalog again in
+  /// place.
   ///
   /// [`refresh_tables`]: Self::refresh_tables
   pub fn set_session_extension(&mut self, extension: SharedSessionExtension) {
@@ -805,8 +811,8 @@ impl SqlEngine {
   }
 
   /// Create a new SessionContext with our catalog configured as the default.
-  async fn build_session_context(
-    store: &Arc<dyn Store>,
+  fn build_session_context(
+    catalog: &Arc<StoreCatalog>,
     catalog_name: &str,
     default_schema: &str,
   ) -> SessionContext {
@@ -815,9 +821,7 @@ impl SqlEngine {
       .with_information_schema(true);
     let ctx = SessionContext::new_with_state(restricted_session_state(config));
 
-    // Register our catalog
-    let catalog = StoreCatalog::new(store.clone(), catalog_name, default_schema).await;
-    ctx.register_catalog(catalog_name, Arc::new(catalog));
+    ctx.register_catalog(catalog_name, catalog.clone());
 
     debug!(
       "created SessionContext with default catalog '{catalog_name}' and schema '{default_schema}'"
@@ -825,13 +829,16 @@ impl SqlEngine {
     ctx
   }
 
-  /// Refresh the SessionContext with current tables from the store.
+  /// List the store's tables and schemas again.
   ///
-  /// Call this after tables are added or removed via DoPut/DoAction.
-  /// Uses incremental catalog replacement to preserve session state such as
-  /// registered views and prepared statements.
+  /// Queries find a table by name whether or not it is listed, so this only
+  /// brings what `information_schema` shows up to date, after tables are added
+  /// or removed other than through SQL. Views, tables registered on the
+  /// [`SessionContext`], functions, settings and prepared statements all stay.
+  /// Tables and schemas the store no longer holds go. A listing that fails is
+  /// logged and leaves the last one in place.
   pub async fn refresh_tables(&self) {
-    self.rebuild_catalog().await;
+    self.catalog.refresh().await;
     debug!("refreshed DataFusion tables from store");
   }
 
@@ -865,6 +872,11 @@ impl SqlEngine {
     // Fall back to underscore-separated
     let segments: Vec<String> = name.split('_').map(|s| s.to_string()).collect();
     DataPath::new(segments)
+  }
+
+  /// The catalog the engine's statements plan over, with its views.
+  pub(crate) fn catalog(&self) -> Arc<StoreCatalog> {
+    self.catalog.clone()
   }
 
   /// Return a clone of the underlying [`SessionContext`].
@@ -1242,11 +1254,15 @@ impl SqlEngine {
     match &plan {
       LogicalPlan::Dml(DmlStatement {
         table_name,
+        target,
         op,
         input,
         ..
       }) => {
-        let path = self.table_reference_to_path(table_name)?;
+        let path = match op {
+          WriteOp::Ctas => self.table_path(store, table_name).await?,
+          _ => stored_path(target, table_name)?,
+        };
         // Held from the statement's read to its write, so no other write to
         // the table lands in between.
         let _write = lock_table(&path).await;
@@ -1295,7 +1311,7 @@ impl SqlEngine {
 
             store.put(path.clone(), schema, batches).await?;
 
-            self.register_table_in_catalog(&path).await;
+            self.catalog.add_table(&path);
 
             info!(
                 path = %path,
@@ -1446,11 +1462,19 @@ impl SqlEngine {
   ) -> SqlResult<(DataPath, i64)> {
     match ddl {
       DdlStatement::CreateMemoryTable(create) => {
-        let path = self.table_reference_to_path(&create.name)?;
+        let path = self.table_path(store, &create.name).await?;
         let _write = lock_table(&path).await;
 
+        // A view keeps its name until it is dropped.
+        let is_view = self.is_view(&create.name);
+        if is_view && create.or_replace {
+          return Err(SqlError::InvalidCommand(format!(
+            "'{}' is a view",
+            create.name
+          )));
+        }
         // Check if table already exists
-        if store.contains(&path).await? {
+        if is_view || store.contains(&path).await? {
           if create.if_not_exists {
             info!(
                 path = %path,
@@ -1483,7 +1507,7 @@ impl SqlEngine {
         // Store the table
         store.put(path.clone(), arrow_schema, batches).await?;
 
-        self.register_table_in_catalog(&path).await;
+        self.catalog.add_table(&path);
 
         info!(
             path = %path,
@@ -1496,7 +1520,7 @@ impl SqlEngine {
       DdlStatement::DropTable(DropTable {
         name, if_exists, ..
       }) => {
-        let path = self.table_reference_to_path(name)?;
+        let path = self.table_path(store, name).await?;
         let _write = lock_table(&path).await;
 
         if !store.contains(&path).await? {
@@ -1513,7 +1537,7 @@ impl SqlEngine {
         // Remove the table
         store.remove(&path).await?;
 
-        self.deregister_table_from_catalog(&path);
+        self.catalog.remove_table(&path);
 
         info!(path = %path, "DROP TABLE executed");
 
@@ -1530,9 +1554,16 @@ impl SqlEngine {
         // Register the view with DataFusion
         let ctx = self.ctx.read().unwrap().clone();
 
-        // Check if view already exists
-        if ctx.table_exist(name.clone()).unwrap_or(false) && !*or_replace {
-          return Err(SqlError::TableAlreadyExists(view_name.clone()));
+        // A view may be replaced, a table may not
+        if ctx.table_provider(name.clone()).await.is_ok() {
+          if !*or_replace {
+            return Err(SqlError::TableAlreadyExists(view_name.clone()));
+          }
+          if !self.is_view(name) {
+            return Err(SqlError::InvalidCommand(format!(
+              "'{view_name}' is not a view"
+            )));
+          }
         }
 
         // Create the view as a logical plan
@@ -1544,7 +1575,7 @@ impl SqlEngine {
         // Register the view
         ctx
           .register_table(name.clone(), df.into_view())
-          .map_err(|e| SqlError::Internal(e.to_string()))?;
+          .map_err(sql_error)?;
 
         info!(view_name = %view_name, "CREATE VIEW executed");
 
@@ -1556,8 +1587,12 @@ impl SqlEngine {
         let view_name = name.to_string();
         let ctx = self.ctx.read().unwrap().clone();
 
-        // Check if view exists
-        if !ctx.table_exist(name.clone()).unwrap_or(false) {
+        if !self.is_view(name) {
+          if ctx.table_provider(name.clone()).await.is_ok() {
+            return Err(SqlError::InvalidCommand(format!(
+              "'{view_name}' is not a view"
+            )));
+          }
           if *if_exists {
             info!(
                 view_name = %view_name,
@@ -1598,7 +1633,7 @@ impl SqlEngine {
         }
 
         store.create_schema(&schema_name_str).await?;
-        self.rebuild_catalog().await;
+        self.catalog.refresh().await;
 
         info!(
             schema_name = %schema_name_str,
@@ -1620,7 +1655,7 @@ impl SqlEngine {
           )));
         }
 
-        self.rebuild_catalog().await;
+        self.catalog.refresh().await;
 
         info!(
             schema_name = %schema_name_str,
@@ -1636,70 +1671,70 @@ impl SqlEngine {
     }
   }
 
-  /// Register a single table in the DataFusion catalog.
+  /// Whether `name` is a view registered on the engine's context.
+  fn is_view(&self, name: &TableReference) -> bool {
+    let name = name
+      .clone()
+      .resolve(&self.catalog_name, &self.default_schema);
+    *name.catalog == *self.catalog_name && self.catalog.is_view(&name.schema, &name.table)
+  }
+
+  /// The store path of the table `name` names: the one a query of that name
+  /// reads, or, when there is none, the one path a new table of that name gets:
+  /// `[table]` in the default schema, `[schema, table]` in any other. However a
+  /// statement qualifies the name, it reads and writes one table.
   ///
-  /// Used after CREATE TABLE or ALTER TABLE to make the new table visible
-  /// to queries without rebuilding the entire catalog.
-  async fn register_table_in_catalog(&self, path: &DataPath) {
-    let Some((_, schema_name, table_name)) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)
-    else {
-      return;
-    };
-    let table_ref = TableReference::Partial {
-      schema: schema_name.into(),
-      table: table_name.into(),
-    };
-    if let Ok(provider) = StoreTableProvider::new(self.store.clone(), path.clone()).await {
-      let ctx = self.ctx.read().unwrap();
-      let _ = ctx.register_table(table_ref, Arc::new(provider));
+  /// # Errors
+  ///
+  /// Returns [`SqlError::InvalidCommand`] for another catalog, or a name no path
+  /// can hold.
+  async fn table_path(&self, store: &Arc<dyn Store>, name: &TableReference) -> SqlResult<DataPath> {
+    let name = name
+      .clone()
+      .resolve(&self.catalog_name, &self.default_schema);
+    if *name.catalog != *self.catalog_name {
+      return Err(SqlError::InvalidCommand(format!(
+        "catalog '{}' does not exist",
+        name.catalog
+      )));
     }
-  }
-
-  /// Deregister a single table from the DataFusion catalog.
-  ///
-  /// Used after DROP TABLE.
-  fn deregister_table_from_catalog(&self, path: &DataPath) {
-    let Some((_, schema_name, table_name)) =
-      StoreCatalog::path_to_catalog_schema_table(path, &self.catalog_name, &self.default_schema)
-    else {
-      return;
+    let new = if *name.schema == *self.default_schema {
+      vec![name.table.to_string()]
+    } else {
+      vec![name.schema.to_string(), name.table.to_string()]
     };
-    let table_ref = TableReference::Partial {
-      schema: schema_name.into(),
-      table: table_name.into(),
-    };
-    let ctx = self.ctx.read().unwrap();
-    let _ = ctx.deregister_table(table_ref);
+    let new = checked_path(new)?;
+    let found = StoreCatalog::find_table(
+      store.as_ref(),
+      &self.catalog_name,
+      &self.default_schema,
+      &name.schema,
+      &name.table,
+    )
+    .await?;
+    Ok(found.unwrap_or(new))
   }
 
-  /// Rebuild the entire DataFusion catalog from the current Store state.
-  ///
-  /// Called only for schema-level DDL (CREATE SCHEMA, DROP SCHEMA) where
-  /// incremental updates are not sufficient.
-  async fn rebuild_catalog(&self) {
-    let catalog =
-      StoreCatalog::new(self.store.clone(), &self.catalog_name, &self.default_schema).await;
-    let ctx = self.ctx.read().unwrap();
-    ctx.register_catalog(&self.catalog_name, Arc::new(catalog));
-    debug!("rebuilt DataFusion catalog from store");
-  }
-
-  /// Convert a DataFusion TableReference to a DataPath.
-  fn table_reference_to_path(&self, table_ref: &TableReference) -> SqlResult<DataPath> {
-    let segments = match table_ref {
-      TableReference::Bare { table } => vec![table.to_string()],
-      TableReference::Partial { schema, table } => {
-        vec![schema.to_string(), table.to_string()]
+  /// As [`Self::table_path`], for a name in a parsed statement.
+  async fn named_table_path(
+    &self,
+    store: &Arc<dyn Store>,
+    name: &ObjectName,
+  ) -> SqlResult<DataPath> {
+    let path = object_name_path(name)?;
+    let name = match path.segments() {
+      [table] => TableReference::bare(table.clone()),
+      [schema, table] => TableReference::partial(schema.clone(), table.clone()),
+      [catalog, schema, table] => {
+        TableReference::full(catalog.clone(), schema.clone(), table.clone())
       }
-      TableReference::Full {
-        catalog,
-        schema,
-        table,
-      } => vec![catalog.to_string(), schema.to_string(), table.to_string()],
+      _ => {
+        return Err(SqlError::InvalidCommand(
+          "a table name has at most three parts".to_string(),
+        ));
+      }
     };
-
-    checked_path(segments)
+    self.table_path(store, &name).await
   }
 
   /// Build a SQL-safe qualified table name from a DataPath.
@@ -2017,8 +2052,9 @@ impl SqlEngine {
       || query_lower.starts_with("delete")
     {
       // For DML statements, validate the table exists in the caller's store
-      let path = self.parse_dml_table_name(query)?;
+      let name = self.parse_dml_table_name(query)?;
       let store = store_for_caller(&self.store, ctx).await?;
+      let path = self.named_table_path(&store, &name).await?;
       store
         .get_schema(&path)
         .await
@@ -2584,7 +2620,7 @@ impl SqlEngine {
   ///
   /// Returns [`SqlError::SyntaxError`] when `query` does not parse, is not one
   /// such statement, or writes to something other than a named table.
-  fn parse_dml_table_name(&self, query: &str) -> SqlResult<DataPath> {
+  fn parse_dml_table_name(&self, query: &str) -> SqlResult<ObjectName> {
     let mut statements = SqlParser::parse_sql(&GenericDialect {}, query)
       .map_err(|e| SqlError::SyntaxError(e.to_string()))?;
     let relation = match (statements.pop(), statements.is_empty()) {
@@ -2601,11 +2637,22 @@ impl SqlEngine {
       },
       _ => None,
     };
-    let name = relation.ok_or_else(|| {
+    relation.ok_or_else(|| {
       SqlError::SyntaxError("expected one INSERT, UPDATE or DELETE on a table".to_string())
-    })?;
-    object_name_path(&name)
+    })
   }
+}
+
+/// The store path of the table a planned write targets, which is the one its input
+/// plan reads.
+fn stored_path(target: &Arc<dyn TableSource>, name: &TableReference) -> SqlResult<DataPath> {
+  source_as_provider(target)
+    .ok()
+    .and_then(|table| {
+      let stored = table.downcast_ref::<StoreTableProvider>();
+      stored.map(|stored| stored.path().clone())
+    })
+    .ok_or_else(|| SqlError::UnsupportedCommand(format!("cannot write to '{name}'")))
 }
 
 /// Error for a write operation this engine does not execute.
@@ -7222,6 +7269,256 @@ mod tests {
 
     assert_eq!(store.get_schema(&path).await.unwrap().fields().len(), 1);
     assert_eq!(table_ids(&store, "r").await, vec![1, 2, 3]);
+  }
+
+  /// The ids a query returns, sorted.
+  async fn query_ids(engine: &SqlEngine, query: &str) -> Vec<i64> {
+    let cmd = CommandStatementQuery {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let info = engine.execute_statement_query(&cmd).await.unwrap();
+    let ticket = TicketStatementQuery {
+      statement_handle: info.handle,
+    };
+    let (_, batches) = engine.get_statement_query_data(&ticket).await.unwrap();
+    let mut ids: Vec<i64> = batches
+      .iter()
+      .flat_map(|batch| {
+        let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
+        ids.unwrap().iter().flatten().collect::<Vec<_>>()
+      })
+      .collect();
+    ids.sort_unstable();
+    ids
+  }
+
+  #[tokio::test]
+  async fn test_views_survive_every_catalog_refresh() {
+    let engine = create_test_engine().await;
+    try_update(
+      &engine,
+      "CREATE VIEW vv AS SELECT id FROM test.\"table\" WHERE id > 1",
+    )
+    .await
+    .unwrap();
+    for statement in [
+      "CREATE SCHEMA s2",
+      "DROP SCHEMA s2",
+      "DROP SCHEMA IF EXISTS missing",
+    ] {
+      try_update(&engine, statement).await.unwrap();
+      assert_eq!(query_ids(&engine, "SELECT * FROM vv").await, [2, 3]);
+    }
+    engine.refresh_tables().await;
+    assert_eq!(query_ids(&engine, "SELECT * FROM vv").await, [2, 3]);
+
+    try_update(&engine, "DROP VIEW vv").await.unwrap();
+    engine.refresh_tables().await;
+    let gone = try_update(&engine, "INSERT INTO test.\"table\" SELECT id, id FROM vv").await;
+    assert!(matches!(gone, Err(SqlError::TableNotFound(_))), "{gone:?}");
+  }
+
+  /// Every write reaches the table a query of the same name reads, however the statement and the
+  /// stored path qualify it.
+  #[tokio::test]
+  async fn test_writes_reach_the_table_reads_do() {
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let stored: [(&[&str], [&str; 3]); 2] = [
+      (&["t"], ["t", "public.t", "\"default\".public.t"]),
+      (&["public", "q"], ["q", "public.q", "\"default\".public.q"]),
+    ];
+    for (path, names) in stored {
+      for name in names {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let batch = RecordBatch::try_new(
+          schema.clone(),
+          vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        );
+        store
+          .put(
+            DataPath::from(path.to_vec()),
+            schema.clone(),
+            vec![batch.unwrap()],
+          )
+          .await
+          .unwrap();
+        let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+        let select = format!("SELECT id FROM {name}");
+        for (statement, ids) in [
+          (format!("INSERT INTO {name} VALUES (4)"), vec![1, 2, 3, 4]),
+          (
+            format!("UPDATE {name} SET id = 9 WHERE id = 4"),
+            vec![1, 2, 3, 9],
+          ),
+          (format!("DELETE FROM {name} WHERE id = 1"), vec![2, 3, 9]),
+          (
+            format!(
+              "MERGE INTO {name} AS d USING (SELECT CAST(5 AS BIGINT) AS id) AS n ON d.id = n.id \
+               WHEN NOT MATCHED THEN INSERT (id) VALUES (n.id)"
+            ),
+            vec![2, 3, 5, 9],
+          ),
+          (
+            format!("INSERT INTO {name} (id) VALUES (5), (6) ON CONFLICT (id) DO NOTHING"),
+            vec![2, 3, 5, 6, 9],
+          ),
+          (
+            format!("ALTER TABLE {name} ADD COLUMN note VARCHAR"),
+            vec![2, 3, 5, 6, 9],
+          ),
+          (format!("TRUNCATE TABLE {name}"), vec![]),
+        ] {
+          try_update(&engine, &statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+          assert_eq!(query_ids(&engine, &select).await, ids, "{statement}");
+        }
+        assert_eq!(store.list(None).await.unwrap().len(), 1, "{name}");
+        try_update(&engine, &format!("DROP TABLE {name}"))
+          .await
+          .unwrap();
+        assert!(store.list(None).await.unwrap().is_empty(), "{name}");
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn test_one_name_never_makes_two_tables() {
+    for (first, second) in [("x", "public.x"), ("public.x", "x")] {
+      let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+      let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+      try_update(&engine, &format!("CREATE TABLE {first} AS SELECT 1 AS id"))
+        .await
+        .unwrap();
+      let again = try_update(&engine, &format!("CREATE TABLE {second} AS SELECT 2 AS id")).await;
+      assert!(
+        matches!(again, Err(SqlError::TableAlreadyExists(_))),
+        "{again:?}"
+      );
+      let stored = store.list(None).await.unwrap();
+      assert_eq!(stored.len(), 1);
+      assert_eq!(stored[0].path, DataPath::from(vec!["x"]));
+    }
+    let engine = create_test_engine().await;
+    let elsewhere = try_update(&engine, "CREATE TABLE other.s.x AS SELECT 1 AS id").await;
+    assert!(
+      matches!(elsewhere, Err(SqlError::InvalidCommand(_))),
+      "{elsewhere:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn test_a_view_and_a_table_cannot_share_a_name() {
+    let engine = create_test_engine().await;
+    for (made, refused) in [
+      (
+        "CREATE VIEW v AS SELECT 1 AS id",
+        "CREATE TABLE v AS SELECT 2 AS id",
+      ),
+      (
+        "CREATE TABLE t AS SELECT 1 AS id",
+        "CREATE VIEW t AS SELECT 2 AS id",
+      ),
+    ] {
+      try_update(&engine, made).await.unwrap();
+      let result = try_update(&engine, refused).await;
+      assert!(
+        matches!(result, Err(SqlError::TableAlreadyExists(_))),
+        "{refused}: {result:?}"
+      );
+      let replace = refused.replace("CREATE", "CREATE OR REPLACE");
+      let result = try_update(&engine, &replace).await;
+      assert!(
+        matches!(result, Err(SqlError::InvalidCommand(_))),
+        "{replace}: {result:?}"
+      );
+    }
+    try_update(&engine, "CREATE TABLE IF NOT EXISTS v AS SELECT 2 AS id")
+      .await
+      .unwrap();
+    let write = try_update(&engine, "INSERT INTO v VALUES (3)").await;
+    assert!(
+      matches!(write, Err(SqlError::UnsupportedCommand(_))),
+      "{write:?}"
+    );
+    let lost = try_update(&engine, "CREATE VIEW nowhere.v AS SELECT 1 AS id").await;
+    assert!(matches!(lost, Err(SqlError::SyntaxError(_))), "{lost:?}");
+  }
+
+  #[tokio::test]
+  async fn test_drop_view_refuses_a_table() {
+    let store = create_test_store().await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    for statement in [
+      "DROP VIEW test.\"table\"",
+      "DROP VIEW IF EXISTS test.\"table\"",
+    ] {
+      let err = try_update(&engine, statement).await.unwrap_err();
+      assert!(matches!(err, SqlError::InvalidCommand(_)), "{err}");
+      assert!(err.to_string().contains("not a view"), "{err}");
+    }
+    assert_eq!(
+      query_ids(&engine, "SELECT id FROM test.\"table\"").await,
+      [1, 2, 3]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_dropping_a_table_listed_at_startup_unlists_it() {
+    let store = create_test_store().await;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    store
+      .put(DataPath::from(vec!["d"]), schema, vec![])
+      .await
+      .unwrap();
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let listed = |view: &'static str| {
+      let query = format!("SELECT count(*) FROM information_schema.{view} WHERE table_name = 'd'");
+      let engine = &engine;
+      async move { query_ids(engine, &query).await }
+    };
+    assert_eq!(listed("tables").await, [1]);
+
+    try_update(&engine, "DROP TABLE d").await.unwrap();
+    assert_eq!(listed("tables").await, [0]);
+    assert_eq!(listed("columns").await, [0]);
+    let cmd = CommandStatementQuery {
+      query: "SELECT * FROM d".to_string(),
+      transaction_id: None,
+    };
+    let err = engine.execute_statement_query(&cmd).await.unwrap_err();
+    assert!(matches!(err, SqlError::TableNotFound(_)), "{err}");
+
+    try_update(&engine, "CREATE VIEW d AS SELECT CAST(1 AS BIGINT) AS id")
+      .await
+      .unwrap();
+    assert_eq!(query_ids(&engine, "SELECT id FROM d").await, [1]);
+    try_update(&engine, "DROP VIEW d").await.unwrap();
+    try_update(&engine, "CREATE TABLE d AS SELECT CAST(7 AS BIGINT) AS id")
+      .await
+      .unwrap();
+    assert_eq!(query_ids(&engine, "SELECT id FROM d").await, [7]);
+    assert_eq!(listed("tables").await, [1]);
+
+    // One the store drops on its own does not break the listing either.
+    store.remove(&DataPath::from(vec!["d"])).await.unwrap();
+    assert_eq!(listed("tables").await, [0]);
+    assert_eq!(listed("columns").await, [0]);
+  }
+
+  #[tokio::test]
+  async fn test_schemas_resolve_after_a_failed_startup_listing() {
+    let store = Arc::new(HookStore::default());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![5]))]);
+    let path = DataPath::from(vec!["metrics", "cpu"]);
+    store.put(path, schema, vec![batch.unwrap()]).await.unwrap();
+    for call in ["list", "list_schemas"] {
+      store.fail_times(call, 1, || crate::Error::Unavailable("blip".to_string()));
+    }
+    let engine = SqlEngine::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    assert_eq!(query_ids(&engine, "SELECT id FROM metrics.cpu").await, [5]);
   }
 
   #[tokio::test]

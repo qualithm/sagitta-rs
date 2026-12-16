@@ -262,9 +262,17 @@ static XDBC_TYPE_INFO_DATA: LazyLock<arrow_flight::sql::metadata::XdbcTypeInfoDa
     builder.build().expect("valid xdbc type info data")
   });
 
+/// The table type of a stored dataset.
+const TABLE_TYPE: &str = "TABLE";
+
+/// The table type of a view.
+const VIEW_TYPE: &str = "VIEW";
+
 /// Handles Flight SQL metadata commands (catalogs, schemas, tables, SQL info).
 pub struct MetadataEngine {
   store: Arc<dyn Store>,
+  /// The SQL catalog whose views this engine lists, if any.
+  views: Option<Arc<StoreCatalog>>,
   catalog_name: String,
   default_schema: String,
 }
@@ -274,15 +282,28 @@ impl MetadataEngine {
   pub fn new(store: Arc<dyn Store>, catalog_name: &str, default_schema: &str) -> Self {
     Self {
       store,
+      views: None,
       catalog_name: catalog_name.to_string(),
       default_schema: default_schema.to_string(),
     }
   }
 
+  /// List the views registered in `catalog` beside the store's tables.
+  #[must_use]
+  pub(crate) fn with_views(mut self, catalog: Arc<StoreCatalog>) -> Self {
+    self.views = Some(catalog);
+    self
+  }
+
   /// This engine reading through `store`, such as the store a caller's
-  /// [`Store::for_caller`] returns.
+  /// [`Store::for_caller`] returns. A view reads through the engine's own store,
+  /// so it is listed only for a caller who uses that one.
   pub fn with_store(&self, store: Arc<dyn Store>) -> Self {
     Self {
+      views: self
+        .views
+        .clone()
+        .filter(|_| std::ptr::addr_eq(Arc::as_ptr(&store), Arc::as_ptr(&self.store))),
       store,
       catalog_name: self.catalog_name.clone(),
       default_schema: self.default_schema.clone(),
@@ -397,15 +418,8 @@ impl MetadataEngine {
       let mut schema_set = std::collections::HashSet::new();
       schema_set.insert(self.default_schema.clone());
       let datasets = self.store.list(None).await?;
-      for dataset in &datasets {
-        if let Some((_, schema_name, _)) = StoreCatalog::path_to_catalog_schema_table(
-          &dataset.path,
-          &self.catalog_name,
-          &self.default_schema,
-        ) {
-          schema_set.insert(schema_name);
-        }
-      }
+      let tables = StoreCatalog::sql_tables(datasets, &self.catalog_name, &self.default_schema);
+      schema_set.extend(tables.into_keys().map(|(schema, _)| schema));
       schema_set.extend(self.store.list_schemas().await?);
       for schema_name in &schema_set {
         builder.append(&self.catalog_name, schema_name);
@@ -447,24 +461,36 @@ impl MetadataEngine {
     }
     .into_builder();
 
-    // Every dataset is a TABLE. An unknown catalog or a type filter without TABLE matches
-    // nothing, so the store is not read.
-    let table_type = "TABLE";
+    // Every dataset is a TABLE, and the rest are views. An unknown catalog, or a type filter
+    // without TABLE, matches no dataset, so the store is not read.
     let catalog_matches = catalog.as_ref().is_none_or(|c| c == &self.catalog_name);
-    let type_matches = table_types.is_empty() || table_types.iter().any(|t| t == table_type);
-    if catalog_matches && type_matches {
+    let wanted = |table_type: &str| {
+      catalog_matches && (table_types.is_empty() || table_types.iter().any(|t| t == table_type))
+    };
+    let encode_error = |e| SqlError::Internal(format!("failed to encode schema: {e}"));
+    if wanted(TABLE_TYPE) {
       let datasets = self.store.list(None).await?;
-      for dataset in &datasets {
-        let Some((cat, schema, table)) = StoreCatalog::path_to_catalog_schema_table(
-          &dataset.path,
-          &self.catalog_name,
-          &self.default_schema,
-        ) else {
-          continue;
-        };
+      for ((schema, table), dataset) in
+        StoreCatalog::sql_tables(datasets, &self.catalog_name, &self.default_schema)
+      {
         builder
-          .append(cat, schema, table, table_type, &dataset.schema)
-          .map_err(|e| SqlError::Internal(format!("failed to encode schema: {e}")))?;
+          .append(
+            &self.catalog_name,
+            schema,
+            table,
+            TABLE_TYPE,
+            &dataset.schema,
+          )
+          .map_err(encode_error)?;
+      }
+    }
+    if let Some(catalog) = &self.views
+      && wanted(VIEW_TYPE)
+    {
+      for (schema, view, columns) in catalog.views() {
+        builder
+          .append(&self.catalog_name, schema, view, VIEW_TYPE, &columns)
+          .map_err(encode_error)?;
       }
     }
 
@@ -484,13 +510,12 @@ impl MetadataEngine {
 
     let schema = Self::table_types_schema();
 
-    // We only support TABLE type
-    let table_types: ArrayRef = Arc::new(StringArray::from(vec!["TABLE"]));
+    let table_types: ArrayRef = Arc::new(StringArray::from(vec![TABLE_TYPE, VIEW_TYPE]));
 
     let batch = RecordBatch::try_new(schema.clone(), vec![table_types])
       .map_err(|e| SqlError::Internal(format!("failed to create table_types batch: {e}")))?;
 
-    info!(type_count = 1, "returning table types");
+    info!(type_count = batch.num_rows(), "returning table types");
 
     Ok((schema, vec![Arc::new(batch)]))
   }
@@ -1027,7 +1052,7 @@ mod tests {
     let engine = MetadataEngine::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA);
 
     let (_, batches) = engine
-      .get_tables(&None, &None, &None, &["VIEW".to_string()], false)
+      .get_tables(&None, &None, &None, &["LOCAL TEMPORARY".to_string()], false)
       .await
       .unwrap();
 
@@ -1327,14 +1352,125 @@ mod tests {
     }
   }
 
+  fn strings(batch: &RecordBatch, column: usize) -> Vec<String> {
+    let column = batch.column(column).as_any().downcast_ref::<StringArray>();
+    let values = column.unwrap().iter().flatten();
+    values.map(str::to_string).collect()
+  }
+
+  /// Every listing shows the same tables, and a query reaches each of them.
+  #[tokio::test]
+  async fn test_metadata_lists_exactly_what_sql_reaches() {
+    use arrow_array::Int64Array;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    // Each path and its row count; the last of each table's paths is what SQL reads.
+    let paths: [(&[&str], i64); 6] = [
+      (&["q"], 1),
+      (&["public", "q"], 2),
+      (&["public", "t"], 3),
+      (&["default", "s", "c", "d"], 4),
+      (&["default", "s", "c_d"], 5),
+      (&["other", "u", "t"], 6),
+    ];
+    for (path, rows) in paths {
+      let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values(0..rows))],
+      );
+      let path = crate::DataPath::from(path.to_vec());
+      store
+        .put(path, schema.clone(), vec![batch.unwrap()])
+        .await
+        .unwrap();
+    }
+    let sql = crate::sql::SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let metadata = MetadataEngine::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA);
+
+    let expected = [("public", "q", 2), ("public", "t", 3), ("s", "c_d", 5)];
+    for catalog in [None, Some(DEFAULT_CATALOG.to_string())] {
+      let (_, batches) = metadata
+        .get_tables(&catalog, &None, &None, &[], false)
+        .await
+        .unwrap();
+      let listed = &batches[0];
+      assert_eq!(strings(listed, 0), [DEFAULT_CATALOG; 3]);
+      let (schemas, tables) = (strings(listed, 1), strings(listed, 2));
+      let names: Vec<_> = schemas.iter().zip(&tables).collect();
+      assert_eq!(names.len(), expected.len(), "{names:?}");
+      for ((schema, table), (want_schema, want_table, rows)) in names.into_iter().zip(expected) {
+        assert_eq!((schema.as_str(), table.as_str()), (want_schema, want_table));
+        let query = format!("SELECT count(*) FROM {DEFAULT_CATALOG}.{schema}.{table}");
+        let query = query.replacen(DEFAULT_CATALOG, &format!("\"{DEFAULT_CATALOG}\""), 1);
+        let batches = sql.session_ctx().sql(&query).await.unwrap();
+        let batches = batches.collect().await.unwrap();
+        let count = batches[0].column(0).as_any().downcast_ref::<Int64Array>();
+        assert_eq!(count.unwrap().value(0), rows, "{query}");
+      }
+    }
+    let (_, schemas) = metadata.get_db_schemas(&None, &None).await.unwrap();
+    assert_eq!(strings(&schemas[0], 1), ["public", "s"]);
+
+    let query = "SELECT table_schema || '.' || table_name AS name FROM information_schema.tables \
+                 WHERE table_schema <> 'information_schema' ORDER BY name";
+    let listed = sql.session_ctx().sql(query).await.unwrap();
+    let listed = listed.collect().await.unwrap();
+    let names = datafusion::arrow::util::pretty::pretty_format_batches(&listed).unwrap();
+    let names = names.to_string();
+    let names: Vec<_> = names.lines().skip(3).filter(|l| l.contains('.')).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+  }
+
+  #[tokio::test]
+  async fn test_get_tables_lists_views() {
+    let store: Arc<dyn Store> = create_test_store_with_tables().await;
+    let sql = crate::sql::SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let cmd = arrow_flight::sql::CommandStatementUpdate {
+      query: "CREATE VIEW daily AS SELECT 1 AS n".to_string(),
+      transaction_id: None,
+    };
+    sql.execute_statement_update(&cmd).await.unwrap();
+    let metadata = MetadataEngine::new(store, DEFAULT_CATALOG, DEFAULT_SCHEMA);
+    let metadata = metadata.with_views(sql.catalog());
+
+    let list = async |types: &[&str]| {
+      let types: Vec<String> = types.iter().map(ToString::to_string).collect();
+      let (_, batches) = metadata
+        .get_tables(&None, &None, &None, &types, true)
+        .await
+        .unwrap();
+      batches[0].as_ref().clone()
+    };
+    let views = list(&["VIEW"]).await;
+    assert_eq!(strings(&views, 2), ["daily"]);
+    assert_eq!(strings(&views, 3), ["VIEW"]);
+    let encoded = views.column(4).as_any().downcast_ref::<BinaryArray>();
+    let columns = arrow_ipc::convert::try_schema_from_flatbuffer_bytes(encoded.unwrap().value(0))
+      .or_else(|_| arrow_ipc::convert::try_schema_from_ipc_buffer(encoded.unwrap().value(0)));
+    assert_eq!(columns.unwrap().field(0).name(), "n");
+
+    let tables = list(&["TABLE"]).await;
+    assert!(!strings(&tables, 2).contains(&"daily".to_string()));
+    let all = list(&[]).await;
+    assert_eq!(all.num_rows(), tables.num_rows() + 1);
+
+    // A caller with a store of its own plans without the engine's views, so sees none.
+    let scoped = metadata.with_store(create_test_store());
+    let (_, batches) = scoped
+      .get_tables(&None, &None, &None, &[], false)
+      .await
+      .unwrap();
+    assert_eq!(batches[0].num_rows(), 0);
+  }
+
   #[test]
   fn test_get_table_types() {
     let engine = create_test_engine();
     let (schema, batches) = engine.get_table_types().unwrap();
     assert_eq!(schema.fields().len(), 1);
     assert_eq!(schema.field(0).name(), "table_type");
-    assert_eq!(batches.len(), 1);
-    assert!(batches[0].num_rows() > 0);
+    assert_eq!(strings(&batches[0], 0), ["TABLE", "VIEW"]);
   }
 
   #[test]

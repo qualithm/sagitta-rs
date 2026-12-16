@@ -15,7 +15,7 @@ use crate::DataPath;
 use crate::Store;
 use crate::sql::{
   SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
-  object_name_path, quote_sql_ident, read_only_sql_options, sql_error, table_error,
+  quote_sql_ident, read_only_sql_options, sql_error, table_error,
 };
 use crate::store::lock_table;
 
@@ -81,7 +81,7 @@ impl SqlEngine {
         "ON CONFLICT into a table function or query".to_string(),
       ));
     };
-    let path = object_name_path(table_name)?;
+    let path = self.named_table_path(store, table_name).await?;
     let _write = lock_table(&path).await;
     let table_qualifier = path.segments().last().cloned().unwrap_or_default();
 

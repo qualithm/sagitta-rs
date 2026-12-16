@@ -107,6 +107,29 @@ pub struct TlsConfig {
   pub tls_max_pending_handshakes: usize,
 }
 
+impl TlsConfig {
+  /// Serve the certificate at `cert_path` with the key at `key_path`, with every other setting at
+  /// its default.
+  pub fn new(cert_path: impl Into<String>, key_path: impl Into<String>) -> Self {
+    Self {
+      cert_path: cert_path.into(),
+      key_path: key_path.into(),
+      ca_path: None,
+      client_auth_optional: false,
+      cert_reload_interval_secs: default_cert_reload_interval_secs(),
+      tls_handshake_timeout_ms: default_tls_handshake_timeout_ms(),
+      tls_max_pending_handshakes: default_tls_max_pending_handshakes(),
+    }
+  }
+
+  /// Require a client certificate signed by the CA at `ca_path` (mTLS).
+  #[must_use]
+  pub fn with_client_ca(mut self, ca_path: impl Into<String>) -> Self {
+    self.ca_path = Some(ca_path.into());
+    self
+  }
+}
+
 fn default_cert_reload_interval_secs() -> u64 {
   300
 }
@@ -440,6 +463,27 @@ impl Default for Config {
 }
 
 impl Config {
+  /// Set the address to listen on, such as `0.0.0.0:50051`.
+  #[must_use]
+  pub fn with_listen_addr(mut self, listen_addr: impl Into<String>) -> Self {
+    self.listen_addr = listen_addr.into();
+    self
+  }
+
+  /// Serve over TLS.
+  #[must_use]
+  pub fn with_tls(mut self, tls: TlsConfig) -> Self {
+    self.tls = Some(tls);
+    self
+  }
+
+  /// Set the server settings.
+  #[must_use]
+  pub fn with_server(mut self, server: ServerConfig) -> Self {
+    self.server = server;
+    self
+  }
+
   /// Load configuration from file or environment.
   ///
   /// Looks for config in the following order:
