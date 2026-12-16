@@ -11,9 +11,11 @@ use crate::Store;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result as DfResult, plan_err};
-use datafusion::datasource::{TableProvider, TableType};
+use datafusion::datasource::{TableProvider, TableType, source_as_provider};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::LogicalPlan;
 use tracing::{debug, warn};
 
 use crate::provider::StoreTableProvider;
@@ -23,6 +25,28 @@ type TablePaths = HashMap<String, DataPath>;
 
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
   lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether the view `table` reads a store table at one of `paths`. A view over
+/// another view holds that one's plan, so this sees through any depth; a plan
+/// that cannot be walked counts as reading them.
+fn reads_any(table: &dyn TableProvider, paths: &[DataPath]) -> bool {
+  let Some(plan) = table.get_logical_plan() else {
+    return false;
+  };
+  let mut reads = false;
+  let walked = plan.apply_with_subqueries(|node| {
+    if let LogicalPlan::TableScan(scan) = node
+      && let Ok(source) = source_as_provider(&scan.source)
+      && let Some(stored) = source.downcast_ref::<StoreTableProvider>()
+      && paths.contains(stored.path())
+    {
+      reads = true;
+      return Ok(TreeNodeRecursion::Stop);
+    }
+    Ok(TreeNodeRecursion::Continue)
+  });
+  reads || walked.is_err()
 }
 
 /// The first of `prefixes` followed by `table` that `store` holds a dataset at.
@@ -232,6 +256,31 @@ impl StoreCatalog {
     }
     views.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     views
+  }
+
+  /// Every path in `datasets` that names a table of `schema` in this catalog, two
+  /// that name one table included.
+  pub(crate) fn paths_in_schema(
+    &self,
+    datasets: Vec<crate::Dataset>,
+    schema: &str,
+  ) -> Vec<DataPath> {
+    datasets
+      .into_iter()
+      .map(|dataset| dataset.path)
+      .filter(|path| self.schema_table(path).is_some_and(|(s, _)| s == schema))
+      .collect()
+  }
+
+  /// Forget the views registered in `schema`, and every view that reads one of
+  /// the tables at `paths`.
+  pub(crate) fn remove_views(&self, schema: &str, paths: &[DataPath]) {
+    for (name, listed) in read(&self.schemas).iter() {
+      write(&listed.dynamic_tables).retain(|_, table| {
+        table.table_type() != TableType::View
+          || (name != schema && !reads_any(table.as_ref(), paths))
+      });
+    }
   }
 
   fn store_schema(&self, name: &str, tables: TablePaths) -> StoreSchema {
