@@ -1881,6 +1881,110 @@ mod tests {
     assert!(accepts(&other).await);
   }
 
+  /// mTLS lets in clients its CA signed and goes on doing so after each refusal. A client with no
+  /// certificate is let in only when certificates are optional, and one from another CA never is.
+  #[tokio::test]
+  async fn test_mtls_refuses_a_foreign_client_and_keeps_serving() {
+    let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pki, other) = (write_pki(dir.path()), write_pki(other_dir.path()));
+    for optional in [false, true] {
+      let mut tls =
+        crate::TlsConfig::new(&pki.cert_path, &pki.key_path).with_client_ca(&pki.ca_path);
+      tls.client_auth_optional = optional;
+      let addr = serve_config(Config::default().with_tls(tls)).await;
+      let accepts = async |identity| accepts_client(addr, &pki.ca_pem, identity).await;
+
+      assert!(accepts(Some(pki.client_identity("c"))).await);
+      assert!(!accepts(Some(other.client_identity("c"))).await);
+      assert!(accepts(Some(pki.client_identity("c"))).await);
+      assert_eq!(accepts(None).await, optional);
+      assert!(accepts(Some(pki.client_identity("c"))).await);
+    }
+  }
+
+  /// A key that does not match the new certificate leaves the old one served until it is fixed.
+  #[tokio::test]
+  async fn test_a_mismatched_rewrite_is_not_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (cert_path, key_path) = (path("tls.crt"), path("tls.key"));
+    write_self_signed(&cert_path, &key_path, "first");
+    let mut tls = crate::TlsConfig::new(
+      cert_path.display().to_string(),
+      key_path.display().to_string(),
+    );
+    tls.cert_reload_interval_secs = 1;
+    let addr = serve_config(Config::default().with_tls(tls)).await;
+    let first_pem = path("first.crt");
+    std::fs::copy(&cert_path, &first_pem).unwrap();
+    let first = presented_cert(addr, &first_pem, "first").await;
+
+    // The certificate alone is replaced, so it no longer matches the key on disk.
+    write_self_signed(&path("second.crt"), &path("second.key"), "second");
+    std::fs::copy(path("second.crt"), &cert_path).unwrap();
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    assert_eq!(presented_cert(addr, &first_pem, "first").await, first);
+
+    std::fs::copy(path("second.key"), &key_path).unwrap();
+    let served = eventually(async || {
+      try_presented_cert(addr, &cert_path, "second")
+        .await
+        .ok()
+        .filter(|leaf| *leaf != first)
+    })
+    .await;
+    assert!(served.is_some(), "the fixed certificate was never served");
+  }
+
+  /// With one connection allowed, a second gets nothing while the first is open, whether the
+  /// listener holds it (plaintext) or drops it (TLS), and one is served once the first closes.
+  #[tokio::test]
+  async fn test_a_closed_connection_gives_its_slot_back() {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pki = write_pki(dir.path());
+    for tls in [false, true] {
+      let mut config = Config::default();
+      config.server.max_connections = 1;
+      if tls {
+        config = config.with_tls(crate::TlsConfig::new(&pki.cert_path, &pki.key_path));
+      }
+      let addr = serve_config(config).await;
+      let scheme = if tls { "https" } else { "http" };
+      let mut endpoint = Endpoint::from_shared(format!("{scheme}://{addr}"))
+        .unwrap()
+        .timeout(Duration::from_millis(500));
+      if tls {
+        let trust = ClientTlsConfig::new()
+          .domain_name("localhost")
+          .ca_certificate(Certificate::from_pem(&pki.ca_pem));
+        endpoint = endpoint.tls_config(trust).unwrap();
+      }
+      // A client whose health check was answered, which keeps its connection open.
+      let connect = async || {
+        let connected = tokio::time::timeout(Duration::from_secs(2), endpoint.connect()).await;
+        let channel = connected.ok()?.ok()?;
+        let mut client = arrow_flight::flight_service_client::FlightServiceClient::new(channel);
+        let action = arrow_flight::Action {
+          r#type: "healthcheck".to_string(),
+          body: bytes::Bytes::new(),
+        };
+        client.do_action(action).await.ok()?;
+        Some(client)
+      };
+
+      let first = connect().await;
+      assert!(first.is_some(), "tls {tls}: the first connection");
+      assert!(connect().await.is_none(), "tls {tls}: over the limit");
+      drop(first);
+      assert!(
+        eventually(connect).await.is_some(),
+        "tls {tls}: the slot was never given back"
+      );
+    }
+  }
+
   /// A CA plus a server identity for `localhost` and a client identity it signed.
   struct TestPki {
     ca_path: String,

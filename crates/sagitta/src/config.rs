@@ -588,10 +588,15 @@ impl Config {
   ///
   /// Returns an error naming the path if `SAGITTA_CONFIG` is set and no file exists there.
   pub fn resolve_path() -> anyhow::Result<Option<PathBuf>> {
-    Self::resolve_path_from(std::env::var_os("SAGITTA_CONFIG").map(PathBuf::from))
+    let env_path = std::env::var_os("SAGITTA_CONFIG").map(PathBuf::from);
+    Self::resolve_path_from(env_path, Path::new(""))
   }
 
-  fn resolve_path_from(env_path: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
+  /// [`Self::resolve_path`] for a process in `directory` whose `SAGITTA_CONFIG` is `env_path`.
+  fn resolve_path_from(
+    env_path: Option<PathBuf>,
+    directory: &Path,
+  ) -> anyhow::Result<Option<PathBuf>> {
     if let Some(path) = env_path {
       if !path.is_file() {
         anyhow::bail!(
@@ -602,8 +607,8 @@ impl Config {
       return Ok(Some(path));
     }
 
-    let default_path = Path::new("sagitta.toml");
-    Ok(default_path.is_file().then(|| default_path.to_path_buf()))
+    let default_path = directory.join("sagitta.toml");
+    Ok(default_path.is_file().then_some(default_path))
   }
 
   /// Load configuration from a TOML file.
@@ -929,24 +934,28 @@ handle_idle_timeout_ms = 1500
   fn test_set_config_path_must_exist() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("config.toml");
-    let error = Config::resolve_path_from(Some(missing.clone()))
+    // A `sagitta.toml` beside the process is no fallback for one that was asked for by name.
+    std::fs::write(dir.path().join("sagitta.toml"), "").unwrap();
+    let error = Config::resolve_path_from(Some(missing.clone()), dir.path())
       .unwrap_err()
       .to_string();
     assert!(error.contains(&missing.display().to_string()), "{error}");
 
     std::fs::write(&missing, "").unwrap();
     assert_eq!(
-      Config::resolve_path_from(Some(missing.clone())).unwrap(),
+      Config::resolve_path_from(Some(missing.clone()), dir.path()).unwrap(),
       Some(missing)
     );
   }
 
   #[test]
   fn test_unset_config_path_falls_back() {
-    let expected = Path::new("sagitta.toml")
-      .is_file()
-      .then(|| PathBuf::from("sagitta.toml"));
-    assert_eq!(Config::resolve_path_from(None).unwrap(), expected);
+    let dir = tempfile::tempdir().unwrap();
+    let resolve = || Config::resolve_path_from(None, dir.path()).unwrap();
+    assert_eq!(resolve(), None);
+    let path = dir.path().join("sagitta.toml");
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(resolve(), Some(path));
   }
 
   #[test]
