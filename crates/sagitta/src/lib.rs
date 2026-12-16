@@ -7,6 +7,8 @@ mod catalog;
 mod config;
 mod error;
 mod extension;
+#[cfg(test)]
+mod hook_store;
 mod interceptor;
 mod ipc_guard;
 mod memory;

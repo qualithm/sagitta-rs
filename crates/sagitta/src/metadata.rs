@@ -14,7 +14,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use tracing::{debug, info};
 
 use crate::catalog::StoreCatalog;
-use crate::sql::{SqlError, SqlResult, store_error};
+use crate::sql::{SqlError, SqlResult};
 
 /// Default catalog name for Sagitta.
 pub const DEFAULT_CATALOG: &str = "default";
@@ -472,7 +472,7 @@ impl MetadataEngine {
       // The default schema, plus schemas derived from table paths and explicitly created ones.
       let mut schema_set = std::collections::HashSet::new();
       schema_set.insert(self.default_schema.clone());
-      let datasets = self.store.list(None).await.map_err(store_error)?;
+      let datasets = self.store.list(None).await?;
       for dataset in &datasets {
         if let Some((_, schema_name, _)) = StoreCatalog::path_to_catalog_schema_table(
           &dataset.path,
@@ -482,7 +482,7 @@ impl MetadataEngine {
           schema_set.insert(schema_name);
         }
       }
-      schema_set.extend(self.store.list_schemas().await.map_err(store_error)?);
+      schema_set.extend(self.store.list_schemas().await?);
       for schema_name in &schema_set {
         builder.append(&self.catalog_name, schema_name);
       }
@@ -529,7 +529,7 @@ impl MetadataEngine {
     let catalog_matches = catalog.as_ref().is_none_or(|c| c == &self.catalog_name);
     let type_matches = table_types.is_empty() || table_types.iter().any(|t| t == table_type);
     if catalog_matches && type_matches {
-      let datasets = self.store.list(None).await.map_err(store_error)?;
+      let datasets = self.store.list(None).await?;
       for dataset in &datasets {
         let Some((cat, schema, table)) = StoreCatalog::path_to_catalog_schema_table(
           &dataset.path,
