@@ -2,6 +2,8 @@
 //!
 //! Rust framework for building analytical data services on Arrow Flight and DataFusion.
 
+#![warn(missing_docs)]
+
 mod auth;
 mod catalog;
 mod config;
