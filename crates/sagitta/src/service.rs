@@ -28,6 +28,7 @@ use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, trace, warn};
 
+use crate::config::IpcCompression;
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
@@ -264,6 +265,7 @@ pub struct SagittaService {
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
   demo_rpcs: bool,
   canonical_types: bool,
+  ipc_compression: IpcCompression,
   ipc_limits: IpcLimits,
   anonymous_handshake: bool,
   auth_permits: Arc<tokio::sync::Semaphore>,
@@ -442,6 +444,7 @@ impl SagittaServiceBuilder {
       exchange_handlers: self.exchange_handlers,
       demo_rpcs: false,
       canonical_types: true,
+      ipc_compression: IpcCompression::None,
       ipc_limits: IpcLimits::default(),
       anonymous_handshake: false,
       auth_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -523,6 +526,35 @@ impl SagittaService {
   pub fn with_canonical_types(mut self, enabled: bool) -> Self {
     self.canonical_types = enabled;
     self
+  }
+
+  /// How DoGet compresses the column buffers of each record batch. Off by default. Returns `self`
+  /// for chaining.
+  #[must_use]
+  pub fn with_ipc_compression(mut self, compression: IpcCompression) -> Self {
+    self.ipc_compression = compression;
+    self
+  }
+
+  /// The encoder every DoGet result goes through, for batches of `schema`.
+  #[allow(clippy::result_large_err)]
+  fn result_encoder(
+    &self,
+    schema: arrow_schema::SchemaRef,
+  ) -> Result<FlightDataEncoderBuilder, Status> {
+    let codec = match self.ipc_compression {
+      IpcCompression::None => None,
+      IpcCompression::Lz4 => Some(arrow_ipc::CompressionType::LZ4_FRAME),
+      IpcCompression::Zstd => Some(arrow_ipc::CompressionType::ZSTD),
+    };
+    let options = IpcWriteOptions::default()
+      .try_with_compression(codec)
+      .map_err(crate::error::internal_status)?;
+    Ok(
+      FlightDataEncoderBuilder::new()
+        .with_options(options)
+        .with_schema(schema),
+    )
   }
 
   /// `schema` as `DoGet` streams it, which is how every call advertises it.
@@ -1615,8 +1647,8 @@ impl SagittaService {
       });
       std::future::ready(conformed)
     });
-    let flight_stream = FlightDataEncoderBuilder::new()
-      .with_schema(schema)
+    let flight_stream = self
+      .result_encoder(schema)?
       .build(stream)
       .map_err(status_from_flight_error);
 
@@ -9021,6 +9053,40 @@ mod tests {
       .into_inner();
     let info = flight_info(&service, dataset(), &token).await;
     assert_eq!(ipc_schema(&schema.schema), ipc_schema(&info.schema));
+  }
+
+  #[tokio::test]
+  async fn test_ipc_compression_shrinks_do_get_and_loses_nothing() {
+    let store = Arc::new(crate::MemoryStore::new());
+    let ids = Arc::new(arrow_array::Int64Array::from(vec![7; 4096]));
+    let batch = arrow_array::RecordBatch::try_from_iter([("id", ids as _)]).unwrap();
+    let path = DataPath::from(vec!["t"]);
+    let batches = vec![batch.clone()];
+    crate::Store::put(store.as_ref(), path, batch.schema(), batches)
+      .await
+      .unwrap();
+    let (mut service, _, token) = service_with_auth(store).await;
+    let mut plain = 0;
+    for compression in [
+      IpcCompression::None,
+      IpcCompression::Lz4,
+      IpcCompression::Zstd,
+    ] {
+      service = service.with_ipc_compression(compression);
+      let stream = service.do_get(token_request(path_ticket(&["t"]), &token));
+      let stream = stream.await.unwrap().into_inner();
+      let messages: Vec<FlightData> = stream.try_collect().await.unwrap();
+      let bytes: usize = messages.iter().map(|m| m.data_body.len()).sum();
+      if compression == IpcCompression::None {
+        plain = bytes;
+      } else {
+        assert!(bytes * 4 < plain, "{compression:?}: {bytes} of {plain}");
+      }
+      let (_, read) = do_get_decoded(&service, path_ticket(&["t"]), &token)
+        .await
+        .unwrap();
+      assert_eq!(read, std::slice::from_ref(&batch), "{compression:?}");
+    }
   }
 
   #[tokio::test]

@@ -35,7 +35,8 @@ pub use auth::{
   client_cert_common_name,
 };
 pub use config::{
-  Config, LoggingConfig, ServerConfig, SessionConfig, TlsConfig, UserAccess, UserConfig,
+  Config, GrpcCompression, IpcCompression, LoggingConfig, ServerConfig, SessionConfig, TlsConfig,
+  UserAccess, UserConfig,
 };
 pub use error::{Error, Result};
 pub use extension::{SessionExtension, SharedSessionExtension};

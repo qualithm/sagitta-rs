@@ -272,6 +272,66 @@ pub struct ServerConfig {
   /// call (0 for no limit).
   #[serde(default)]
   pub max_encoding_message_size_bytes: u64,
+
+  /// Whether HTTP/2 flow-control windows grow to fit each connection, so a fast link far away is
+  /// not held to 64 KiB a round trip. While on, it overrides the two window sizes below. Defaults
+  /// to `true`.
+  #[serde(default = "default_http2_adaptive_window")]
+  pub http2_adaptive_window: bool,
+
+  /// The HTTP/2 flow-control window of each stream, in bytes, with
+  /// [`ServerConfig::http2_adaptive_window`] off (0 for the protocol's 65,535).
+  #[serde(default)]
+  pub http2_stream_window_bytes: u32,
+
+  /// The HTTP/2 flow-control window of each connection, in bytes, with
+  /// [`ServerConfig::http2_adaptive_window`] off (0 for the protocol's 65,535).
+  #[serde(default)]
+  pub http2_connection_window_bytes: u32,
+
+  /// Seconds a call has to return its response before it fails with `CANCELLED` (0 for no limit).
+  /// A result stream may go on for longer; a DoPut has this long for its whole upload. A write
+  /// already started still finishes.
+  #[serde(default)]
+  pub request_timeout_secs: u64,
+
+  /// How the server compresses gRPC messages to a client that accepts it. Requests compressed with
+  /// gzip or zstd are always accepted, within the decoding limit. Defaults to `none`.
+  #[serde(default)]
+  pub grpc_compression: GrpcCompression,
+
+  /// How DoGet compresses the column buffers of each record batch, which every Arrow client must
+  /// then be able to decompress. Defaults to `none`.
+  #[serde(default)]
+  pub ipc_compression: IpcCompression,
+}
+
+/// How the server compresses gRPC messages.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum GrpcCompression {
+  /// Not at all.
+  #[default]
+  None,
+  /// With gzip.
+  Gzip,
+  /// With zstd.
+  Zstd,
+}
+
+/// How DoGet compresses the buffers of each record batch.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum IpcCompression {
+  /// Not at all.
+  #[default]
+  None,
+  /// With LZ4, the cheaper to produce.
+  Lz4,
+  /// With zstd, the smaller.
+  Zstd,
 }
 
 impl Default for ServerConfig {
@@ -294,6 +354,12 @@ impl Default for ServerConfig {
       http2_max_local_error_reset_streams: default_http2_max_local_error_reset_streams(),
       max_decoding_message_size_bytes: default_max_decoding_message_size_bytes(),
       max_encoding_message_size_bytes: 0,
+      http2_adaptive_window: default_http2_adaptive_window(),
+      http2_stream_window_bytes: 0,
+      http2_connection_window_bytes: 0,
+      request_timeout_secs: 0,
+      grpc_compression: GrpcCompression::None,
+      ipc_compression: IpcCompression::None,
     }
   }
 }
@@ -307,6 +373,10 @@ impl ServerConfig {
       max_decoded_stream_bytes: self.max_decoded_stream_bytes,
     }
   }
+}
+
+fn default_http2_adaptive_window() -> bool {
+  true
 }
 
 fn default_canonical_types() -> bool {
@@ -733,6 +803,12 @@ handle_idle_timeout_ms = 1500
       4 * 1024 * 1024
     );
     assert_eq!(config.server.max_encoding_message_size_bytes, 0);
+    assert!(config.server.http2_adaptive_window);
+    assert_eq!(config.server.http2_stream_window_bytes, 0);
+    assert_eq!(config.server.http2_connection_window_bytes, 0);
+    assert_eq!(config.server.request_timeout_secs, 0);
+    assert_eq!(config.server.grpc_compression, GrpcCompression::None);
+    assert_eq!(config.server.ipc_compression, IpcCompression::None);
     assert!(config.server.canonical_types);
     assert_eq!(config.server.max_connection_age_secs, 300);
     assert_eq!(config.server.ipc_limits(), IpcLimits::default());
@@ -880,6 +956,30 @@ handle_idle_timeout_ms = 1500
     let path = path.to_str().unwrap();
     let error = format!("{:#}", Config::from_file(path).unwrap_err());
     assert!(error.contains(path), "{error}");
+  }
+
+  #[test]
+  fn test_transport_settings_parse() {
+    let config = Config::parse_toml(
+      r#"
+        [server]
+        http2_adaptive_window = false
+        http2_stream_window_bytes = 1048576
+        http2_connection_window_bytes = 4194304
+        request_timeout_secs = 60
+        grpc_compression = "gzip"
+        ipc_compression = "lz4"
+      "#,
+    )
+    .unwrap();
+    let server = config.server;
+    assert!(!server.http2_adaptive_window);
+    assert_eq!(server.http2_stream_window_bytes, 1_048_576);
+    assert_eq!(server.http2_connection_window_bytes, 4_194_304);
+    assert_eq!(server.request_timeout_secs, 60);
+    assert_eq!(server.grpc_compression, GrpcCompression::Gzip);
+    assert_eq!(server.ipc_compression, IpcCompression::Lz4);
+    assert!(Config::parse_toml("[server]\nipc_compression = \"snappy\"\n").is_err());
   }
 
   #[test]

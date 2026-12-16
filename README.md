@@ -125,6 +125,12 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `http2_max_local_error_reset_streams`   | `1024`          | Most streams the server resets for errors before closing the connection (0 = 1)    |
 | `[server]`   | `max_decoding_message_size_bytes`       | `4194304`       | Largest gRPC message accepted; an over-limit data message fails `RESOURCE_EXHAUSTED` |
 | `[server]`   | `max_encoding_message_size_bytes`       | `0`             | Largest gRPC message sent (0 = no limit)                                           |
+| `[server]`   | `http2_adaptive_window`                 | `true`          | Grow HTTP/2 windows to fit each connection; overrides the two sizes below          |
+| `[server]`   | `http2_stream_window_bytes`             | `0`             | HTTP/2 window per stream (0 = 65535)                                               |
+| `[server]`   | `http2_connection_window_bytes`         | `0`             | HTTP/2 window per connection (0 = 65535)                                           |
+| `[server]`   | `request_timeout_secs`                  | `0`             | Seconds a call has to return its response (0 = no limit)                           |
+| `[server]`   | `grpc_compression`                      | `none`          | Compress gRPC messages: `none`, `gzip` or `zstd`                                   |
+| `[server]`   | `ipc_compression`                       | `none`          | Compress record batches in `DoGet`: `none`, `lz4` or `zstd`                        |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement may sit unused (0 = never expire)                |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
