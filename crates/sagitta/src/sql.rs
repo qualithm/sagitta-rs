@@ -19,7 +19,7 @@ use arrow_flight::sql::{
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use bytes::Bytes;
-use datafusion::catalog::MemoryCatalogProviderList;
+use datafusion::catalog::{CatalogProvider, MemoryCatalogProviderList};
 use datafusion::common::{ScalarValue, SchemaReference, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::source_as_provider;
@@ -652,6 +652,8 @@ struct PreparedStatement {
   bindings: Bindings,
   /// Principal that created the statement; only it can use the handle.
   owner: Option<String>,
+  /// The creating caller's [`InterceptContext::default_schema`].
+  default_schema: Option<String>,
   /// Interceptor results held at `GetFlightInfo` for `DoGet`, by the handle
   /// (statement or binding) they were produced for.
   held: HashMap<Bytes, Bytes>,
@@ -871,6 +873,20 @@ fn generate_handle(prefix: &str) -> Bytes {
   Bytes::from(format!("{prefix}{:032x}", rand::random::<u128>()))
 }
 
+/// The store a statement reads and writes through, and the schema its unqualified names are in.
+struct CallerStore {
+  store: Arc<dyn Store>,
+  default_schema: String,
+}
+
+impl std::ops::Deref for CallerStore {
+  type Target = Arc<dyn Store>;
+
+  fn deref(&self) -> &Self::Target {
+    &self.store
+  }
+}
+
 /// SQL query engine backed by DataFusion.
 ///
 /// Manages query execution and prepared statements against tables registered
@@ -1051,25 +1067,69 @@ impl SqlEngine {
     self.ctx.clone()
   }
 
+  /// The catalog the engine's tables are in.
+  pub(crate) fn catalog_name(&self) -> &str {
+    &self.catalog_name
+  }
+
+  /// Whether the caller in `ctx` has a schema named `schema`, listed from its store now.
+  ///
+  /// # Errors
+  ///
+  /// Returns the store's error when it refuses to list its tables or schemas.
+  pub(crate) async fn has_schema(&self, ctx: &InterceptContext, schema: &str) -> SqlResult<bool> {
+    let store = store_for_caller(&self.store, ctx).await?;
+    let catalog = StoreCatalog::try_new(store, &self.catalog_name, &self.default_schema).await?;
+    Ok(catalog.schema_names().iter().any(|name| name == schema))
+  }
+
+  /// The store the caller in `ctx` runs a statement through ([`Store::for_caller`]).
+  async fn caller_store(&self, ctx: &InterceptContext) -> SqlResult<CallerStore> {
+    let default_schema = ctx.default_schema.as_ref().unwrap_or(&self.default_schema);
+    Ok(CallerStore {
+      store: store_for_caller(&self.store, ctx).await?,
+      default_schema: default_schema.clone(),
+    })
+  }
+
   /// The context a statement plans and runs on: the engine's own when `store` is the engine's
   /// store, else one whose catalog (and so `information_schema`) reads only through `store`, so
   /// every table the statement names is read as the caller. Views registered on the engine's
-  /// context are not carried over: they were planned over the engine's store.
+  /// context are not carried over: they were planned over the engine's store. Either way an
+  /// unqualified name is in `store`'s default schema.
   ///
   /// # Errors
   ///
   /// Returns the store's error when `store` refuses to list its tables or schemas.
-  async fn statement_context(&self, store: &Arc<dyn Store>) -> SqlResult<SessionContext> {
+  async fn statement_context(&self, store: &CallerStore) -> SqlResult<SessionContext> {
     let shared = self.ctx.clone();
-    if std::ptr::addr_eq(Arc::as_ptr(store), Arc::as_ptr(&self.store)) {
-      return Ok(shared);
+    let mut state = shared.state();
+    let own_schema = store.default_schema == self.default_schema;
+    if !own_schema {
+      // Changed on this copy of the state; the catalogs stay the ones the engine's context has.
+      let options = state.config_mut().options_mut();
+      options
+        .catalog
+        .default_schema
+        .clone_from(&store.default_schema);
     }
-    let state = SessionStateBuilder::new_from_existing(shared.state())
+    if std::ptr::addr_eq(Arc::as_ptr(&store.store), Arc::as_ptr(&self.store)) {
+      return Ok(if own_schema {
+        shared
+      } else {
+        SessionContext::new_with_state(state)
+      });
+    }
+    let state = SessionStateBuilder::new_from_existing(state)
       .with_catalog_list(Arc::new(MemoryCatalogProviderList::new()))
       .build();
     let ctx = SessionContext::new_with_state(state);
-    let catalog =
-      StoreCatalog::try_new(store.clone(), &self.catalog_name, &self.default_schema).await?;
+    let catalog = StoreCatalog::try_new(
+      store.store.clone(),
+      &self.catalog_name,
+      &self.default_schema,
+    )
+    .await?;
     ctx.register_catalog(&self.catalog_name, Arc::new(catalog));
     Ok(ctx)
   }
@@ -1078,7 +1138,7 @@ impl SqlEngine {
   /// ([`Store::for_caller`]), with [`read_only_sql_options`], so it can only read: DDL, DML and
   /// session statements are refused.
   async fn plan_client_query(&self, ctx: &InterceptContext, query: &str) -> SqlResult<DataFrame> {
-    let store = store_for_caller(&self.store, ctx).await?;
+    let store = self.caller_store(ctx).await?;
     let session = self.statement_context(&store).await?;
     match session
       .sql_with_options(query, read_only_sql_options())
@@ -1239,6 +1299,9 @@ impl SqlEngine {
     ticket: &TicketStatementQuery,
     ctx: &InterceptContext,
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
+    let ctx = &self
+      .statements
+      .issued_context(&ticket.statement_handle, ctx);
     let (query, held) = self
       .statements
       .get(&ticket.statement_handle, ctx)
@@ -1349,7 +1412,7 @@ impl SqlEngine {
     }
 
     // The statement reads and writes through the caller's store.
-    let store = store_for_caller(&self.store, ctx).await?;
+    let store = self.caller_store(ctx).await?;
     let (path, record_count) = self.parse_and_execute_update_async(&store, query).await?;
     self.release_held(ctx);
 
@@ -1371,7 +1434,7 @@ impl SqlEngine {
   /// then executes the DML operation.
   async fn parse_and_execute_update_async(
     &self,
-    store: &Arc<dyn Store>,
+    store: &CallerStore,
     query: &str,
   ) -> SqlResult<(DataPath, i64)> {
     self.execute_update(store, query, &[]).await
@@ -1387,7 +1450,7 @@ impl SqlEngine {
   /// CONFLICT), and [`SqlError::InvalidCommand`] when they do not bind.
   async fn execute_update(
     &self,
-    store: &Arc<dyn Store>,
+    store: &CallerStore,
     query: &str,
     params: &[ScalarValue],
   ) -> SqlResult<(DataPath, i64)> {
@@ -1665,7 +1728,7 @@ impl SqlEngine {
   /// Execute a DDL statement (CREATE TABLE, DROP TABLE, etc.).
   async fn execute_ddl(
     &self,
-    store: &Arc<dyn Store>,
+    store: &CallerStore,
     ddl: &DdlStatement,
   ) -> SqlResult<(DataPath, i64)> {
     match ddl {
@@ -1674,7 +1737,7 @@ impl SqlEngine {
         let _write = lock_table(&path).await;
 
         // A view keeps its name until it is dropped.
-        let is_view = self.is_view(&create.name);
+        let is_view = self.is_view(store, &create.name);
         if is_view && create.or_replace {
           return Err(SqlError::InvalidCommand(format!(
             "'{}' is a view",
@@ -1768,6 +1831,7 @@ impl SqlEngine {
         ..
       }) => {
         let view_name = name.to_string();
+        let name = &self.full_name(store, name);
 
         // Register the view with DataFusion
         let ctx = self.ctx.clone();
@@ -1777,7 +1841,7 @@ impl SqlEngine {
           if !*or_replace {
             return Err(SqlError::TableAlreadyExists(view_name.clone()));
           }
-          if !self.is_view(name) {
+          if !self.is_view(store, name) {
             return Err(SqlError::InvalidCommand(format!(
               "'{view_name}' is not a view"
             )));
@@ -1803,9 +1867,10 @@ impl SqlEngine {
         name, if_exists, ..
       }) => {
         let view_name = name.to_string();
+        let name = &self.full_name(store, name);
         let ctx = self.ctx.clone();
 
-        if !self.is_view(name) {
+        if !self.is_view(store, name) {
           if ctx.table_provider(name.clone()).await.is_ok() {
             return Err(SqlError::InvalidCommand(format!(
               "'{view_name}' is not a view"
@@ -1927,11 +1992,19 @@ impl SqlEngine {
     }
   }
 
+  /// `name` with the catalog and schema `store`'s caller leaves out of it.
+  fn full_name(&self, store: &CallerStore, name: &TableReference) -> TableReference {
+    let name = name.clone();
+    name
+      .resolve(&self.catalog_name, &store.default_schema)
+      .into()
+  }
+
   /// Whether `name` is a view registered on the engine's context.
-  fn is_view(&self, name: &TableReference) -> bool {
+  fn is_view(&self, store: &CallerStore, name: &TableReference) -> bool {
     let name = name
       .clone()
-      .resolve(&self.catalog_name, &self.default_schema);
+      .resolve(&self.catalog_name, &store.default_schema);
     *name.catalog == *self.catalog_name && self.catalog.is_view(&name.schema, &name.table)
   }
 
@@ -1944,10 +2017,10 @@ impl SqlEngine {
   ///
   /// Returns [`SqlError::InvalidCommand`] for another catalog, or a name no path
   /// can hold.
-  async fn table_path(&self, store: &Arc<dyn Store>, name: &TableReference) -> SqlResult<DataPath> {
+  async fn table_path(&self, store: &CallerStore, name: &TableReference) -> SqlResult<DataPath> {
     let name = name
       .clone()
-      .resolve(&self.catalog_name, &self.default_schema);
+      .resolve(&self.catalog_name, &store.default_schema);
     if *name.catalog != *self.catalog_name {
       return Err(SqlError::InvalidCommand(format!(
         "catalog '{}' does not exist",
@@ -1961,7 +2034,7 @@ impl SqlEngine {
     };
     let new = checked_path(new)?;
     let found = StoreCatalog::find_table(
-      store.as_ref(),
+      store.store.as_ref(),
       &self.catalog_name,
       &self.default_schema,
       &name.schema,
@@ -1972,11 +2045,7 @@ impl SqlEngine {
   }
 
   /// As [`Self::table_path`], for a name in a parsed statement.
-  async fn named_table_path(
-    &self,
-    store: &Arc<dyn Store>,
-    name: &ObjectName,
-  ) -> SqlResult<DataPath> {
+  async fn named_table_path(&self, store: &CallerStore, name: &ObjectName) -> SqlResult<DataPath> {
     let path = object_name_path(name)?;
     let name = match path.segments() {
       [table] => TableReference::bare(table.clone()),
@@ -2147,6 +2216,21 @@ impl SqlEngine {
     f(stmt)
   }
 
+  /// `ctx` with the default schema the caller's prepared statement `handle` was created under, so
+  /// it names the same tables whatever session runs it.
+  fn prepared_context(
+    &self,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<InterceptContext> {
+    let default_schema =
+      self.with_prepared_statement(handle, ctx, |stmt| Ok(stmt.default_schema.clone()))?;
+    Ok(InterceptContext {
+      default_schema,
+      ..ctx.clone()
+    })
+  }
+
   /// Check that the caller holds the live prepared statement `handle`.
   pub(crate) fn check_prepared_statement(
     &self,
@@ -2215,7 +2299,7 @@ impl SqlEngine {
     // Validate the query and determine schema. A registered interceptor sees
     // the query first, as the creating caller, and may refuse or claim it.
     let (dataset_schema, parameter_schema) = if let Some(update) = &update {
-      let store = store_for_caller(&self.store, ctx).await?;
+      let store = self.caller_store(ctx).await?;
       // A write to a table needs the table, in the caller's store.
       if let Some(name) = written_table(update)? {
         let path = self.named_table_path(&store, &name).await?;
@@ -2262,6 +2346,7 @@ impl SqlEngine {
       parameter_count,
       bindings: Bindings::default(),
       owner: ctx.principal.clone(),
+      default_schema: ctx.default_schema.clone(),
       held: HashMap::new(),
       advertised: HashMap::new(),
       last_used: now,
@@ -2463,6 +2548,7 @@ impl SqlEngine {
     let handle = cmd.prepared_statement_handle.clone();
     debug!(handle = %String::from_utf8_lossy(&handle), "prepared_statement_query_started");
 
+    let ctx = &self.prepared_context(&handle, ctx)?;
     let prepared = self.prepared_query(&handle, ctx, false)?;
 
     // A registered interceptor sees the query as the redeeming caller. A
@@ -2586,6 +2672,7 @@ impl SqlEngine {
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_stream_requested");
 
+    let ctx = &self.prepared_context(handle, ctx)?;
     let mut prepared = self.prepared_query(handle, ctx, true)?;
     let advertised = prepared.advertised.take();
 
@@ -2683,6 +2770,7 @@ impl SqlEngine {
     let handle = &cmd.prepared_statement_handle;
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_update_started");
 
+    let ctx = &self.prepared_context(handle, ctx)?;
     let (query, parameter_count, binding) = self.with_prepared_statement(handle, ctx, |stmt| {
       if stmt.is_query {
         return Err(SqlError::InvalidCommand(
@@ -2709,7 +2797,7 @@ impl SqlEngine {
       return Err(params::parameter_count_error(parameter_count, row.len()));
     }
 
-    let mut caller_store: Option<Arc<dyn Store>> = None;
+    let mut caller_store: Option<CallerStore> = None;
     let mut record_count = 0;
     for row in &rows {
       // Give a registered interceptor first refusal on each row, as the
@@ -2724,7 +2812,7 @@ impl SqlEngine {
         continue;
       }
       if caller_store.is_none() {
-        caller_store = Some(store_for_caller(&self.store, ctx).await?);
+        caller_store = Some(self.caller_store(ctx).await?);
       }
       let Some(store) = &caller_store else {
         unreachable!("the caller's store was just resolved");
@@ -3511,6 +3599,7 @@ mod tests {
     let ctx = InterceptContext {
       principal: Some("alice".to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     let result = engine
       .execute_statement_update_with_context(&cmd, &ctx)
@@ -3945,6 +4034,7 @@ mod tests {
     InterceptContext {
       principal: Some(name.to_string()),
       read_only: false,
+      ..InterceptContext::default()
     }
   }
 
@@ -4415,6 +4505,7 @@ mod tests {
     let alice = InterceptContext {
       principal: Some("alice".to_string()),
       read_only: true,
+      ..InterceptContext::default()
     };
 
     let query = prepare_as(&engine, SELECT_TABLE, &alice).await.unwrap();
