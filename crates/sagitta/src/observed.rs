@@ -55,6 +55,28 @@ fn request_id(headers: &http::HeaderMap) -> Arc<str> {
     .map_or_else(generate_request_id, Arc::from)
 }
 
+/// The trace id of the caller's W3C `traceparent` header, or `None` without a well-formed one.
+fn trace_id(headers: &http::HeaderMap) -> Option<Arc<str>> {
+  let hex = |part: &str, len: usize| {
+    let digit = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    part.len() == len && part.bytes().all(digit)
+  };
+  let id = |part: &str, len: usize| hex(part, len) && part.bytes().any(|b| b != b'0');
+  let header = headers.get("traceparent")?.to_str().ok()?;
+  let mut parts = header.split('-');
+  let (version, trace, parent, flags) =
+    (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+  // A later version may add parts; this one has none.
+  let complete = version != "00" || parts.next().is_none();
+  let valid = hex(version, 2)
+    && version != "ff"
+    && id(trace, 32)
+    && id(parent, 16)
+    && hex(flags, 2)
+    && complete;
+  valid.then(|| Arc::from(trace))
+}
+
 /// A service whose every call is counted, timed and logged by how it ended.
 #[derive(Clone)]
 pub(crate) struct Observed<S> {
@@ -87,7 +109,8 @@ where
   fn call(&mut self, request: http::Request<Body>) -> Self::Future {
     let peer = crate::server::connection_key(&request).map(|(_, remote)| remote);
     let method = flight_method(request.uri().path());
-    let mut rpc = Rpc::start(method, request_id(request.headers()), peer);
+    let headers = request.headers();
+    let mut rpc = Rpc::start(method, request_id(headers), trace_id(headers), peer);
     let id = rpc.request_id.clone();
     let response = REQUEST_ID
       .scope(id, self.inner.call(request))
@@ -111,17 +134,24 @@ where
 struct Rpc {
   method: &'static str,
   request_id: Arc<str>,
+  trace_id: Option<Arc<str>>,
   span: Span,
   start: Instant,
   finished: bool,
 }
 
 impl Rpc {
-  fn start(method: &'static str, request_id: Arc<str>, peer: Option<SocketAddr>) -> Self {
+  fn start(
+    method: &'static str,
+    request_id: Arc<str>,
+    trace_id: Option<Arc<str>>,
+    peer: Option<SocketAddr>,
+  ) -> Self {
     let span = info_span!(
       "flight_rpc",
       method,
       request_id = %request_id,
+      trace_id = trace_id.as_deref(),
       peer_addr = field::Empty,
       user = field::Empty
     );
@@ -131,6 +161,7 @@ impl Rpc {
     Self {
       method,
       request_id,
+      trace_id,
       span,
       start: Instant::now(),
       finished: false,
@@ -145,6 +176,7 @@ impl Rpc {
     let (code, duration_ms) = (code_name(status.code()), elapsed.as_millis());
     record_rpc(self.method, elapsed, code);
     let (method, request_id) = (self.method, &*self.request_id);
+    let trace_id = self.trace_id.as_deref();
     let _span = self.span.enter();
     match status.code() {
       // These are the server's own words about a fault of its own.
@@ -154,13 +186,20 @@ impl Rpc {
           code,
           duration_ms,
           request_id,
+          trace_id,
           error = status.message(),
           "rpc_failed"
         );
       }
-      Code::Ok => debug!(method, code, duration_ms, request_id, "rpc_completed"),
+      Code::Ok => debug!(
+        method,
+        code, duration_ms, request_id, trace_id, "rpc_completed"
+      ),
       // A refusal's message may quote the caller's statement, so only the code is logged.
-      _ => debug!(method, code, duration_ms, request_id, "rpc_refused"),
+      _ => debug!(
+        method,
+        code, duration_ms, request_id, trace_id, "rpc_refused"
+      ),
     }
   }
 }
