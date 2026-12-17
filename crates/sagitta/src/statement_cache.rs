@@ -126,6 +126,8 @@ struct Held {
 /// A statement issued at `GetFlightInfo`.
 struct Entry {
   owner: Option<String>,
+  /// The caller's [`InterceptContext::default_schema`] when it was issued.
+  default_schema: Option<String>,
   query: String,
   /// Whether an interceptor answered it, so `DoGet` needs its result.
   intercepted: bool,
@@ -437,6 +439,7 @@ impl StatementCache {
       id,
       Entry {
         owner,
+        default_schema: ctx.default_schema.clone(),
         query: query.to_string(),
         intercepted,
         advertised: None,
@@ -463,6 +466,17 @@ impl StatementCache {
     let state = lock(&self.state);
     let entry = state.entries.get(&handle_id(handle)?)?;
     entry.advertised.clone()
+  }
+
+  /// `ctx` with the default schema the statement `handle` names was issued under, so it reads the
+  /// tables it was planned over whatever session redeems it.
+  pub(crate) fn issued_context(&self, handle: &[u8], ctx: &InterceptContext) -> InterceptContext {
+    let mut ctx = ctx.clone();
+    let state = lock(&self.state);
+    if let Some(entry) = handle_id(handle).and_then(|id| state.entries.get(&id)) {
+      ctx.default_schema.clone_from(&entry.default_schema);
+    }
+    ctx
   }
 
   /// Release every result held for `owner`, after a write of its own: what was
@@ -587,6 +601,7 @@ mod tests {
     InterceptContext {
       principal: Some(name.to_string()),
       read_only: false,
+      ..InterceptContext::default()
     }
   }
 
