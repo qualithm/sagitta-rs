@@ -318,7 +318,9 @@ jobs:
       # release build is, so a Cargo.lock its manifests have outgrown fails the
       # PR, not the release (qualithm/pm#5484).
       # clippy type-checks every target, so a separate `cargo check` repeats it.
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # --keep-going lints the crates that don't depend on one that failed, so
+      # a run names more than its first error.
+      - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       # Coverage runs the unit and integration tests under llvm-cov, which skips
       # doctests on stable, so only those run here (qualithm/pm#3014). A
       # workspace with no library crate has no doctests.
@@ -367,10 +369,11 @@ jobs:
         with:
           tool: cargo-llvm-cov
       # A binary's main.rs only wires the tested library into a process, as Go's
-      # main.go does, so the gate measures the library.
+      # main.go does, so the gate measures the library. --no-fail-fast runs every
+      # test binary, so one failure doesn't hide those after it.
       - run:
-          cargo llvm-cov --workspace --locked --ignore-filename-regex '(^|/)src/main\.rs$' --lcov
-          --output-path lcov.info
+          cargo llvm-cov --workspace --locked --no-fail-fast --ignore-filename-regex
+          '(^|/)src/main\.rs$' --lcov --output-path lcov.info
       # A unit test runs nearly every line of itself, so inline test modules
       # lift the ratio and hide untested code (qualithm/pm#5479). This drops
       # every `#[cfg(test)]` item, and every file one declares, from the report
