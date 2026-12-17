@@ -3134,6 +3134,10 @@ mod tests {
       .unwrap();
     metrics::with_local_recorder(&recorder, || {
       tracing::subscriber::with_default(subscriber, || {
+        // With one subscriber alive, tracing asks only the thread that first reaches a span or
+        // event whether to record it, for every thread. That may be another test's thread, which
+        // has none and turns it off here too. With two alive it asks them all.
+        let _second = tracing::dispatcher::Dispatch::new(tracing_subscriber::registry());
         runtime.block_on(async {
           let users = InMemoryUserStore::new();
           let admin = users.create_token(&User::new("admin", AccessLevel::FullAccess));
@@ -3173,6 +3177,19 @@ mod tests {
       .collect();
     let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     Recorded { metrics, log }
+  }
+
+  /// Another test's thread reaching an event first does not hide it from [`observe`].
+  #[test]
+  fn test_observe_sees_an_event_another_thread_reached_first() {
+    fn reach() {
+      tracing::info!("reached");
+    }
+    let observed = observe(Arc::new(MemoryStore::new()), async |_| {
+      std::thread::spawn(reach).join().unwrap();
+      reach();
+    });
+    assert_eq!(observed.events("reached").len(), 1, "{}", observed.log);
   }
 
   /// Every Flight RPC is counted and timed under its own name, refused before its handler or not.
@@ -3469,7 +3486,9 @@ mod tests {
     let field = format!("\"trace_id\":\"{TRACE}\"");
     for (index, event) in events.iter().enumerate() {
       if index < good_count {
-        let (fields, span) = event.split_once("\"span\":").unwrap();
+        let (fields, span) = event
+          .split_once("\"span\":")
+          .unwrap_or_else(|| panic!("no span: {event}"));
         assert!(fields.contains(&field) && span.contains(&field), "{event}");
       } else {
         assert!(!event.contains("trace_id"), "{event}");
