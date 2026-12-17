@@ -51,7 +51,7 @@ use prost::Message;
 use tracing::{debug, info, warn};
 
 use crate::catalog::StoreCatalog;
-use crate::error::{ERROR_DOMAIN, ErrorReason};
+use crate::error::{ERROR_DOMAIN, ErrorReason, limit_error};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
@@ -116,7 +116,8 @@ pub enum SqlError {
   #[error("query execution error: {0}")]
   QueryExecution(String),
 
-  /// A per-principal limit on open prepared statements was reached.
+  /// The statement needs more of something than it may have. sagitta's own limits are
+  /// [`Store`](Self::Store) errors whose reason names the limit.
   #[error("resource exhausted: {0}")]
   ResourceExhausted(String),
 
@@ -217,7 +218,7 @@ fn sql_error(e: DataFusionError) -> SqlError {
     return carried;
   }
   match e.find_root() {
-    DataFusionError::ResourcesExhausted(msg) => SqlError::ResourceExhausted(msg.clone()),
+    DataFusionError::ResourcesExhausted(msg) => limit_error("QUERY_MEMORY_LIMIT", msg).into(),
     DataFusionError::Plan(_) | DataFusionError::SQL(..) | DataFusionError::SchemaError(..) => {
       SqlError::SyntaxError(e.to_string())
     }
@@ -558,9 +559,9 @@ impl Admitted {
     };
     let done = tokio::time::timeout_at(deadline, work).await;
     done.map_err(|_| {
-      SqlError::Store(crate::Error::DeadlineExceeded(
-        "the query ran past the server's time limit".to_string(),
-      ))
+      let message = "the query ran past the server's time limit".to_string();
+      let reason = ErrorReason::new("QUERY_TIMEOUT", ERROR_DOMAIN);
+      SqlError::Store(crate::Error::DeadlineExceeded(message).with_reason(reason))
     })
   }
 }
@@ -2258,8 +2259,8 @@ impl SqlEngine {
   ///
   /// # Errors
   ///
-  /// Returns [`SqlError::ResourceExhausted`] when the caller already holds the
-  /// most prepared statements [`HandleLimits`] allows, or
+  /// Returns [`Error::ResourceExhausted`](crate::Error::ResourceExhausted) when the caller
+  /// already holds the most prepared statements [`HandleLimits`] allows, or
   /// [`SqlError::TransactionsUnsupported`] when the request names a transaction.
   pub async fn create_prepared_statement_with_context(
     &self,
@@ -2364,9 +2365,8 @@ impl SqlEngine {
         && held >= limits.max_prepared_statements_per_principal
       {
         warn!(principal = ?ctx.principal, held, "prepared_statement_limit_reached");
-        return Err(SqlError::ResourceExhausted(
-          "too many open prepared statements".to_string(),
-        ));
+        let message = "too many open prepared statements";
+        return Err(limit_error("TOO_MANY_PREPARED_STATEMENTS", message).into());
       }
       statements.insert(handle.clone(), stmt);
     }
@@ -3955,11 +3955,10 @@ mod tests {
       .create_prepared_statement_with_context(&request, &alice)
       .await
       .unwrap_err();
-    assert!(matches!(err, SqlError::ResourceExhausted(_)), "{err}");
-    assert_eq!(
-      tonic::Status::from(err).code(),
-      tonic::Code::ResourceExhausted
-    );
+    let status = tonic::Status::from(err);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    let info = tonic_types::StatusExt::get_details_error_info(&status).unwrap();
+    assert_eq!(info.reason, "TOO_MANY_PREPARED_STATEMENTS");
 
     engine
       .create_prepared_statement_with_context(&request, &as_user("bob"))

@@ -1879,7 +1879,8 @@ async fn ingest_to_completion(
 fn stream_read_status(context: &str, error: &Status) -> Status {
   match error.code() {
     tonic::Code::OutOfRange | tonic::Code::ResourceExhausted => {
-      Status::resource_exhausted(format!("{context}: {}", error.message()))
+      let message = format!("{context}: {}", error.message());
+      crate::error::limit_error("MESSAGE_TOO_LARGE", message).into()
     }
     _ => Status::invalid_argument(format!("{context}: {error}")),
   }

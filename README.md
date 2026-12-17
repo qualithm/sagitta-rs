@@ -251,13 +251,16 @@ Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and au
 A client branches on the gRPC code, and where one code covers several causes, on the reason in the
 status details (a `google.rpc.ErrorInfo`). sagitta's own reasons have the domain `sagitta`:
 
-| Code                  | Reason                                                                                        |
-| --------------------- | --------------------------------------------------------------------------------------------- |
-| `INVALID_ARGUMENT`    | `INVALID_STATEMENT`, `INVALID_COMMAND`                                                        |
-| `NOT_FOUND`           | `TABLE_NOT_FOUND`, `STATEMENT_NOT_FOUND`, `PREPARED_STATEMENT_NOT_FOUND`, `SESSION_NOT_FOUND` |
-| `ALREADY_EXISTS`      | `TABLE_ALREADY_EXISTS`                                                                        |
-| `UNIMPLEMENTED`       | `UNSUPPORTED_COMMAND`, `TRANSACTIONS_UNSUPPORTED`                                             |
-| `FAILED_PRECONDITION` | `SCHEMA_CHANGED`                                                                              |
+| Code                                    | Reason                                                                                        |
+| --------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT`                      | `INVALID_STATEMENT`, `INVALID_COMMAND`                                                        |
+| `NOT_FOUND`                             | `TABLE_NOT_FOUND`, `STATEMENT_NOT_FOUND`, `PREPARED_STATEMENT_NOT_FOUND`, `SESSION_NOT_FOUND` |
+| `ALREADY_EXISTS`                        | `TABLE_ALREADY_EXISTS`                                                                        |
+| `UNIMPLEMENTED`                         | `UNSUPPORTED_COMMAND`, `TRANSACTIONS_UNSUPPORTED`                                             |
+| `FAILED_PRECONDITION`                   | `SCHEMA_CHANGED`                                                                              |
+| `RESOURCE_EXHAUSTED`, so wait and retry | `TOO_MANY_REQUESTS`, `TOO_MANY_STATEMENTS`, `TOO_MANY_PREPARED_STATEMENTS`                    |
+| `RESOURCE_EXHAUSTED`, so ask for less   | `QUERY_MEMORY_LIMIT`, `STATEMENT_TOO_LARGE`, `MESSAGE_TOO_LARGE`                              |
+| `DEADLINE_EXCEEDED`                     | `QUERY_TIMEOUT`                                                                               |
 
 A store or interceptor sends its own with `Error::with_reason`, which takes a reason, a domain and,
 for an error worth retrying, how long to wait:
