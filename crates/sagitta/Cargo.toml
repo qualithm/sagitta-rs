@@ -24,13 +24,13 @@ test-fixtures = []
 
 [dependencies]
 # Arrow Flight
-arrow-array = "60"
-arrow-flight = { version = "60", features = ["flight-sql"] }
-arrow-ipc = "60"
-arrow-schema = "60"
+arrow-array = "60.2.0"
+arrow-flight = { version = "60.2.0", features = ["flight-sql"] }
+arrow-ipc = "60.2.0"
+arrow-schema = "60.2.0"
 
 # gRPC / Async
-tonic = { version = "0.14", features = [
+tonic = { version = "0.14.9", features = [
     "transport",
     "tls-ring",
     "tls-connect-info",
@@ -38,51 +38,51 @@ tonic = { version = "0.14", features = [
     "zstd",
 ] }
 tokio.workspace = true
-tokio-stream = "0.1"
-futures = "0.3"
-async-trait = "0.1"
-http-body = "1"
+tokio-stream = "0.1.18"
+futures = "0.3.32"
+async-trait = "0.1.92"
+http-body = "1.0.1"
 
 # Serialisation
-prost = "0.14"
-bytes = "1"
-base64 = "0.22"
+prost = "0.14.3"
+bytes = "1.11.1"
+base64 = "0.22.1"
 
 # Handle and token generation
-rand = "0.8"
-subtle = "2"
-argon2 = "0.5"
+rand = "0.8.6"
+subtle = "2.6.1"
+argon2 = "0.5.3"
 
 # Configuration
-toml = "0.8"
-serde = { version = "1", features = ["derive"] }
-clap = { version = "4", features = ["derive"] }
+toml = "0.8.23"
+serde = { version = "1.0.228", features = ["derive"] }
+clap = { version = "4.5.59", features = ["derive"] }
 
 # Error handling
 thiserror.workspace = true
 anyhow.workspace = true
 
 # Metrics (facade only; an embedder installs the recorder)
-metrics = "0.24"
+metrics = "0.24.6"
 
 # Query engine
 datafusion.workspace = true
 
 # TLS / Certificate parsing
-x509-parser = "0.17"
+x509-parser = "0.17.0"
 # ring only: a second provider would leave rustls unable to pick its default.
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "0.23.46", default-features = false, features = [
     "logging",
     "ring",
     "std",
     "tls12",
 ] }
-tokio-rustls = { version = "0.26", default-features = false, features = [
+tokio-rustls = { version = "0.26.4", default-features = false, features = [
     "logging",
     "ring",
     "tls12",
 ] }
-socket2 = { version = "0.6", features = ["all"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 
 # Logging
 tracing.workspace = true
@@ -90,10 +90,10 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 # Certificate generation for tests
-rcgen = "0.14"
-tempfile = "3"
+rcgen = "0.14.7"
+tempfile = "3.27.0"
 criterion = { workspace = true }
-metrics-util = { version = "0.19", features = ["debugging"] }
+metrics-util = { version = "0.19.1", features = ["debugging"] }
 
 # Its tests run with the crate's.
 [[example]]

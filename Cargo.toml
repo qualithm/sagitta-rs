@@ -1,20 +1,24 @@
 [workspace]
-resolver = "2"
+# A virtual workspace takes its resolver from here, not from the edition. 3
+# locks no dependency newer than rust-version allows.
+resolver = "3"
 members = ["crates/sagitta"]
 
 [workspace.package]
-version = "0.22.0"
+version = "0.22.1"
 edition = "2024"
 description = "Rust framework for building analytical data services on Arrow Flight and DataFusion."
 license = "Apache-2.0"
 repository = "https://github.com/qualithm/sagitta-rs"
 rust-version = "1.98"
 
+# A version here is the oldest the crate is checked to build with: CI resolves to
+# each one weekly. Raise it when the code needs a newer one.
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-thiserror = "2"
-anyhow = "1"
-criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
-datafusion = "56"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
+thiserror = "2.0.18"
+anyhow = "1.0.103"
+criterion = { version = "0.5.1", features = ["html_reports", "async_tokio"] }
+datafusion = "56.0.0"
