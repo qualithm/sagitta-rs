@@ -4,6 +4,13 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.22.1
+
+### Changed
+
+- Each dependency requirement names the oldest version sagitta is checked to build with, such as
+  `tokio` 1.54.1 where it was 1. Run `cargo update` if your lockfile holds an older one.
+
 ## 0.22.0
 
 ### Breaking
