@@ -687,7 +687,8 @@ where
           key.1,
           crate::rpc_metrics::flight_method(request.uri().path()),
         );
-        let response = tonic::Status::resource_exhausted(SHED_MESSAGE).into_http();
+        let shed = crate::error::limit_error("TOO_MANY_REQUESTS", SHED_MESSAGE);
+        let response = tonic::Status::from(shed).into_http();
         return Box::pin(std::future::ready(Ok(response)));
       };
       return Box::pin(async move {
@@ -1558,6 +1559,89 @@ mod tests {
     }
   }
 
+  /// The reason in `status`'s details.
+  fn reason_of(status: &tonic::Status) -> String {
+    let info = tonic_types::StatusExt::get_details_error_info(status);
+    info.unwrap_or_else(|| panic!("no reason: {status}")).reason
+  }
+
+  /// The reason a store gives its error reaches the client of each RPC, in the response headers or
+  /// in the trailers of a stream that had begun.
+  #[test]
+  fn test_a_store_errors_reason_reaches_the_client() {
+    use arrow_flight::FlightDescriptor;
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use arrow_flight::sql::ProstMessageExt;
+    use futures::{StreamExt, TryStreamExt};
+    use prost::Message;
+
+    fn busy(call: &str) -> crate::Error {
+      let reason = crate::ErrorReason::new(call, "warehouse");
+      crate::Error::ResourceExhausted("busy".to_string()).with_reason(reason)
+    }
+
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    for (method, reason) in [
+      ("get", "GET"),
+      ("get_schema", "GET_SCHEMA"),
+      ("contains", "CONTAINS"),
+    ] {
+      store.fail(method, move || busy(reason));
+    }
+    observe(store, async |server| {
+      let mut client = server.client;
+      let path = || FlightDescriptor::new_path(vec!["t".to_string()]);
+
+      let request = ObservedServer::request(path(), &server.admin);
+      let status = client.get_flight_info(request).await.unwrap_err();
+      assert_eq!(reason_of(&status), "GET");
+
+      let query = arrow_flight::sql::CommandStatementQuery {
+        query: "SELECT * FROM t".to_string(),
+        transaction_id: None,
+      };
+      let query = FlightDescriptor::new_cmd(query.as_any().encode_to_vec());
+      let request = ObservedServer::request(query, &server.admin);
+      let status = client.get_flight_info(request).await.unwrap_err();
+      assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+      assert_eq!(reason_of(&status), "CONTAINS");
+
+      let request = ObservedServer::request(ticket_for_t(), &server.admin);
+      let status = client.do_get(request).await.unwrap_err();
+      assert_eq!(reason_of(&status), "GET_SCHEMA");
+    });
+
+    let store = futures::executor::block_on(store_ending_in(|| {
+      let lost = datafusion::error::DataFusionError::External(Box::new(busy("SCAN")));
+      futures::stream::iter([Err(lost)]).boxed()
+    }));
+    observe(store, async |server| {
+      let mut client = server.client;
+      let request = ObservedServer::request(ticket_for_t(), &server.admin);
+      let stream = client.do_get(request).await.unwrap().into_inner();
+      let status = stream.try_collect::<Vec<_>>().await.unwrap_err();
+      assert_eq!(reason_of(&status), "SCAN");
+    });
+
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    store.fail("put", || busy("PUT"));
+    observe(store, async |server| {
+      let mut client = server.client;
+      let ids = Arc::new(arrow_array::Int64Array::from(vec![7]));
+      let batch = arrow_array::RecordBatch::try_from_iter([("id", ids as _)]).unwrap();
+      let path = FlightDescriptor::new_path(vec!["t".to_string()]);
+      let data: Vec<_> = FlightDataEncoderBuilder::new()
+        .with_flight_descriptor(Some(path))
+        .build(futures::stream::iter([Ok(batch)]))
+        .try_collect()
+        .await
+        .unwrap();
+      let request = ObservedServer::request(futures::stream::iter(data), &server.admin);
+      let status = client.do_put(request).await.unwrap_err();
+      assert_eq!(reason_of(&status), "PUT");
+    });
+  }
+
   /// A call still in its handler at the request timeout fails, and one that returned does not.
   #[tokio::test]
   async fn test_a_call_over_the_request_timeout_is_cancelled() {
@@ -1591,6 +1675,7 @@ mod tests {
     let status = put_one_message(&server, 2 * 1024 * 1024).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
     assert!(status.message().contains("1048576"), "{status}");
+    assert_eq!(reason_of(&status), "MESSAGE_TOO_LARGE");
   }
 
   /// An over-limit first DoExchange message fails with RESOURCE_EXHAUSTED naming the limit.

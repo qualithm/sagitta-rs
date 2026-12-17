@@ -200,6 +200,11 @@ impl From<FlightError> for Error {
   }
 }
 
+/// A limit of sagitta's own that a call went over, with the reason that names the limit.
+pub(crate) fn limit_error(reason: &str, message: impl Into<String>) -> Error {
+  Error::ResourceExhausted(message.into()).with_reason(ErrorReason::new(reason, ERROR_DOMAIN))
+}
+
 /// An `INTERNAL` status for a client: a generic message naming the request's id.
 /// The detail, which may quote a statement or stored values, goes only to the
 /// server log under the same id.

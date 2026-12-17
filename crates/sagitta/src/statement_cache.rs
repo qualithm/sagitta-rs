@@ -9,8 +9,9 @@ use bytes::Bytes;
 use metrics::{counter, gauge};
 use tracing::{debug, warn};
 
+use crate::error::limit_error;
 use crate::interceptor::{InterceptContext, QueryInterception};
-use crate::sql::{SqlError, SqlResult};
+use crate::sql::SqlResult;
 
 /// Bytes in a statement handle: 128 bits from a CSPRNG.
 const HANDLE_LEN: usize = 16;
@@ -361,7 +362,7 @@ impl StatementCache {
   ///
   /// # Errors
   ///
-  /// Returns [`SqlError::ResourceExhausted`] when `query` alone exceeds the
+  /// Returns [`Error::ResourceExhausted`](crate::Error::ResourceExhausted) when `query` alone exceeds the
   /// per-principal byte limit, or the cache is full across all principals.
   pub(crate) fn insert(
     &self,
@@ -370,9 +371,8 @@ impl StatementCache {
     interception: Option<QueryInterception>,
   ) -> SqlResult<Bytes> {
     if query.len() > self.limits.max_query_bytes_per_principal {
-      return Err(SqlError::ResourceExhausted(
-        "statement exceeds the per-principal statement byte limit".to_string(),
-      ));
+      let message = "statement exceeds the per-principal statement byte limit";
+      return Err(limit_error("STATEMENT_TOO_LARGE", message).into());
     }
     let intercepted = interception.is_some();
     let interception = interception.map(QueryInterception::compacted);
@@ -395,9 +395,7 @@ impl StatementCache {
       || state.query_bytes + query.len() > self.limits.max_query_bytes
     {
       warn!("statement_cache_full");
-      return Err(SqlError::ResourceExhausted(
-        "too many statements awaiting DoGet".to_string(),
-      ));
+      return Err(limit_error("TOO_MANY_STATEMENTS", "too many statements awaiting DoGet").into());
     }
 
     let limits = &self.limits.interception;
@@ -595,6 +593,15 @@ mod tests {
       schema,
       batches: vec![batch],
     }
+  }
+
+  /// The reason a client gets for `err`, which is a limit it went over.
+  fn reason(err: crate::SqlError) -> String {
+    use tonic_types::StatusExt;
+
+    let status = tonic::Status::from(err);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    status.get_details_error_info().unwrap().reason
   }
 
   fn user(name: &str) -> InterceptContext {
@@ -1045,7 +1052,7 @@ mod tests {
     });
     let kept = cache.insert(&user("a"), "SELECT 1", None).unwrap();
     let err = cache.insert(&user("a"), "SELECT 12345", None).unwrap_err();
-    assert!(matches!(err, SqlError::ResourceExhausted(_)), "{err}");
+    assert_eq!(reason(err), "STATEMENT_TOO_LARGE");
     assert!(cache.get(&kept, &user("a")).is_some());
   }
 
@@ -1058,10 +1065,7 @@ mod tests {
     let a = cache.insert(&user("a"), "q1", None).unwrap();
     let b = cache.insert(&user("b"), "q2", None).unwrap();
     let err = cache.insert(&user("c"), "q3", None).unwrap_err();
-    assert_eq!(
-      tonic::Status::from(err).code(),
-      tonic::Code::ResourceExhausted
-    );
+    assert_eq!(reason(err), "TOO_MANY_STATEMENTS");
     assert!(cache.get(&a, &user("a")).is_some());
     assert!(cache.get(&b, &user("b")).is_some());
 
@@ -1078,7 +1082,7 @@ mod tests {
     });
     let a = cache.insert(&user("a"), "SELECT", None).unwrap();
     let err = cache.insert(&user("b"), "SELECT", None).unwrap_err();
-    assert!(matches!(err, SqlError::ResourceExhausted(_)), "{err}");
+    assert_eq!(reason(err), "TOO_MANY_STATEMENTS");
     assert!(cache.get(&a, &user("a")).is_some());
     assert!(cache.insert(&user("b"), "SEL", None).is_ok());
   }
