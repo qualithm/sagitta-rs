@@ -220,6 +220,32 @@ on the engine's context with no listing.
 Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and auth errors implement
 `std::error::Error` and are propagated through the Flight RPC status codes.
 
+A client branches on the gRPC code, and where one code covers several causes, on the reason in the
+status details (a `google.rpc.ErrorInfo`). sagitta's own reasons have the domain `sagitta`:
+
+| Code                  | Reason                                                                   |
+| --------------------- | ------------------------------------------------------------------------ |
+| `INVALID_ARGUMENT`    | `INVALID_STATEMENT`, `INVALID_COMMAND`                                   |
+| `NOT_FOUND`           | `TABLE_NOT_FOUND`, `STATEMENT_NOT_FOUND`, `PREPARED_STATEMENT_NOT_FOUND` |
+| `ALREADY_EXISTS`      | `TABLE_ALREADY_EXISTS`                                                   |
+| `UNIMPLEMENTED`       | `UNSUPPORTED_COMMAND`, `TRANSACTIONS_UNSUPPORTED`                        |
+| `FAILED_PRECONDITION` | `SCHEMA_CHANGED`                                                         |
+
+A store or interceptor sends its own with `Error::with_reason`, which takes a reason, a domain and,
+for an error worth retrying, how long to wait:
+
+```rust
+use std::time::Duration;
+
+use sagitta::{Error, ErrorReason};
+
+fn busy() -> Error {
+    let reason = ErrorReason::new("SCAN_BUDGET_EXHAUSTED", "warehouse.example.com")
+        .with_retry_after(Duration::from_millis(200));
+    Error::ResourceExhausted("too many scans".to_string()).with_reason(reason)
+}
+```
+
 ### Metrics
 
 sagitta records metrics through the [`metrics`](https://docs.rs/metrics) facade. Install a recorder,
