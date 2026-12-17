@@ -10,8 +10,8 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 ## Features
 
 - **Arrow Flight & Flight SQL** — all RPC methods (Handshake, ListFlights, GetFlightInfo, GetSchema,
-  DoGet, DoPut, DoExchange, DoAction, ListActions, PollFlightInfo) plus full Flight SQL command
-  support
+  DoGet, DoPut, DoExchange, DoAction, ListActions, PollFlightInfo), and the Flight SQL commands and
+  actions [listed below](#flight-sql-coverage)
 - **SQL via DataFusion** — DDL (CREATE/DROP/ALTER TABLE, CREATE/DROP VIEW, CREATE/DROP SCHEMA), DML
   (INSERT, UPDATE, DELETE, MERGE), queries (joins, subqueries, CTEs, window functions, aggregates),
   and prepared statements. Every statement commits on its own: transactions and savepoints are
@@ -180,6 +180,34 @@ the bearer token it returns. With
 no `[[users]]` and no `enable_test_users`, every call but the health check is refused. An embedder
 that passes its own `UserStore` to the builder skips both.
 
+### Flight SQL coverage
+
+| Served                                                                        | Refused with `UNIMPLEMENTED`              |
+| ----------------------------------------------------------------------------- | ----------------------------------------- |
+| Statement queries and updates                                                 | Substrait plans, `CommandStatementIngest` |
+| Prepared statements, with bound parameters                                    | Transactions and savepoints               |
+| Every metadata command, such as `GetTables` and `GetSqlInfo`                  |                                           |
+| `SetSessionOptions`, `GetSessionOptions`, `CloseSession`                      |                                           |
+| `RenewFlightEndpoint`, which returns the endpoint as it is                    |                                           |
+| `CancelFlightInfo`, which answers `NOT_CANCELLABLE`: close the stream instead |                                           |
+
+### Sessions
+
+A client sets the `catalog` and `schema` its unqualified table names are in with `SetSessionOptions`,
+as the Arrow JDBC driver does for the `catalog` in its URL and ADBC for
+`adbc.connection.db_schema`. The server names the session in an `arrow_flight_session_id` cookie. A
+client that sends no cookies keeps its session by its bearer token, which any other cookieless
+client with that token then shares.
+
+`catalog` takes only the server's own catalog, and `schema` only a schema `GetDbSchemas` lists to
+the caller. An option that cannot be set is reported in the result, and the others still apply. A
+ticket or prepared statement keeps the schema it was made under. A `StatementInterceptor` that
+resolves names itself reads the schema from `InterceptContext::default_schema`.
+
+Sessions live in one process until they are closed, so send a client's calls to one replica. A
+statement whose cookie names a session the server does not have fails with `NOT_FOUND` rather than
+read another schema's tables; call `SetSessionOptions` again for a new one.
+
 ### DoExchange
 
 DoExchange dispatches on the first segment of the request's PATH descriptor to an `ExchangeHandler`
@@ -223,13 +251,16 @@ Sagitta surfaces errors via `anyhow::Result` at the server level. Storage and au
 A client branches on the gRPC code, and where one code covers several causes, on the reason in the
 status details (a `google.rpc.ErrorInfo`). sagitta's own reasons have the domain `sagitta`:
 
-| Code                  | Reason                                                                   |
-| --------------------- | ------------------------------------------------------------------------ |
-| `INVALID_ARGUMENT`    | `INVALID_STATEMENT`, `INVALID_COMMAND`                                   |
-| `NOT_FOUND`           | `TABLE_NOT_FOUND`, `STATEMENT_NOT_FOUND`, `PREPARED_STATEMENT_NOT_FOUND` |
-| `ALREADY_EXISTS`      | `TABLE_ALREADY_EXISTS`                                                   |
-| `UNIMPLEMENTED`       | `UNSUPPORTED_COMMAND`, `TRANSACTIONS_UNSUPPORTED`                        |
-| `FAILED_PRECONDITION` | `SCHEMA_CHANGED`                                                         |
+| Code                                    | Reason                                                                                        |
+| --------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT`                      | `INVALID_STATEMENT`, `INVALID_COMMAND`                                                        |
+| `NOT_FOUND`                             | `TABLE_NOT_FOUND`, `STATEMENT_NOT_FOUND`, `PREPARED_STATEMENT_NOT_FOUND`, `SESSION_NOT_FOUND` |
+| `ALREADY_EXISTS`                        | `TABLE_ALREADY_EXISTS`                                                                        |
+| `UNIMPLEMENTED`                         | `UNSUPPORTED_COMMAND`, `TRANSACTIONS_UNSUPPORTED`                                             |
+| `FAILED_PRECONDITION`                   | `SCHEMA_CHANGED`                                                                              |
+| `RESOURCE_EXHAUSTED`, so wait and retry | `TOO_MANY_REQUESTS`, `TOO_MANY_STATEMENTS`, `TOO_MANY_PREPARED_STATEMENTS`                    |
+| `RESOURCE_EXHAUSTED`, so ask for less   | `QUERY_MEMORY_LIMIT`, `STATEMENT_TOO_LARGE`, `MESSAGE_TOO_LARGE`                              |
+| `DEADLINE_EXCEEDED`                     | `QUERY_TIMEOUT`                                                                               |
 
 A store or interceptor sends its own with `Error::with_reason`, which takes a reason, a domain and,
 for an error worth retrying, how long to wait:

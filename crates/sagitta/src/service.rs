@@ -1,5 +1,6 @@
 //! Arrow Flight service implementation.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,7 +10,8 @@ use crate::{Dataset, Store};
 use arrow_flight::{
   Action, ActionType, BasicAuth, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus,
   Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
-  HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult, Ticket,
+  HandshakeResponse, PollInfo, PutResult, RenewFlightEndpointRequest, SchemaAsIpc, SchemaResult,
+  Ticket,
   decode::FlightRecordBatchStream,
   encode::FlightDataEncoderBuilder,
   error::FlightError,
@@ -34,6 +36,11 @@ use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
 use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, MetadataQuery};
+use crate::session::{
+  CLOSED, CloseSessionResult, GetSessionOptionsResult, INVALID_NAME, INVALID_VALUE, OptionValue,
+  SessionOptionError, SessionOptionValue, SessionRef, SessionUpdate, Sessions,
+  SetSessionOptionsRequest, SetSessionOptionsResult, cleared_cookie,
+};
 use crate::sql::{
   HandleLimits, SqlEngine, SqlError, create_prepared_statement_result, status_from_flight_error,
 };
@@ -47,7 +54,7 @@ type BoxedRecordBatchStream =
 
 /// The action types sagitta answers itself, served or not, so none can be registered: the handler
 /// would never run, and `ListActions` would list the name twice.
-const BUILT_IN_ACTIONS: [&str; 11] = [
+const BUILT_IN_ACTIONS: [&str; 14] = [
   "healthcheck",
   "echo",
   "error",
@@ -59,6 +66,9 @@ const BUILT_IN_ACTIONS: [&str; 11] = [
   "EndSavepoint",
   "CancelFlightInfo",
   "RenewFlightEndpoint",
+  "SetSessionOptions",
+  "GetSessionOptions",
+  "CloseSession",
 ];
 
 /// Add `action` to `actions`.
@@ -137,7 +147,8 @@ pub(crate) fn add_action(actions: &mut Vec<Arc<dyn CustomAction>>, action: Arc<d
 /// (`healthcheck`, `echo`, `error`, `CreatePreparedStatement`,
 /// `ClosePreparedStatement`, `BeginTransaction`, `EndTransaction`,
 /// `BeginSavepoint`, `EndSavepoint`, `CancelFlightInfo`,
-/// `RenewFlightEndpoint`). Use a
+/// `RenewFlightEndpoint`, `SetSessionOptions`, `GetSessionOptions`,
+/// `CloseSession`). Use a
 /// distinctive, lowercase, snake_case name (e.g. `"reindex_table"`):
 /// registering a built-in name or one already registered panics.
 ///
@@ -276,6 +287,7 @@ pub struct SagittaService {
   user_store: Arc<dyn UserStore>,
   sql_engine: Arc<SqlEngine>,
   metadata_engine: MetadataEngine,
+  sessions: Sessions,
   custom_actions: Vec<Arc<dyn CustomAction>>,
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
   demo_rpcs: bool,
@@ -472,6 +484,7 @@ impl SagittaServiceBuilder {
       metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema)
         .with_views(sql_engine.catalog()),
       sql_engine: Arc::new(sql_engine),
+      sessions: Sessions::default(),
       store,
       user_store: self
         .user_store
@@ -926,6 +939,107 @@ impl SagittaService {
     InterceptContext {
       principal: Some(user.username.clone()),
       read_only: !user.can_write(),
+      default_schema: None,
+    }
+  }
+
+  /// What names the Flight session of `request`.
+  fn session_ref<T>(request: &Request<T>) -> SessionRef {
+    SessionRef::new(request.metadata(), Self::extract_bearer_token(request))
+  }
+
+  /// [`Self::intercept_context`] for a call that may plan a statement, with the default schema
+  /// `user` set for `session`.
+  ///
+  /// # Errors
+  ///
+  /// Returns `NOT_FOUND` when the request's cookie names a session `user` does not have, rather
+  /// than read the tables of another schema.
+  #[allow(clippy::result_large_err)]
+  fn statement_context(
+    &self,
+    user: &User,
+    session: &SessionRef,
+  ) -> Result<InterceptContext, Status> {
+    let mut ctx = Self::intercept_context(user);
+    ctx.default_schema = self.sessions.options(session, &ctx.principal)?.schema;
+    Ok(ctx)
+  }
+
+  /// Set the options of the caller's session, each on its own: one that cannot be set is reported
+  /// in the result and leaves the rest to apply.
+  async fn set_session_options(
+    &self,
+    action: &Action,
+    session: &SessionRef,
+    ctx: &InterceptContext,
+  ) -> Result<Response<BoxedFlightStream<arrow_flight::Result>>, Status> {
+    let request = SetSessionOptionsRequest::decode(action.body.as_ref())
+      .map_err(|_| Status::invalid_argument("SetSessionOptions body does not decode"))?;
+
+    let mut update = SessionUpdate::default();
+    let mut errors = HashMap::new();
+    for (name, value) in request.session_options {
+      let (option, known) = match (name.as_str(), &value.option_value) {
+        ("catalog", Some(OptionValue::String(catalog))) => (
+          &mut update.catalog,
+          catalog == self.sql_engine.catalog_name(),
+        ),
+        ("schema", Some(OptionValue::String(schema))) => {
+          let known = self.sql_engine.has_schema(ctx, schema).await?;
+          (&mut update.schema, known)
+        }
+        ("catalog", value) => (&mut update.catalog, value.is_none()),
+        ("schema", value) => (&mut update.schema, value.is_none()),
+        _ => {
+          let value = INVALID_NAME;
+          errors.insert(name, SessionOptionError { value });
+          continue;
+        }
+      };
+      if !known {
+        let value = INVALID_VALUE;
+        errors.insert(name, SessionOptionError { value });
+        continue;
+      }
+      *option = Some(match value.option_value {
+        Some(OptionValue::String(value)) => Some(value),
+        _ => None,
+      });
+    }
+    debug!(refused = errors.len(), "session_options_set");
+
+    let mut response = action_result(&SetSessionOptionsResult { errors });
+    if update != SessionUpdate::default()
+      && let Some(cookie) = self.sessions.update(session, &ctx.principal, update)
+    {
+      response.metadata_mut().insert(
+        "set-cookie",
+        cookie
+          .parse()
+          .map_err(|_| crate::error::internal_status("failed to create session cookie"))?,
+      );
+    }
+    Ok(response)
+  }
+
+  /// The options the caller has set for its session: none once it is closed, or before it has one.
+  fn session_options(
+    &self,
+    session: &SessionRef,
+    ctx: &InterceptContext,
+  ) -> GetSessionOptionsResult {
+    let options = self
+      .sessions
+      .options(session, &ctx.principal)
+      .unwrap_or_default();
+    let set = [("catalog", options.catalog), ("schema", options.schema)];
+    let session_options = set.into_iter().filter_map(|(name, value)| {
+      let option_value = Some(OptionValue::String(value?));
+      Some((name.to_string(), SessionOptionValue { option_value }))
+    });
+    GetSessionOptionsResult {
+      session_options: session_options.collect(),
     }
   }
 
@@ -1715,6 +1829,14 @@ fn unpack_action<M: ProstMessageExt>(action: &Action) -> Result<M, Status> {
   }
 }
 
+/// A DoAction response of the one result `message`.
+fn action_result(message: &impl Message) -> Response<BoxedFlightStream<arrow_flight::Result>> {
+  let result = arrow_flight::Result {
+    body: message.encode_to_vec().into(),
+  };
+  Response::new(Box::pin(futures::stream::once(async { Ok(result) })))
+}
+
 /// Run `write` in a task of its own, so a client that cancels, times out or disconnects stops only
 /// its answer, never a write between two steps.
 ///
@@ -1757,7 +1879,8 @@ async fn ingest_to_completion(
 fn stream_read_status(context: &str, error: &Status) -> Status {
   match error.code() {
     tonic::Code::OutOfRange | tonic::Code::ResourceExhausted => {
-      Status::resource_exhausted(format!("{context}: {}", error.message()))
+      let message = format!("{context}: {}", error.message());
+      crate::error::limit_error("MESSAGE_TOO_LARGE", message).into()
     }
     _ => Status::invalid_argument(format!("{context}: {error}")),
   }
@@ -1829,11 +1952,12 @@ impl FlightServiceTrait for SagittaService {
     request: Request<FlightDescriptor>,
   ) -> Result<Response<FlightInfo>, Status> {
     let user = self.authenticate_request(&request)?;
+    let session = Self::session_ref(&request);
     let descriptor = request.into_inner();
 
     // Handle CMD descriptors (Flight SQL commands)
     if let Some(cmd_bytes) = descriptor.command_bytes() {
-      let ctx = Self::intercept_context(&user);
+      let ctx = self.statement_context(&user, &session)?;
       return self.get_flight_info_cmd(cmd_bytes.clone(), &ctx).await;
     }
 
@@ -1860,11 +1984,12 @@ impl FlightServiceTrait for SagittaService {
     request: Request<FlightDescriptor>,
   ) -> Result<Response<PollInfo>, Status> {
     let user = self.authenticate_request(&request)?;
+    let session = Self::session_ref(&request);
     let descriptor = request.into_inner();
 
     // Handle CMD descriptors (Flight SQL commands)
     let info = if let Some(cmd_bytes) = descriptor.command_bytes() {
-      let ctx = Self::intercept_context(&user);
+      let ctx = self.statement_context(&user, &session)?;
       self
         .get_flight_info_cmd(cmd_bytes.clone(), &ctx)
         .await?
@@ -1948,7 +2073,7 @@ impl FlightServiceTrait for SagittaService {
     // Write access is checked per descriptor in `do_put_impl`: binding
     // parameters to a prepared query writes nothing.
     let user = self.authenticate_request(&request)?;
-    let ctx = Self::intercept_context(&user);
+    let ctx = self.statement_context(&user, &Self::session_ref(&request))?;
     let stream = request.into_inner();
     let result = self.do_put_inner(stream, &ctx).await?;
     self.sql_engine.release_held(&ctx);
@@ -2014,11 +2139,14 @@ impl FlightServiceTrait for SagittaService {
     &self,
     request: Request<Action>,
   ) -> Result<Response<Self::DoActionStream>, Status> {
-    // healthcheck is intentionally unauthenticated for liveness/readiness probes
-    let ctx = if request.get_ref().r#type == "healthcheck" {
-      InterceptContext::default()
-    } else {
-      Self::intercept_context(&self.authenticate_request(&request)?)
+    let session = Self::session_ref(&request);
+    let ctx = match request.get_ref().r#type.as_str() {
+      // healthcheck is intentionally unauthenticated for liveness/readiness probes
+      "healthcheck" => InterceptContext::default(),
+      "CreatePreparedStatement" => {
+        self.statement_context(&self.authenticate_request(&request)?, &session)?
+      }
+      _ => Self::intercept_context(&self.authenticate_request(&request)?),
     };
     let action = request.into_inner();
 
@@ -2126,6 +2254,26 @@ impl FlightServiceTrait for SagittaService {
         let stream = futures::stream::once(async { Ok(flight_result) });
         Ok(Response::new(Box::pin(stream)))
       }
+      "RenewFlightEndpoint" => {
+        // A path ticket never expires and a statement's is not extended, so the endpoint stays as
+        // it is.
+        let request = RenewFlightEndpointRequest::decode(action.body.as_ref())
+          .map_err(|_| Status::invalid_argument("RenewFlightEndpoint body does not decode"))?;
+        let endpoint = request
+          .endpoint
+          .ok_or_else(|| Status::invalid_argument("RenewFlightEndpoint body has no endpoint"))?;
+        Ok(action_result(&endpoint))
+      }
+      "SetSessionOptions" => self.set_session_options(&action, &session, &ctx).await,
+      "GetSessionOptions" => Ok(action_result(&self.session_options(&session, &ctx))),
+      "CloseSession" => {
+        self.sessions.close(&session, &ctx.principal)?;
+        let mut response = action_result(&CloseSessionResult { status: CLOSED });
+        response
+          .metadata_mut()
+          .insert("set-cookie", cleared_cookie());
+        Ok(response)
+      }
       other => {
         // Check custom actions
         for action_handler in &self.custom_actions {
@@ -2181,6 +2329,24 @@ impl FlightServiceTrait for SagittaService {
       ActionType {
         r#type: "CancelFlightInfo".to_string(),
         description: "Cancel a running query. Body: CancelFlightInfoRequest.".to_string(),
+      },
+      ActionType {
+        r#type: "RenewFlightEndpoint".to_string(),
+        description: "Return the endpoint as it is. Body: RenewFlightEndpointRequest.".to_string(),
+      },
+      ActionType {
+        r#type: "SetSessionOptions".to_string(),
+        description: "Set the session's catalog or schema. Body: SetSessionOptionsRequest."
+          .to_string(),
+      },
+      ActionType {
+        r#type: "GetSessionOptions".to_string(),
+        description: "Get the options set for the session. Body: GetSessionOptionsRequest."
+          .to_string(),
+      },
+      ActionType {
+        r#type: "CloseSession".to_string(),
+        description: "Forget the session. Body: CloseSessionRequest.".to_string(),
       },
     ];
     if self.demo_rpcs {
@@ -2412,6 +2578,7 @@ mod tests {
     let ctx = InterceptContext {
       principal: Some("carol".to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     let result = service.do_put_cmd(cmd_bytes, &ctx).await.unwrap();
 
@@ -4373,6 +4540,7 @@ mod tests {
     let expected = |name: &str| InterceptContext {
       principal: Some(name.to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     assert_eq!(store.seen(), vec![expected("writer")]);
 
@@ -5388,7 +5556,7 @@ mod tests {
       .map(|r| r.unwrap())
       .collect();
 
-    assert_eq!(actions.len(), 6);
+    assert_eq!(actions.len(), 10);
 
     let types: Vec<&str> = actions.iter().map(|a| a.r#type.as_str()).collect();
     assert!(types.contains(&"healthcheck"));
@@ -5404,7 +5572,15 @@ mod tests {
     ] {
       assert!(!types.contains(&refused), "{refused}");
     }
-    assert!(types.contains(&"CancelFlightInfo"));
+    for served in [
+      "CancelFlightInfo",
+      "RenewFlightEndpoint",
+      "SetSessionOptions",
+      "GetSessionOptions",
+      "CloseSession",
+    ] {
+      assert!(types.contains(&served), "{served}");
+    }
   }
 
   #[tokio::test]
@@ -5591,7 +5767,7 @@ mod tests {
       .await
       .unwrap();
     assert!(advertised.iter().any(|a| a == "probe"));
-    assert_eq!(advertised.len(), 7);
+    assert_eq!(advertised.len(), 11);
 
     let mut rpcs: Vec<String> = [
       "Handshake",
@@ -5747,7 +5923,7 @@ mod tests {
   async fn test_actions_sagitta_does_not_serve_are_unimplemented() {
     let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
     let (service, _, token) = service_with_auth(store).await;
-    for name in ["RenewFlightEndpoint", "echo", "error", "nonsense"] {
+    for name in ["echo", "error", "nonsense"] {
       let action = Action {
         r#type: name.to_string(),
         body: bytes::Bytes::new(),
@@ -5791,6 +5967,398 @@ mod tests {
         assert_eq!(code, tonic::Code::InvalidArgument);
         assert!(message.contains(name), "{message}");
       }
+    }
+  }
+
+  /// A request as `token`'s caller, with `cookie` when it has one.
+  fn session_request<T>(inner: T, token: &crate::AuthToken, cookie: Option<&str>) -> Request<T> {
+    let mut request = token_request(inner, token);
+    if let Some(cookie) = cookie {
+      let cookie = cookie.parse().unwrap();
+      request.metadata_mut().insert("cookie", cookie);
+    }
+    request
+  }
+
+  /// The result of the action `name` with the body `body`, and the cookie the server sets.
+  async fn session_action<M: Message + Default>(
+    service: &SagittaService,
+    name: &str,
+    body: Vec<u8>,
+    token: &crate::AuthToken,
+    cookie: Option<&str>,
+  ) -> Result<(M, Option<String>), Status> {
+    let action = Action {
+      r#type: name.to_string(),
+      body: body.into(),
+    };
+    let response = service
+      .do_action(session_request(action, token, cookie))
+      .await?;
+    let set_cookie = response.metadata().get("set-cookie");
+    let set_cookie = set_cookie.map(|cookie| cookie.to_str().unwrap().to_string());
+    let results: Vec<arrow_flight::Result> = response.into_inner().try_collect().await?;
+    assert_eq!(results.len(), 1);
+    Ok((M::decode(results[0].body.as_ref()).unwrap(), set_cookie))
+  }
+
+  fn string_option(value: &str) -> SessionOptionValue {
+    SessionOptionValue {
+      option_value: Some(OptionValue::String(value.to_string())),
+    }
+  }
+
+  /// Set session options, returning the error value of each one refused and the cookie.
+  async fn set_options(
+    service: &SagittaService,
+    options: &[(&str, SessionOptionValue)],
+    token: &crate::AuthToken,
+    cookie: Option<&str>,
+  ) -> (HashMap<String, i32>, Option<String>) {
+    let options = options.iter().cloned();
+    let request = SetSessionOptionsRequest {
+      session_options: options.map(|(name, v)| (name.to_string(), v)).collect(),
+    };
+    let body = request.encode_to_vec();
+    let (result, cookie): (SetSessionOptionsResult, _) =
+      session_action(service, "SetSessionOptions", body, token, cookie)
+        .await
+        .unwrap();
+    let errors = result.errors.into_iter();
+    (errors.map(|(name, e)| (name, e.value)).collect(), cookie)
+  }
+
+  /// The session's options, by name.
+  async fn get_options(
+    service: &SagittaService,
+    token: &crate::AuthToken,
+    cookie: Option<&str>,
+  ) -> Vec<(String, SessionOptionValue)> {
+    let (result, _): (GetSessionOptionsResult, _) =
+      session_action(service, "GetSessionOptions", Vec::new(), token, cookie)
+        .await
+        .unwrap();
+    let mut options: Vec<_> = result.session_options.into_iter().collect();
+    options.sort_by(|a, b| a.0.cmp(&b.0));
+    options
+  }
+
+  /// A service whose tables `t` in the default schema, `metrics` and `other` hold 1, 2 and 3.
+  async fn service_with_schemas() -> (SagittaService, Arc<dyn crate::Store>, crate::AuthToken) {
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    for (path, value) in [
+      (vec!["t"], 1),
+      (vec!["metrics", "t"], 2),
+      (vec!["other", "t"], 3),
+    ] {
+      let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "id",
+        arrow_schema::DataType::Int64,
+        true,
+      )]));
+      let ids = Arc::new(arrow_array::Int64Array::from(vec![value]));
+      let batch = arrow_array::RecordBatch::try_new(schema.clone(), vec![ids]).unwrap();
+      store
+        .put(DataPath::from(path), schema, vec![batch])
+        .await
+        .unwrap();
+    }
+    let (service, _, token) = service_with_auth(store.clone()).await;
+    (service, store, token)
+  }
+
+  /// The ids `batches` hold, in order.
+  fn ids(batches: &[arrow_array::RecordBatch]) -> Vec<i64> {
+    let column = |batch: &arrow_array::RecordBatch| {
+      let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Int64Array>();
+      ids.unwrap().values().to_vec()
+    };
+    batches.iter().flat_map(column).collect()
+  }
+
+  /// The ids `descriptor` reads in the session `cookie` names. The ticket is redeemed without the
+  /// cookie, as by a client that opens another connection for it.
+  async fn session_ids(
+    service: &SagittaService,
+    descriptor: FlightDescriptor,
+    token: &crate::AuthToken,
+    cookie: Option<&str>,
+  ) -> Result<Vec<i64>, Status> {
+    let info = service
+      .get_flight_info(session_request(descriptor, token, cookie))
+      .await?
+      .into_inner();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let (_, batches) = do_get_decoded(service, ticket, token).await?;
+    Ok(ids(&batches))
+  }
+
+  #[tokio::test]
+  async fn test_session_options_are_set_read_and_closed() {
+    let (service, _, token) = service_with_schemas().await;
+    assert!(get_options(&service, &token, None).await.is_empty());
+
+    let options = [
+      ("catalog", string_option(DEFAULT_CATALOG)),
+      ("schema", string_option("metrics")),
+    ];
+    let (errors, cookie) = set_options(&service, &options, &token, None).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let cookie = cookie.as_deref();
+    assert!(cookie.unwrap().starts_with("arrow_flight_session_id="));
+    let expected = options.map(|(name, value)| (name.to_string(), value));
+    assert_eq!(get_options(&service, &token, cookie).await, expected);
+
+    // An option with no value clears it, and the session keeps its cookie.
+    let clear = [("catalog", SessionOptionValue { option_value: None })];
+    let (errors, renewed) = set_options(&service, &clear, &token, cookie).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(renewed, None);
+    assert_eq!(get_options(&service, &token, cookie).await, expected[1..]);
+
+    let (closed, cleared): (CloseSessionResult, _) =
+      session_action(&service, "CloseSession", Vec::new(), &token, cookie)
+        .await
+        .unwrap();
+    assert_eq!(closed.status, CLOSED);
+    assert!(cleared.unwrap().ends_with("Max-Age=0"));
+    assert!(get_options(&service, &token, cookie).await.is_empty());
+    let again =
+      session_action::<CloseSessionResult>(&service, "CloseSession", Vec::new(), &token, cookie)
+        .await;
+    assert_eq!(refusal(again).0, tonic::Code::NotFound);
+
+    // The client still holds the cookie: its names could mean other tables now, so it is told.
+    let stale = session_ids(&service, statement("SELECT id FROM t"), &token, cookie).await;
+    assert_eq!(refusal(stale).0, tonic::Code::NotFound);
+  }
+
+  #[tokio::test]
+  async fn test_a_session_option_that_cannot_be_set_is_reported_alone() {
+    let (service, _, token) = service_with_schemas().await;
+    let number = SessionOptionValue {
+      option_value: Some(OptionValue::Int64(7)),
+    };
+    let refused = [
+      ("timezone", string_option("UTC")),
+      ("catalog", string_option("elsewhere")),
+      ("schema", number),
+    ];
+    let (errors, cookie) = set_options(&service, &refused, &token, None).await;
+    let expected = [
+      ("timezone", INVALID_NAME),
+      ("catalog", INVALID_VALUE),
+      ("schema", INVALID_VALUE),
+    ];
+    let expected = expected.map(|(name, error)| (name.to_string(), error));
+    assert_eq!(errors, HashMap::from(expected));
+    assert_eq!(cookie, None);
+
+    let mixed = [
+      ("timezone", string_option("UTC")),
+      ("schema", string_option("metrics")),
+    ];
+    let (errors, cookie) = set_options(&service, &mixed, &token, None).await;
+    assert_eq!(
+      errors,
+      HashMap::from([("timezone".to_string(), INVALID_NAME)])
+    );
+    let options = get_options(&service, &token, cookie.as_deref()).await;
+    assert_eq!(options, [("schema".to_string(), string_option("metrics"))]);
+
+    let missing = [("schema", string_option("nowhere"))];
+    let (errors, _) = set_options(&service, &missing, &token, cookie.as_deref()).await;
+    assert_eq!(
+      errors,
+      HashMap::from([("schema".to_string(), INVALID_VALUE)])
+    );
+    assert_eq!(
+      get_options(&service, &token, cookie.as_deref()).await,
+      options
+    );
+  }
+
+  #[tokio::test]
+  async fn test_a_session_schema_resolves_names_for_that_session_only() {
+    let (service, _, token) = service_with_schemas().await;
+    let query = || statement("SELECT id FROM t");
+    let metrics = [("schema", string_option("metrics"))];
+    let (_, first) = set_options(&service, &metrics, &token, None).await;
+    let first = first.as_deref();
+    // A client that sends no cookie has its session by its token.
+    assert_eq!(
+      session_ids(&service, query(), &token, None).await.unwrap(),
+      [2]
+    );
+    assert_eq!(
+      session_ids(&service, query(), &token, first).await.unwrap(),
+      [2]
+    );
+    // Once the cookie is sent back, the token alone names no session.
+    assert_eq!(
+      session_ids(&service, query(), &token, None).await.unwrap(),
+      [1]
+    );
+
+    let other = [("schema", string_option("other"))];
+    let (_, second) = set_options(&service, &other, &token, None).await;
+    let second = second.as_deref();
+    assert_eq!(
+      session_ids(&service, query(), &token, second)
+        .await
+        .unwrap(),
+      [3]
+    );
+    assert_eq!(
+      session_ids(&service, query(), &token, first).await.unwrap(),
+      [2]
+    );
+    // A qualified name means what it says.
+    let qualified = statement("SELECT id FROM other.t");
+    assert_eq!(
+      session_ids(&service, qualified, &token, first)
+        .await
+        .unwrap(),
+      [3]
+    );
+  }
+
+  #[tokio::test]
+  async fn test_a_prepared_statement_keeps_the_schema_it_was_created_in() {
+    use arrow_flight::sql::{ActionCreatePreparedStatementResult, CommandPreparedStatementQuery};
+
+    let (service, _, token) = service_with_schemas().await;
+    let metrics = [("schema", string_option("metrics"))];
+    let (_, cookie) = set_options(&service, &metrics, &token, None).await;
+    let cookie = cookie.as_deref();
+    let request = ActionCreatePreparedStatementRequest {
+      query: "SELECT id FROM t".to_string(),
+      transaction_id: None,
+    };
+    let body = request.as_any().encode_to_vec();
+    let (created, _): (Any, _) =
+      session_action(&service, "CreatePreparedStatement", body, &token, cookie)
+        .await
+        .unwrap();
+    let created: ActionCreatePreparedStatementResult = created.unpack().unwrap().unwrap();
+
+    let other = [("schema", string_option("other"))];
+    set_options(&service, &other, &token, cookie).await;
+    let prepared = cmd_descriptor(CommandPreparedStatementQuery {
+      prepared_statement_handle: created.prepared_statement_handle,
+    });
+    let read = session_ids(&service, prepared, &token, cookie).await;
+    assert_eq!(read.unwrap(), [2]);
+  }
+
+  #[tokio::test]
+  async fn test_a_session_schema_applies_to_writes_and_ddl() {
+    let (service, store, token) = service_with_schemas().await;
+    let user = service.user_store.user_for_token(&token).unwrap();
+    let mut ctx = SagittaService::intercept_context(&user);
+    ctx.default_schema = Some("metrics".to_string());
+    for query in [
+      "INSERT INTO t VALUES (20)",
+      "UPDATE t SET id = 21 WHERE id = 20",
+      "INSERT INTO t (id) VALUES (21), (22) ON CONFLICT (id) DO NOTHING",
+      "MERGE INTO t USING other.t AS s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+      "DELETE FROM t WHERE id = 2",
+      "CREATE TABLE made AS SELECT id FROM t",
+      "ALTER TABLE made RENAME COLUMN id TO renamed",
+      "CREATE VIEW v AS SELECT id FROM t WHERE id > 21",
+    ] {
+      let cmd = arrow_flight::sql::CommandStatementUpdate {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let engine = &service.sql_engine;
+      let written = engine.execute_statement_update_with_context(&cmd, &ctx);
+      written.await.unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+    for (path, held) in [
+      (vec!["metrics", "made"], true),
+      (vec!["made"], false),
+      (vec!["metrics", "v"], false),
+    ] {
+      let path = DataPath::from(path);
+      assert_eq!(store.contains(&path).await.unwrap(), held, "{path}");
+    }
+
+    // With no session, names are in the default schema.
+    for (query, expected) in [
+      ("SELECT id FROM metrics.t ORDER BY id", vec![3, 21, 22]),
+      (
+        "SELECT renamed FROM metrics.made ORDER BY 1",
+        vec![3, 21, 22],
+      ),
+      ("SELECT id FROM metrics.v", vec![22]),
+      ("SELECT id FROM t", vec![1]),
+      ("SELECT id FROM other.t", vec![3]),
+    ] {
+      let batches = sql_rows(&service, &token, query).await.unwrap();
+      assert_eq!(ids(&batches), expected, "{query}");
+    }
+    let view = sql_rows(&service, &token, "SELECT id FROM v").await;
+    assert_eq!(refusal(view).0, tonic::Code::NotFound);
+
+    for query in ["DROP VIEW v", "DROP TABLE made"] {
+      let cmd = arrow_flight::sql::CommandStatementUpdate {
+        query: query.to_string(),
+        transaction_id: None,
+      };
+      let engine = &service.sql_engine;
+      let dropped = engine.execute_statement_update_with_context(&cmd, &ctx);
+      dropped.await.unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+    let made = DataPath::from(vec!["metrics", "made"]);
+    assert!(!store.contains(&made).await.unwrap());
+  }
+
+  #[tokio::test]
+  async fn test_a_session_schema_is_checked_and_read_through_the_callers_store() {
+    let (service, inner, _, bob, _) = scoped_service().await;
+    let paths = inner.list(None).await.unwrap();
+    assert!(paths.iter().any(|d| d.path.segments() == ["test", "open"]));
+
+    let schema = [("schema", string_option("test"))];
+    let (errors, cookie) = set_options(&service, &schema, &bob, None).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let count = statement("SELECT count(*) FROM \"open\"");
+    let count = session_ids(&service, count, &bob, cookie.as_deref()).await;
+    assert_eq!(count.unwrap().len(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_renew_flight_endpoint_returns_the_endpoint() {
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let (service, _, token) = service_with_auth(store).await;
+    let endpoint = FlightEndpoint::new()
+      .with_ticket(path_ticket(&["test", "integers"]))
+      .with_app_metadata("mine");
+    let body = RenewFlightEndpointRequest::new(endpoint.clone()).encode_to_vec();
+    let (renewed, _): (FlightEndpoint, _) =
+      session_action(&service, "RenewFlightEndpoint", body, &token, None)
+        .await
+        .unwrap();
+    assert_eq!(renewed, endpoint);
+  }
+
+  #[tokio::test]
+  async fn test_a_session_action_body_that_does_not_fit_is_the_callers_fault() {
+    let store: Arc<dyn crate::Store> = Arc::new(crate::MemoryStore::new());
+    let (service, _, token) = service_with_auth(store).await;
+    for (name, body) in [
+      ("SetSessionOptions", b"nonsense".to_vec()),
+      ("RenewFlightEndpoint", b"nonsense".to_vec()),
+      ("RenewFlightEndpoint", Vec::new()),
+    ] {
+      let refused = session_action::<FlightEndpoint>(&service, name, body, &token, None).await;
+      let (code, message) = refusal(refused);
+      assert_eq!(code, tonic::Code::InvalidArgument);
+      assert!(message.contains(name), "{message}");
     }
   }
 
@@ -6857,6 +7425,7 @@ mod tests {
     InterceptContext {
       principal: Some(name.to_string()),
       read_only: false,
+      ..InterceptContext::default()
     }
   }
 
@@ -8513,6 +9082,7 @@ mod tests {
     let bob = InterceptContext {
       principal: Some("bob".to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     for query in [
       "INSERT INTO test.billing VALUES (3)",
@@ -8549,6 +9119,7 @@ mod tests {
     let alice = InterceptContext {
       principal: Some("alice".to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     let cmd = CommandStatementUpdate {
       query: "INSERT INTO test.billing VALUES (3)".to_string(),
@@ -8648,6 +9219,7 @@ mod tests {
     let mallory = InterceptContext {
       principal: Some("mallory".to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     for query in ["SELECT 1", tables] {
       let cmd = arrow_flight::sql::CommandStatementQuery {
@@ -8666,6 +9238,7 @@ mod tests {
     let carol = InterceptContext {
       principal: Some("carol".to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     for query in [tables, columns, "SELECT * FROM test.open", "SHOW TABLES"] {
       let cmd = arrow_flight::sql::CommandStatementQuery {
@@ -9420,6 +9993,7 @@ mod tests {
     let bob = InterceptContext {
       principal: Some("bob".to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     let err = service
       .do_exchange_inner(futures::stream::iter(flight_data.into_iter().map(Ok)), &bob)
@@ -9672,6 +10246,7 @@ mod tests {
     let caller = |name: &str| InterceptContext {
       principal: Some(name.to_string()),
       read_only: false,
+      ..InterceptContext::default()
     };
     let bytes = |descriptor: FlightDescriptor| descriptor.cmd;
     // mallory's for_caller refuses, and carol's store refuses every listing: both reach the

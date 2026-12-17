@@ -93,6 +93,7 @@ mod provider;
 mod rpc_metrics;
 mod server;
 mod service;
+mod session;
 mod sql;
 mod statement_cache;
 mod statement_log;

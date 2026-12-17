@@ -1,7 +1,6 @@
 //! MERGE, run as queries over its target and source.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use datafusion::sql::sqlparser::ast::{
@@ -11,9 +10,8 @@ use datafusion::sql::sqlparser::ast::{
 use tracing::info;
 
 use crate::DataPath;
-use crate::Store;
 use crate::sql::{
-  SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
+  CallerStore, SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
   quote_sql_ident, read_only_sql_options, sql_error, table_error,
 };
 use crate::store::lock_table;
@@ -129,7 +127,7 @@ impl SqlEngine {
   /// target row with more than one source match fails the statement.
   pub(in crate::sql) async fn execute_merge(
     &self,
-    store: &Arc<dyn Store>,
+    store: &CallerStore,
     merge: SqlMerge,
   ) -> SqlResult<(DataPath, i64)> {
     if merge.output.is_some() {
