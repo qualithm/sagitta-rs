@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/sagitta"]
 
 [workspace.package]
-version = "0.22.1"
+version = "0.23.0"
 edition = "2024"
 description = "Rust framework for building analytical data services on Arrow Flight and DataFusion."
 license = "Apache-2.0"

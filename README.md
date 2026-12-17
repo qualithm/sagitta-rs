@@ -39,7 +39,7 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 ```toml
 # Cargo.toml
 [dependencies]
-sagitta = "0.22"
+sagitta = "0.23"
 ```
 
 See the [changelog](CHANGELOG.md) for what each version changed and how to move to it.
