@@ -11,8 +11,9 @@ use futures::TryStreamExt;
 use tracing::info;
 
 use crate::DataPath;
-use crate::Store;
-use crate::sql::{SqlEngine, SqlError, SqlResult, normalize_ident, sql_error, table_error};
+use crate::sql::{
+  CallerStore, SqlEngine, SqlError, SqlResult, normalize_ident, sql_error, table_error,
+};
 use crate::store::lock_table;
 
 /// Where a column of the altered table takes its values from.
@@ -200,7 +201,7 @@ impl SqlEngine {
   /// failed write leaves the table as it was.
   pub(in crate::sql) async fn execute_alter_table(
     &self,
-    store: &Arc<dyn Store>,
+    store: &CallerStore,
     alter: AlterTable,
   ) -> SqlResult<(DataPath, i64)> {
     if alter.if_exists

@@ -147,6 +147,7 @@ fn referenced_bytes(batches: &[RecordBatch]) -> usize {
 /// read and write through the store it returns, and `DoPut` with a path descriptor
 /// through `ingest_with_context`. An interceptor sees only the statement text
 /// and a prepared statement's bound values.
+///
 /// The struct is `#[non_exhaustive]`: construct it with
 /// [`InterceptContext::default`] and set the fields you need, so new fields can
 /// be added without breaking embedders.
@@ -160,6 +161,12 @@ pub struct InterceptContext {
   pub principal: Option<String>,
   /// Whether the caller is limited to read-only access.
   pub read_only: bool,
+  /// The schema a statement's unqualified table names are in, when the caller's Flight session set
+  /// one (`SetSessionOptions`); `None` for the server's default schema.
+  ///
+  /// Set only for a call that runs or prepares a statement. A ticket or prepared statement keeps
+  /// the one it was made with. An interceptor that resolves table names itself must use it.
+  pub default_schema: Option<String>,
 }
 
 /// A hook consulted by the SQL engine before its default statement handling.
