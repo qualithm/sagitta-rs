@@ -51,6 +51,7 @@ use prost::Message;
 use tracing::{debug, info, warn};
 
 use crate::catalog::StoreCatalog;
+use crate::error::{ERROR_DOMAIN, ErrorReason};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
@@ -139,14 +140,44 @@ pub enum SqlError {
   #[error("result schema changed since GetFlightInfo; request the flight again")]
   SchemaChanged,
 
-  /// The store failed or refused the statement; its gRPC status is the store error's.
+  /// The store failed or refused the statement; its gRPC status is the store error's. An
+  /// interceptor returns an error with a reason of its own through this: see
+  /// [`Error::with_reason`](crate::Error::with_reason).
   #[error(transparent)]
   Store(#[from] crate::Error),
 }
 
+impl SqlError {
+  /// The reason sagitta sends with this error, under [`ERROR_DOMAIN`](crate::ERROR_DOMAIN), where
+  /// its gRPC code alone does not tell it from another.
+  fn reason(&self) -> Option<&'static str> {
+    Some(match self {
+      SqlError::InvalidCommand(_) => "INVALID_COMMAND",
+      SqlError::SyntaxError(_) => "INVALID_STATEMENT",
+      SqlError::UnsupportedCommand(_) => "UNSUPPORTED_COMMAND",
+      SqlError::TransactionsUnsupported => "TRANSACTIONS_UNSUPPORTED",
+      SqlError::TableNotFound(_) => "TABLE_NOT_FOUND",
+      SqlError::TableAlreadyExists(_) => "TABLE_ALREADY_EXISTS",
+      SqlError::StatementNotFound(_) => "STATEMENT_NOT_FOUND",
+      SqlError::PreparedStatementNotFound(_) => "PREPARED_STATEMENT_NOT_FOUND",
+      SqlError::SchemaChanged => "SCHEMA_CHANGED",
+      SqlError::Internal(_)
+      | SqlError::Arrow(_)
+      | SqlError::QueryExecution(_)
+      | SqlError::ResourceExhausted(_)
+      | SqlError::PermissionDenied(_)
+      | SqlError::Unauthenticated(_)
+      | SqlError::Unavailable(_)
+      | SqlError::Cancelled(_)
+      | SqlError::Store(_) => return None,
+    })
+  }
+}
+
 impl From<SqlError> for tonic::Status {
   fn from(err: SqlError) -> Self {
-    match err {
+    let reason = err.reason();
+    let status = match err {
       SqlError::InvalidCommand(msg) => tonic::Status::invalid_argument(msg),
       SqlError::UnsupportedCommand(msg) => tonic::Status::unimplemented(msg),
       SqlError::SyntaxError(msg) => tonic::Status::invalid_argument(msg),
@@ -169,6 +200,10 @@ impl From<SqlError> for tonic::Status {
         tonic::Status::failed_precondition(SqlError::SchemaChanged.to_string())
       }
       SqlError::Store(e) => tonic::Status::from(e),
+    };
+    match reason {
+      Some(reason) => ErrorReason::new(reason, ERROR_DOMAIN).attach(&status),
+      None => status,
     }
   }
 }
@@ -307,6 +342,9 @@ fn copy_store_error(error: &crate::Error) -> Option<crate::Error> {
     Error::Cancelled(m) => Error::Cancelled(m.clone()),
     Error::ResourceExhausted(m) => Error::ResourceExhausted(m.clone()),
     Error::AlreadyExists(m) => Error::AlreadyExists(m.clone()),
+    Error::WithReason { error, reason } => copy_store_error(error)
+      .unwrap_or_else(|| Error::Internal(error.to_string()))
+      .with_reason(reason.as_ref().clone()),
     Error::Internal(_) | Error::Arrow(_) | Error::Flight(_) => return None,
   })
 }
@@ -1855,7 +1893,10 @@ impl SqlEngine {
           let _write = lock_table(path).await;
           match store.remove(path).await {
             // Another statement dropped it since the listing.
-            Ok(()) | Err(crate::Error::NotFound(_)) => self.catalog.remove_table(path),
+            Ok(()) => self.catalog.remove_table(path),
+            Err(e) if matches!(e.kind(), crate::Error::NotFound(_)) => {
+              self.catalog.remove_table(path);
+            }
             Err(e) => return Err(e.into()),
           }
         }
@@ -9872,6 +9913,75 @@ mod tests {
       let error = sql_error(DataFusionError::External(Box::new(hidden)));
       assert!(matches!(error, SqlError::QueryExecution(_)), "{error}");
     }
+  }
+
+  #[test]
+  fn test_sql_error_keeps_a_reason_raised_inside_datafusion() {
+    use tonic::Code;
+    use tonic_types::StatusExt;
+
+    let reason = || ErrorReason::new("SCAN_BUDGET_EXHAUSTED", "warehouse");
+    let cases = [
+      (
+        crate::Error::ResourceExhausted("busy".to_string()),
+        Code::ResourceExhausted,
+      ),
+      (crate::Error::Internal("disk 7".to_string()), Code::Internal),
+    ];
+    for (error, code) in cases {
+      let error = DataFusionError::External(Box::new(error.with_reason(reason())));
+      let status = tonic::Status::from(sql_error(error.context("while scanning")));
+      assert_eq!(status.code(), code);
+      assert!(!status.message().contains("disk 7"), "{status}");
+      let info = status.get_details_error_info().unwrap();
+      assert_eq!(
+        (info.reason.as_str(), info.domain.as_str()),
+        ("SCAN_BUDGET_EXHAUSTED", "warehouse")
+      );
+    }
+  }
+
+  #[test]
+  fn test_errors_sharing_a_code_have_their_own_reason() {
+    use tonic_types::StatusExt;
+
+    let msg = || "m".to_string();
+    let reasons: Vec<Option<String>> = [
+      SqlError::InvalidCommand(msg()),
+      SqlError::SyntaxError(msg()),
+      SqlError::UnsupportedCommand(msg()),
+      SqlError::TransactionsUnsupported,
+      SqlError::TableNotFound(msg()),
+      SqlError::TableAlreadyExists(msg()),
+      SqlError::StatementNotFound(msg()),
+      SqlError::PreparedStatementNotFound(msg()),
+      SqlError::SchemaChanged,
+      SqlError::PermissionDenied(msg()),
+      SqlError::QueryExecution(msg()),
+      SqlError::Store(crate::Error::NotFound(msg())),
+    ]
+    .into_iter()
+    .map(|error| {
+      let info = tonic::Status::from(error).get_details_error_info()?;
+      assert_eq!(info.domain, ERROR_DOMAIN);
+      Some(info.reason)
+    })
+    .collect();
+    let expected = [
+      Some("INVALID_COMMAND"),
+      Some("INVALID_STATEMENT"),
+      Some("UNSUPPORTED_COMMAND"),
+      Some("TRANSACTIONS_UNSUPPORTED"),
+      Some("TABLE_NOT_FOUND"),
+      Some("TABLE_ALREADY_EXISTS"),
+      Some("STATEMENT_NOT_FOUND"),
+      Some("PREPARED_STATEMENT_NOT_FOUND"),
+      Some("SCHEMA_CHANGED"),
+      None,
+      None,
+      None,
+    ];
+    assert_eq!(reasons, expected.map(|reason| reason.map(String::from)));
   }
 
   #[test]

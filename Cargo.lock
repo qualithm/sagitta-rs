@@ -3476,6 +3476,7 @@ dependencies = [
  "tokio-stream",
  "toml",
  "tonic",
+ "tonic-types",
  "tracing",
  "tracing-subscriber",
  "x509-parser 0.17.0",
@@ -3987,6 +3988,17 @@ checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
 dependencies = [
  "bytes",
  "prost",
+ "tonic",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.14.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccbb6c31deb8e99dcdf87df19c5289b7838a600da74a8224baa671e52fe7c5ad"
+dependencies = [
+ "prost",
+ "prost-types",
  "tonic",
 ]
 

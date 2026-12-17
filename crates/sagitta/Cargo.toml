@@ -45,6 +45,7 @@ http-body = "1.0.1"
 
 # Serialisation
 prost = "0.14.3"
+tonic-types = "0.14.9"
 bytes = "1.11.1"
 base64 = "0.22.1"
 

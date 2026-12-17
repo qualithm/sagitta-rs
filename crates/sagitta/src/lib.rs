@@ -111,7 +111,7 @@ pub use config::{
   Config, GrpcCompression, IpcCompression, LoggingConfig, ServerConfig, SessionConfig, TlsConfig,
   UserAccess, UserConfig,
 };
-pub use error::{Error, Result};
+pub use error::{ERROR_DOMAIN, Error, ErrorReason, Result};
 pub use extension::{SessionExtension, SharedSessionExtension};
 pub use interceptor::{
   InterceptContext, QueryInterception, SharedInterceptor, StatementInterceptor,
