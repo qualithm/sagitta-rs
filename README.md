@@ -276,6 +276,9 @@ Send `x-request-id` to name a request; without one sagitta makes one up. It come
 response, is in the message of an `INTERNAL` error, and is on the server's log events for the call:
 one `rpc_failed` at warn for a server fault, or one `rpc_refused` or `rpc_completed` at debug.
 
+Send a W3C `traceparent` too, and its trace id is on those events and on the `flight_rpc` span as
+`trace_id`. sagitta exports no spans itself.
+
 ### What a result carries
 
 `GetFlightInfo`, `GetSchema` and `CreatePreparedStatement` advertise exactly the schema `DoGet`

@@ -3433,6 +3433,50 @@ mod tests {
     assert!(observed.events("healthcheck").is_empty());
   }
 
+  /// A call's log lines carry the trace id of its `traceparent`, on the event and on its span, and
+  /// none when the header is malformed.
+  #[test]
+  fn test_a_callers_trace_id_is_on_its_log_lines() {
+    const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let zeros = "0".repeat(32);
+    let good = [
+      format!("00-{TRACE}-00f067aa0ba902b7-01"),
+      format!("cc-{TRACE}-00f067aa0ba902b7-01-later"),
+    ];
+    let bad = [
+      "nonsense".to_string(),
+      format!("00-{TRACE}-00f067aa0ba902b7"),
+      format!("00-{TRACE}-00f067aa0ba902b7-01-extra"),
+      format!("ff-{TRACE}-00f067aa0ba902b7-01"),
+      format!("00-{}-00f067aa0ba902b7-01", TRACE.to_uppercase()),
+      format!("00-{zeros}-00f067aa0ba902b7-01"),
+      format!("00-{TRACE}-0000000000000000-01"),
+    ];
+    let (good_count, bad_count) = (good.len(), bad.len());
+    let observed = observe(Arc::new(MemoryStore::new()), async |server| {
+      let mut client = server.client;
+      for header in good.into_iter().chain(bad) {
+        let path = arrow_flight::FlightDescriptor::new_path(vec!["absent".to_string()]);
+        let mut request = ObservedServer::request(path, &server.admin);
+        let header = header.parse().unwrap();
+        request.metadata_mut().insert("traceparent", header);
+        let status = client.get_flight_info(request).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+      }
+    });
+    let events = observed.events("rpc_refused");
+    assert_eq!(events.len(), good_count + bad_count);
+    let field = format!("\"trace_id\":\"{TRACE}\"");
+    for (index, event) in events.iter().enumerate() {
+      if index < good_count {
+        let (fields, span) = event.split_once("\"span\":").unwrap();
+        assert!(fields.contains(&field) && span.contains(&field), "{event}");
+      } else {
+        assert!(!event.contains("trace_id"), "{event}");
+      }
+    }
+  }
+
   /// An Argon2 hash of `password`.
   fn argon2_hash(password: &str) -> String {
     use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
