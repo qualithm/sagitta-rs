@@ -39,7 +39,7 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 ```toml
 # Cargo.toml
 [dependencies]
-sagitta = "0.22"
+sagitta = "0.23"
 ```
 
 See the [changelog](CHANGELOG.md) for what each version changed and how to move to it.
@@ -306,6 +306,9 @@ and units. `Sagitta` records them for every RPC it serves, including one refused
 Send `x-request-id` to name a request; without one sagitta makes one up. It comes back on every
 response, is in the message of an `INTERNAL` error, and is on the server's log events for the call:
 one `rpc_failed` at warn for a server fault, or one `rpc_refused` or `rpc_completed` at debug.
+
+Send a W3C `traceparent` too, and its trace id is on those events and on the `flight_rpc` span as
+`trace_id`. sagitta exports no spans itself.
 
 ### What a result carries
 

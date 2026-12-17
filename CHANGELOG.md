@@ -4,6 +4,27 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.23.0
+
+### Added
+
+- `SetSessionOptions`, `GetSessionOptions` and `CloseSession`, so a JDBC or ADBC client can set the
+  catalog and schema its unqualified table names are in. A `StatementInterceptor` that resolves
+  names itself must read the schema from the new `InterceptContext::default_schema`.
+- `RenewFlightEndpoint`, which returns the endpoint as it is.
+- `Error::with_reason` and `ErrorReason`: a stable reason, and how long to wait before a retry, in
+  the status details as `google.rpc.ErrorInfo` and `RetryInfo`. Match such an error's kind through
+  `Error::kind`.
+- sagitta's own errors carry a reason with the domain `sagitta` where one gRPC code covers several
+  causes, such as `TABLE_NOT_FOUND`, and for each limit, such as `TOO_MANY_REQUESTS` or
+  `QUERY_MEMORY_LIMIT`. The README lists them.
+- A call's log events and `flight_rpc` span carry the `trace_id` of its W3C `traceparent` header.
+
+### Changed
+
+- A custom action named `SetSessionOptions`, `GetSessionOptions` or `CloseSession` panics at
+  registration, as one with any other built-in name does.
+
 ## 0.22.1
 
 ### Changed
