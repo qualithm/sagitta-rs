@@ -4,6 +4,14 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.24.0
+
+### Added
+
+- `InterceptContext::schema_only`, set when `CreatePreparedStatement` asks a query only for its
+  schema. A `StatementInterceptor` may then plan the query and return its schema with no rows
+  instead of running it.
+
 ## 0.23.0
 
 ### Added
