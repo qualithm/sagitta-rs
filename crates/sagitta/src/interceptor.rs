@@ -167,6 +167,15 @@ pub struct InterceptContext {
   /// Set only for a call that runs or prepares a statement. A ticket or prepared statement keeps
   /// the one it was made with. An interceptor that resolves table names itself must use it.
   pub default_schema: Option<String>,
+  /// Whether the call needs only the result's schema, not its rows.
+  ///
+  /// Set when `CreatePreparedStatement` asks a query's schema: the engine keeps
+  /// only [`QueryInterception::schema`] and drops the rows unread. An
+  /// interceptor may plan the query and return its schema with no batches
+  /// instead of running it. sagitta's own calls that run a query leave it `false`; a
+  /// context passed to an `execute_*_with_context` or `get_*_data_stream_with_context`
+  /// method must leave it `false` too, or its rows may be dropped.
+  pub schema_only: bool,
 }
 
 /// A hook consulted by the SQL engine before its default statement handling.
@@ -180,7 +189,8 @@ pub struct InterceptContext {
 ///
 /// - `CreatePreparedStatement` consults
 ///   [`intercept_query_with_context`](Self::intercept_query_with_context) for a
-///   query as the creating caller, so a refusal fails the create.
+///   query as the creating caller, so a refusal fails the create. The context
+///   has [`InterceptContext::schema_only`] set, since only the schema is kept.
 /// - `GetFlightInfo` and `DoGet` on a prepared query consult
 ///   [`intercept_prepared_query_with_context`](Self::intercept_prepared_query_with_context)
 ///   as the redeeming caller, with the bound values. A result produced at
