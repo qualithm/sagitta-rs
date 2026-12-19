@@ -200,7 +200,14 @@ pub trait UserStore: Send + Sync {
   /// an error is sent to the client as its own code and [reason](crate::Error::with_reason), so a
   /// store shedding load can refuse with [`Error::ResourceExhausted`](crate::Error::ResourceExhausted)
   /// or [`Error::Unavailable`](crate::Error::Unavailable) and the client can back off and retry.
+  /// An [`Error::Unauthenticated`](crate::Error::Unauthenticated) counts as refused credentials.
   /// The default calls [`authenticate_from`](Self::authenticate_from) and never refuses.
+  ///
+  /// Decide a refusal without regard to whether `username` exists, so it reveals no accounts.
+  /// The error's message and reason reach the client and the server log, so keep credentials
+  /// out of them. A store that wraps another must forward this method as well as
+  /// `authenticate_from`. A token refresh takes no part here but waits for the same
+  /// authentication slots, so under load it can be refused with `TOO_MANY_HANDSHAKES` too.
   ///
   /// # Errors
   ///

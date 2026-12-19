@@ -583,6 +583,13 @@ impl SagittaService {
     self
   }
 
+  /// Apply the handshake limits in `server`.
+  pub(crate) fn with_authentication_config(self, server: &crate::config::ServerConfig) -> Self {
+    self
+      .with_max_concurrent_authentications(server.max_concurrent_authentications)
+      .with_max_authentication_wait(Duration::from_millis(server.max_authentication_wait_ms))
+  }
+
   /// Turn on the demo RPCs: DoExchange `exchange/echo` and `exchange/store/...`
   /// and the `echo` and `error` actions. Off by default; for examples and tests.
   #[must_use]
@@ -866,8 +873,12 @@ impl SagittaService {
   ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
     match user_store.try_authenticate_from(peer, username, password) {
       Err(error) => {
-        warn!(username = %username, "authentication_refused");
-        (HandshakeOutcome::Refused, Err(error.into()))
+        let outcome = match error.kind() {
+          crate::Error::Unauthenticated(_) => HandshakeOutcome::InvalidCredentials,
+          _ => HandshakeOutcome::Refused,
+        };
+        warn!(username = %username, error = %error, "authentication_refused");
+        (outcome, Err(error.into()))
       }
       Ok(Some(user)) => {
         info!(username = %user.username, access = ?user.access, "user_authenticated");
@@ -8731,6 +8742,168 @@ mod tests {
 
     let token = first.await.expect("joined").expect("handshake succeeds");
     assert!(token.is_some());
+  }
+
+  /// Refuses by username: `shed` as overloaded, `denied` as bad credentials, and `slow` after
+  /// holding its slot a while.
+  struct RefusingStore {
+    active: std::sync::atomic::AtomicUsize,
+  }
+
+  impl UserStore for RefusingStore {
+    fn authenticate(&self, _: &str, _: &str) -> Option<crate::User> {
+      unreachable!("the handshake calls try_authenticate_from")
+    }
+
+    fn try_authenticate_from(
+      &self,
+      _: Option<std::net::SocketAddr>,
+      username: &str,
+      _: &str,
+    ) -> crate::Result<Option<crate::User>> {
+      match username {
+        "shed" => Err(crate::Error::ResourceExhausted("shedding".to_string())),
+        "denied" => Err(crate::Error::Unauthenticated("denied".to_string())),
+        _ => {
+          self
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+          std::thread::sleep(std::time::Duration::from_millis(300));
+          Ok(None)
+        }
+      }
+    }
+
+    fn user_for_token(&self, _: &crate::AuthToken) -> Option<crate::User> {
+      None
+    }
+
+    fn create_token(&self, _: &crate::User) -> crate::AuthToken {
+      unreachable!("no user signs in")
+    }
+  }
+
+  /// A store's `UNAUTHENTICATED` counts as invalid credentials, any other refusal as refused, and
+  /// a handshake that outwaits the bound as busy.
+  #[test]
+  fn test_handshake_refusals_are_counted() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .expect("runtime");
+    let store = Arc::new(RefusingStore {
+      active: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = Arc::new(
+      runtime
+        .block_on(SagittaService::with_user_store(
+          Arc::new(crate::MemoryStore::new()),
+          Arc::clone(&store) as Arc<dyn UserStore>,
+        ))
+        .with_max_concurrent_authentications(1)
+        .with_max_authentication_wait(std::time::Duration::from_millis(20)),
+    );
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+      runtime.block_on(async {
+        let shed = auth_metadata(Some(&basic_header("shed:x")));
+        let status = service
+          .authorize_handshake(None, &shed, &[])
+          .await
+          .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        let denied = auth_metadata(Some(&basic_header("denied:x")));
+        let status = service
+          .authorize_handshake(None, &denied, &[])
+          .await
+          .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+        let slow = auth_metadata(Some(&basic_header("slow:x")));
+        let first = {
+          let service = Arc::clone(&service);
+          let slow = slow.clone();
+          tokio::spawn(async move { service.authorize_handshake(None, &slow, &[]).await })
+        };
+        while store.active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+          tokio::task::yield_now().await;
+        }
+        let status = service
+          .authorize_handshake(None, &slow, &[])
+          .await
+          .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(first.await.expect("joined").is_err());
+      });
+    });
+
+    let mut outcomes: Vec<(String, u64)> = snapshotter
+      .snapshot()
+      .into_vec()
+      .into_iter()
+      .filter(|(key, ..)| key.key().name() == "sagitta_flight_rpc_handshakes_total")
+      .map(|(key, _, _, value)| {
+        let outcome = key
+          .key()
+          .labels()
+          .find(|l| l.key() == "outcome")
+          .unwrap()
+          .value()
+          .to_string();
+        let DebugValue::Counter(count) = value else {
+          panic!("not a counter")
+        };
+        (outcome, count)
+      })
+      .collect();
+    outcomes.sort();
+    assert_eq!(
+      outcomes,
+      vec![
+        ("busy".to_string(), 1),
+        ("invalid_credentials".to_string(), 2),
+        ("refused".to_string(), 1),
+      ]
+    );
+  }
+
+  /// The server's handshake settings reach the service, a zero wait as no bound.
+  #[tokio::test]
+  async fn test_authentication_config_reaches_the_service() {
+    let server = crate::config::ServerConfig {
+      max_concurrent_authentications: 3,
+      max_authentication_wait_ms: 250,
+      ..crate::config::ServerConfig::default()
+    };
+    let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+      .build()
+      .await
+      .with_authentication_config(&server);
+    assert_eq!(service.auth_permits.available_permits(), 3);
+    assert_eq!(
+      service.auth_wait,
+      Some(std::time::Duration::from_millis(250))
+    );
+
+    let server = crate::config::ServerConfig {
+      max_authentication_wait_ms: 0,
+      ..server
+    };
+    let service = service.with_authentication_config(&server);
+    assert_eq!(service.auth_wait, None);
+
+    let defaults = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+      .build()
+      .await;
+    assert_eq!(
+      defaults.auth_wait,
+      Some(std::time::Duration::from_millis(
+        DEFAULT_MAX_AUTHENTICATION_WAIT_MS
+      ))
+    );
   }
 
   /// A zero bound waits for a slot as long as it takes.
