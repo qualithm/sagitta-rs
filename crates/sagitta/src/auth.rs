@@ -157,7 +157,7 @@ impl std::fmt::Display for AuthToken {
 ///
 /// # Threading
 ///
-/// Handshake calls [`authenticate_from`](Self::authenticate_from),
+/// Handshake calls [`try_authenticate_from`](Self::try_authenticate_from),
 /// [`create_token`](Self::create_token) and [`revoke_token`](Self::revoke_token) on Tokio's
 /// blocking pool, at most
 /// [`with_max_concurrent_authentications`](crate::SagittaService::with_max_concurrent_authentications)
@@ -178,9 +178,10 @@ pub trait UserStore: Send + Sync {
   /// Validate credentials sent from `peer`, the handshake caller's address, and return the user
   /// if valid. Runs on the blocking pool; see the threading notes above.
   ///
-  /// The Flight handshake calls this, so a store can key policy such as failure backoff on the
-  /// caller. `peer` is `None` when the transport has no socket address, such as a Unix socket
-  /// or an in-process call. The default ignores `peer` and calls
+  /// The Flight handshake calls this through the default
+  /// [`try_authenticate_from`](Self::try_authenticate_from), so a store can key policy such as
+  /// failure backoff on the caller. `peer` is `None` when the transport has no socket address,
+  /// such as a Unix socket or an in-process call. The default ignores `peer` and calls
   /// [`authenticate`](Self::authenticate).
   fn authenticate_from(
     &self,
@@ -190,6 +191,27 @@ pub trait UserStore: Send + Sync {
   ) -> Option<User> {
     let _ = peer;
     self.authenticate(username, password)
+  }
+
+  /// Validate credentials sent from `peer`, or refuse the handshake for a reason other than the
+  /// credentials. Runs on the blocking pool; see the threading notes above.
+  ///
+  /// The Flight handshake calls this. `Ok(None)` refuses the credentials with `UNAUTHENTICATED`;
+  /// an error is sent to the client as its own code and [reason](crate::Error::with_reason), so a
+  /// store shedding load can refuse with [`Error::ResourceExhausted`](crate::Error::ResourceExhausted)
+  /// or [`Error::Unavailable`](crate::Error::Unavailable) and the client can back off and retry.
+  /// The default calls [`authenticate_from`](Self::authenticate_from) and never refuses.
+  ///
+  /// # Errors
+  ///
+  /// Returns the error to send the client instead of checking the credentials.
+  fn try_authenticate_from(
+    &self,
+    peer: Option<SocketAddr>,
+    username: &str,
+    password: &str,
+  ) -> crate::Result<Option<User>> {
+    Ok(self.authenticate_from(peer, username, password))
   }
 
   /// Look up user by token. Runs on the request path, so it must be cheap.

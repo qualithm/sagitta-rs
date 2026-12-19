@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{AuthToken, DataPath, FlightDescriptorExt, InMemoryUserStore, User, UserStore};
 use crate::{Dataset, Store};
@@ -296,6 +296,7 @@ pub struct SagittaService {
   ipc_limits: IpcLimits,
   anonymous_handshake: bool,
   auth_permits: Arc<tokio::sync::Semaphore>,
+  auth_wait: Option<Duration>,
 }
 
 /// The default most handshakes authenticated at once: one per available CPU, since each runs a
@@ -304,6 +305,9 @@ pub struct SagittaService {
 pub fn default_max_concurrent_authentications() -> usize {
   std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
 }
+
+/// The default longest a handshake waits for an authentication slot, in milliseconds.
+pub const DEFAULT_MAX_AUTHENTICATION_WAIT_MS: u64 = 10_000;
 
 /// What a Handshake's `authorization` header presents.
 #[derive(Debug, PartialEq, Eq)]
@@ -335,6 +339,10 @@ enum HandshakeOutcome {
   InvalidCredentials,
   /// A bearer token the user store does not know or has expired.
   InvalidToken,
+  /// The user store refused the handshake for a reason other than the credentials.
+  Refused,
+  /// No authentication slot came free within the wait bound.
+  Busy,
 }
 
 impl HandshakeOutcome {
@@ -348,6 +356,8 @@ impl HandshakeOutcome {
       Self::UnsupportedScheme => "unsupported_scheme",
       Self::InvalidCredentials => "invalid_credentials",
       Self::InvalidToken => "invalid_token",
+      Self::Refused => "refused",
+      Self::Busy => "busy",
     }
   }
 }
@@ -499,6 +509,7 @@ impl SagittaServiceBuilder {
       auth_permits: Arc::new(tokio::sync::Semaphore::new(
         default_max_concurrent_authentications(),
       )),
+      auth_wait: Some(Duration::from_millis(DEFAULT_MAX_AUTHENTICATION_WAIT_MS)),
     }
   }
 }
@@ -558,6 +569,17 @@ impl SagittaService {
   #[must_use]
   pub fn with_max_concurrent_authentications(mut self, max: usize) -> Self {
     self.auth_permits = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+    self
+  }
+
+  /// Set the longest a handshake waits for an authentication slot (see
+  /// [`with_max_concurrent_authentications`](Self::with_max_concurrent_authentications)). One
+  /// that waits longer is refused with `RESOURCE_EXHAUSTED` and the reason `TOO_MANY_HANDSHAKES`,
+  /// so the client can back off and retry. Defaults to
+  /// [`DEFAULT_MAX_AUTHENTICATION_WAIT_MS`]; zero waits as long as it takes.
+  #[must_use]
+  pub fn with_max_authentication_wait(mut self, wait: Duration) -> Self {
+    self.auth_wait = (!wait.is_zero()).then_some(wait);
     self
   }
 
@@ -733,10 +755,21 @@ impl SagittaService {
     // blocking pool, and the semaphore bounds how many run at once. A client that drops
     // mid-handshake lets the decision finish, so a dropped refresh has still replaced its token,
     // but its outcome goes unrecorded.
-    let permit = Arc::clone(&self.auth_permits)
-      .acquire_owned()
-      .await
-      .map_err(|_| Status::unavailable("authentication is unavailable"))?;
+    let acquire = Arc::clone(&self.auth_permits).acquire_owned();
+    let acquired = match self.auth_wait {
+      Some(wait) => tokio::time::timeout(wait, acquire).await,
+      None => Ok(acquire.await),
+    };
+    let permit = match acquired {
+      Ok(permit) => permit.map_err(|_| Status::unavailable("authentication is unavailable"))?,
+      Err(_) => {
+        let outcome = HandshakeOutcome::Busy;
+        crate::rpc_metrics::record_handshake(outcome.label());
+        warn!(outcome = outcome.label(), "handshake_refused");
+        let error = crate::error::limit_error("TOO_MANY_HANDSHAKES", "too many handshakes waiting");
+        return Err(error.into());
+      }
+    };
     let user_store = Arc::clone(&self.user_store);
     let anonymous_handshake = self.anonymous_handshake;
     let metadata = metadata.clone();
@@ -831,15 +864,19 @@ impl SagittaService {
     username: &str,
     password: &str,
   ) -> (HandshakeOutcome, Result<Option<AuthToken>, Status>) {
-    match user_store.authenticate_from(peer, username, password) {
-      Some(user) => {
+    match user_store.try_authenticate_from(peer, username, password) {
+      Err(error) => {
+        warn!(username = %username, "authentication_refused");
+        (HandshakeOutcome::Refused, Err(error.into()))
+      }
+      Ok(Some(user)) => {
         info!(username = %user.username, access = ?user.access, "user_authenticated");
         (
           HandshakeOutcome::Authenticated,
           Ok(Some(user_store.create_token(&user))),
         )
       }
-      None => {
+      Ok(None) => {
         warn!(username = %username, "authentication_failed");
         (
           HandshakeOutcome::InvalidCredentials,
@@ -8565,9 +8602,168 @@ mod tests {
       HandshakeOutcome::UnsupportedScheme,
       HandshakeOutcome::InvalidCredentials,
       HandshakeOutcome::InvalidToken,
+      HandshakeOutcome::Refused,
+      HandshakeOutcome::Busy,
     ];
     let labels: std::collections::HashSet<_> = outcomes.iter().map(|o| o.label()).collect();
     assert_eq!(labels.len(), outcomes.len());
+  }
+
+  /// Refuses every handshake as overloaded, with its own reason.
+  struct SheddingStore;
+
+  impl UserStore for SheddingStore {
+    fn authenticate(&self, _: &str, _: &str) -> Option<crate::User> {
+      unreachable!("the handshake calls try_authenticate_from")
+    }
+
+    fn try_authenticate_from(
+      &self,
+      _: Option<std::net::SocketAddr>,
+      _: &str,
+      _: &str,
+    ) -> crate::Result<Option<crate::User>> {
+      let reason = crate::ErrorReason::new("VERIFY_LIMIT", "store.example.com")
+        .with_retry_after(std::time::Duration::from_millis(50));
+      Err(crate::Error::ResourceExhausted("too many sign-ins".to_string()).with_reason(reason))
+    }
+
+    fn user_for_token(&self, _: &crate::AuthToken) -> Option<crate::User> {
+      None
+    }
+
+    fn create_token(&self, _: &crate::User) -> crate::AuthToken {
+      unreachable!("no user signs in")
+    }
+  }
+
+  /// A store's refusal reaches the client with its code and reason, not as `UNAUTHENTICATED`.
+  #[tokio::test]
+  async fn test_user_store_refusal_reaches_the_client() {
+    use tonic_types::StatusExt;
+
+    let service =
+      SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(SheddingStore))
+        .await;
+    let status = service
+      .authorize_handshake(
+        None,
+        &auth_metadata(Some(&basic_header("admin:secret"))),
+        &[],
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    let info = status.get_details_error_info().expect("reason sent");
+    assert_eq!(info.reason, "VERIFY_LIMIT");
+    assert!(status.get_details_retry_info().is_some());
+
+    // The payload form is refused the same way.
+    let payload = BasicAuth {
+      username: "admin".to_string(),
+      password: "secret".to_string(),
+    }
+    .encode_to_vec();
+    let status = service
+      .authorize_handshake(None, &auth_metadata(None), &payload)
+      .await
+      .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+  }
+
+  /// A store that implements only `authenticate` keeps signing callers in, and refusing wrong
+  /// passwords as `None`, through the default `try_authenticate_from`.
+  #[test]
+  fn test_try_authenticate_from_defaults_to_authenticate_from() {
+    let password = random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    assert!(
+      users
+        .try_authenticate_from(None, "admin", &password)
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+      users
+        .try_authenticate_from(None, "admin", &random_password())
+        .unwrap()
+        .is_none()
+    );
+  }
+
+  /// A handshake that waits for a slot longer than the bound is refused as busy, with sagitta's
+  /// reason, while the one holding the slot still succeeds.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn test_handshake_wait_is_bounded() {
+    use tonic_types::StatusExt;
+
+    let (service, store, password, _) =
+      slow_handshake_service(std::time::Duration::from_millis(500), 1).await;
+    let service = Arc::new(
+      Arc::into_inner(service)
+        .expect("sole owner")
+        .with_max_authentication_wait(std::time::Duration::from_millis(20)),
+    );
+    let header = basic_header(&format!("admin:{password}"));
+
+    let first = {
+      let service = Arc::clone(&service);
+      let header = header.clone();
+      tokio::spawn(async move {
+        service
+          .authorize_handshake(None, &auth_metadata(Some(&header)), &[])
+          .await
+      })
+    };
+    while store.active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+      tokio::task::yield_now().await;
+    }
+
+    let status = service
+      .authorize_handshake(None, &auth_metadata(Some(&header)), &[])
+      .await
+      .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    let info = status.get_details_error_info().expect("reason sent");
+    assert_eq!(info.reason, "TOO_MANY_HANDSHAKES");
+    assert_eq!(info.domain, crate::ERROR_DOMAIN);
+
+    let token = first.await.expect("joined").expect("handshake succeeds");
+    assert!(token.is_some());
+  }
+
+  /// A zero bound waits for a slot as long as it takes.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn test_zero_handshake_wait_is_unbounded() {
+    let (service, _, password, _) =
+      slow_handshake_service(std::time::Duration::from_millis(50), 1).await;
+    let service = Arc::new(
+      Arc::into_inner(service)
+        .expect("sole owner")
+        .with_max_authentication_wait(std::time::Duration::ZERO),
+    );
+    let header = basic_header(&format!("admin:{password}"));
+    let handshakes: Vec<_> = (0..3)
+      .map(|_| {
+        let service = Arc::clone(&service);
+        let header = header.clone();
+        tokio::spawn(async move {
+          service
+            .authorize_handshake(None, &auth_metadata(Some(&header)), &[])
+            .await
+        })
+      })
+      .collect();
+    for handshake in handshakes {
+      assert!(
+        handshake
+          .await
+          .expect("joined")
+          .expect("succeeds")
+          .is_some()
+      );
+    }
   }
 
   /// arrow-rs's `FlightSqlServiceClient` re-handshakes with `Bearer <token>`

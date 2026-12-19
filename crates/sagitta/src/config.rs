@@ -230,6 +230,11 @@ pub struct ServerConfig {
   #[serde(default = "crate::service::default_max_concurrent_authentications")]
   pub max_concurrent_authentications: usize,
 
+  /// The longest a handshake waits for one of those slots, in milliseconds; one that waits longer
+  /// is refused with `RESOURCE_EXHAUSTED` (0 waits as long as it takes).
+  #[serde(default = "default_max_authentication_wait_ms")]
+  pub max_authentication_wait_ms: u64,
+
   /// The most HTTP/2 streams one connection may have open at once; a client holds further calls
   /// until a stream closes. Defaults to 200; `0` is treated as `1`.
   #[serde(default = "default_max_concurrent_streams")]
@@ -364,6 +369,7 @@ impl Default for ServerConfig {
       max_decompressed_message_bytes: default_max_decompressed_message_bytes(),
       max_decoded_stream_bytes: 0,
       max_concurrent_authentications: crate::service::default_max_concurrent_authentications(),
+      max_authentication_wait_ms: default_max_authentication_wait_ms(),
       max_concurrent_streams: default_max_concurrent_streams(),
       max_concurrent_requests_per_connection: default_max_concurrent_requests_per_connection(),
       load_shed: default_load_shed(),
@@ -415,6 +421,10 @@ fn default_http2_adaptive_window() -> bool {
 
 fn default_canonical_types() -> bool {
   true
+}
+
+fn default_max_authentication_wait_ms() -> u64 {
+  crate::service::DEFAULT_MAX_AUTHENTICATION_WAIT_MS
 }
 
 fn default_max_concurrent_streams() -> u32 {
@@ -1177,6 +1187,14 @@ handle_idle_timeout_ms = 1500
 
     let config = Config::parse_toml(toml).unwrap();
     assert_eq!(config.server.max_connection_age_secs, 300);
+  }
+
+  #[test]
+  fn test_max_authentication_wait_default_and_parse() {
+    let config = Config::parse_toml("[server]\nmax_connections = 10\n").unwrap();
+    assert_eq!(config.server.max_authentication_wait_ms, 10_000);
+    let config = Config::parse_toml("[server]\nmax_authentication_wait_ms = 0\n").unwrap();
+    assert_eq!(config.server.max_authentication_wait_ms, 0);
   }
 
   #[test]

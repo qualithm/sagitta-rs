@@ -400,6 +400,9 @@ impl Sagitta {
       .with_interception_limits(self.interception_limits)
       .with_anonymous_handshake(self.anonymous_handshake)
       .with_max_concurrent_authentications(config.server.max_concurrent_authentications)
+      .with_max_authentication_wait(Duration::from_millis(
+        config.server.max_authentication_wait_ms,
+      ))
       .with_demo_rpcs(config.enable_demo_rpcs);
 
     service = service

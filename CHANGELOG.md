@@ -11,11 +11,19 @@ has a Migration section. Every release is on
 - `InterceptContext::schema_only`, set when `CreatePreparedStatement` asks a query only for its
   schema. A `StatementInterceptor` may then plan the query and return its schema with no rows
   instead of running it.
+- `UserStore::try_authenticate_from`, which a store overrides to refuse a handshake for a reason
+  other than the credentials, such as `Error::ResourceExhausted` while it sheds load. The client
+  gets that code and reason instead of `UNAUTHENTICATED`. The default calls `authenticate_from`.
+- `sagitta_flight_rpc_handshakes_total` counts the outcomes `refused` and `busy`.
 
 ### Changed
 
 - The context `CreatePreparedStatement` passes to an interceptor now has `schema_only` set, so an
   interceptor comparing whole contexts sees a different value there than at execution.
+- A handshake waits at most `server.max_authentication_wait_ms` (default 10 s;
+  `SagittaService::with_max_authentication_wait`) for an authentication slot, then is refused
+  with `RESOURCE_EXHAUSTED` and the reason `TOO_MANY_HANDSHAKES`. Set 0 to wait as long as it
+  takes, as before.
 
 ## 0.23.0
 
