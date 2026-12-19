@@ -172,7 +172,9 @@ pub struct InterceptContext {
   /// Set when `CreatePreparedStatement` asks a query's schema: the engine keeps
   /// only [`QueryInterception::schema`] and drops the rows unread. An
   /// interceptor may plan the query and return its schema with no batches
-  /// instead of running it. Every call that runs a query leaves it `false`.
+  /// instead of running it. sagitta's own calls that run a query leave it `false`; a
+  /// context passed to an `execute_*_with_context` or `get_*_data_stream_with_context`
+  /// method must leave it `false` too, or its rows may be dropped.
   pub schema_only: bool,
 }
 
