@@ -49,6 +49,9 @@ jobs:
       deps: ${{ steps.deps.outputs.deps == 'true' }}
       image: ${{ steps.f.outputs.image == 'true' && steps.dockerfile.outputs.present == 'true' }}
       integration: ${{ steps.integration.outputs.integration == 'true' }}
+      compat:
+        ${{ steps.integration.outputs.integration == 'true' && steps.compat-action.outputs.present
+        == 'true' }}
       crates: ${{ steps.crates.outputs.crates }}
       msrv: ${{ steps.crates.outputs.msrv }}
       weekly: ${{ steps.tier.outputs.weekly == 'true' }}
@@ -98,6 +101,12 @@ jobs:
           || github.event_name == 'merge_group')
         with:
           filters: .github/actions/integration/filters.yaml
+      # A check that needs no backend, such as whether the release on main
+      # reads what this branch writes, runs beside it as its own local action.
+      - id: compat-action
+        run:
+          echo "present=$([ -f .github/actions/compat/action.yaml ] && echo true || echo false)" >>
+          "$GITHUB_OUTPUT"
       # A dependency change must pass the advisory scan before it merges.
       - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
         id: deps
@@ -873,10 +882,24 @@ jobs:
     needs: changes
     if: needs.changes.outputs.integration == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # A cold debug build of varv-rs's S3 tests alone takes about 48 minutes
+    # (qualithm/pm#7412).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: ./.github/actions/integration
+
+  # The integration change's checks that need no backend, run beside it on a
+  # larger runner rather than after its tests (qualithm/pm#7437).
+  compat:
+    name: Compatibility
+    needs: changes
+    if: needs.changes.outputs.compat == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: ./.github/actions/compat
 
   # Runs only when a job failed or was cancelled, and fails then. On a green
   # run it skips, which bills nothing and still satisfies the required check:
@@ -897,7 +920,8 @@ jobs:
         benchmarks,
         dependency-check,
         image-build,
-        integration
+        integration,
+        compat
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
