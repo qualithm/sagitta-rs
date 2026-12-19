@@ -125,8 +125,8 @@ pub use rpc_metrics::{
 };
 pub use server::Sagitta;
 pub use service::{
-  CustomAction, ExchangeHandler, ExchangeInput, ExchangeOutput, SagittaService,
-  SagittaServiceBuilder, default_max_concurrent_authentications,
+  CustomAction, DEFAULT_MAX_AUTHENTICATION_WAIT_MS, ExchangeHandler, ExchangeInput, ExchangeOutput,
+  SagittaService, SagittaServiceBuilder, default_max_concurrent_authentications,
 };
 pub use sql::{
   DEFAULT_HANDLE_IDLE_TIMEOUT, DEFAULT_MAX_PREPARED_STATEMENTS_PER_PRINCIPAL,

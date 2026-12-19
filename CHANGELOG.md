@@ -6,16 +6,33 @@ has a Migration section. Every release is on
 
 ## 0.24.0
 
+### Breaking
+
+- A handshake waits at most `server.max_authentication_wait_ms` (default 10 s;
+  `SagittaService::with_max_authentication_wait`) for an authentication slot, then is refused
+  with `RESOURCE_EXHAUSTED` and the reason `TOO_MANY_HANDSHAKES`. A token refresh waits for the
+  same slots, so it can be refused the same way.
+
 ### Added
 
 - `InterceptContext::schema_only`, set when `CreatePreparedStatement` asks a query only for its
   schema. A `StatementInterceptor` may then plan the query and return its schema with no rows
   instead of running it.
+- `UserStore::try_authenticate_from`, which a store overrides to refuse a handshake for a reason
+  other than the credentials, such as `Error::ResourceExhausted` while it sheds load. The client
+  gets that code and reason instead of `UNAUTHENTICATED`. The default calls `authenticate_from`.
+- `sagitta_flight_rpc_handshakes_total` counts the outcomes `refused` and `busy`.
 
 ### Changed
 
 - The context `CreatePreparedStatement` passes to an interceptor now has `schema_only` set, so an
   interceptor comparing whole contexts sees a different value there than at execution.
+
+### Migration
+
+- Set `server.max_authentication_wait_ms = 0`, or `with_max_authentication_wait(Duration::ZERO)`,
+  to keep the unbounded wait. Otherwise retry a handshake refused with `TOO_MANY_HANDSHAKES`.
+- A store that wraps another and forwards `authenticate_from` forwards `try_authenticate_from` too.
 
 ## 0.23.0
 
