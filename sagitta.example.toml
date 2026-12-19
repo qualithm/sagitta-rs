@@ -49,6 +49,9 @@ max_decompressed_message_bytes = 268435456
 max_decoded_stream_bytes = 0
 # Most handshakes that check a password at once; the rest wait (defaults to one per CPU)
 # max_concurrent_authentications = 8
+# Longest a handshake waits for one of those, in milliseconds, before it is refused with
+# RESOURCE_EXHAUSTED (0 waits as long as it takes)
+# max_authentication_wait_ms = 10000
 # Most HTTP/2 streams one connection may have open; the client holds further calls until one
 # closes (0 is treated as 1)
 # max_concurrent_streams = 200
