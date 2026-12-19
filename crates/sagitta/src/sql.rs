@@ -2318,7 +2318,12 @@ impl SqlEngine {
       let param_schema = params::parameter_schema(plan.as_ref(), parameter_count);
       (None, Some(param_schema))
     } else {
-      let (schema, plan) = match self.intercept_query(ctx, query).await? {
+      // Only the schema is kept, so the interceptor may plan without running.
+      let schema_only = InterceptContext {
+        schema_only: true,
+        ..ctx.clone()
+      };
+      let (schema, plan) = match self.intercept_query(&schema_only, query).await? {
         Some(interception) => {
           // The interceptor answers the query; DataFusion only types its
           // parameters, where it can plan it.
@@ -4517,8 +4522,76 @@ mod tests {
       .unwrap();
     prepared_update(&engine, &update, &alice).await.unwrap();
 
+    // Only the create asks for the schema alone.
+    let creating = InterceptContext {
+      schema_only: true,
+      ..alice.clone()
+    };
     let seen = interceptor.seen.lock().unwrap().clone();
-    assert_eq!(seen, vec![alice; 4]);
+    assert_eq!(seen, vec![creating, alice.clone(), alice.clone(), alice]);
+  }
+
+  #[tokio::test]
+  async fn test_prepared_create_takes_a_schema_only_answer() {
+    use futures::TryStreamExt;
+
+    /// Answers a schema-only call with the schema and no rows, and counts executions.
+    #[derive(Default)]
+    struct Planner {
+      executions: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::interceptor::StatementInterceptor for Planner {
+      async fn intercept_update(&self, _sql: &str) -> SqlResult<Option<i64>> {
+        Ok(None)
+      }
+
+      async fn intercept_query(&self, _sql: &str) -> SqlResult<Option<QueryInterception>> {
+        Ok(None)
+      }
+
+      async fn intercept_query_with_context(
+        &self,
+        ctx: &InterceptContext,
+        _sql: &str,
+      ) -> SqlResult<Option<QueryInterception>> {
+        let batch = PolicyInterceptor::filtered();
+        if ctx.schema_only {
+          return Ok(Some(QueryInterception::new(batch.schema(), vec![])));
+        }
+        *self.executions.lock().unwrap() += 1;
+        Ok(Some(QueryInterception::new(batch.schema(), vec![batch])))
+      }
+    }
+
+    let mut engine = create_test_engine().await;
+    let planner = Arc::new(Planner::default());
+    engine.set_interceptor(planner.clone());
+    let alice = as_user("alice");
+
+    let request = ActionCreatePreparedStatementRequest {
+      query: SELECT_TABLE.to_string(),
+      transaction_id: None,
+    };
+    let created = engine
+      .create_prepared_statement_with_context(&request, &alice)
+      .await
+      .unwrap();
+    let expected = PolicyInterceptor::filtered().schema();
+    assert_eq!(created.dataset_schema.as_ref(), Some(&expected));
+    assert_eq!(*planner.executions.lock().unwrap(), 0);
+
+    prepared_info(&engine, &created.handle, &alice)
+      .await
+      .unwrap();
+    let (_, stream) = engine
+      .get_prepared_statement_data_stream_with_context(&created.handle, &alice)
+      .await
+      .unwrap();
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(*planner.executions.lock().unwrap(), 1);
   }
 
   #[tokio::test]

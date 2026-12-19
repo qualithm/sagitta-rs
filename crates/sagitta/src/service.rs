@@ -939,7 +939,7 @@ impl SagittaService {
     InterceptContext {
       principal: Some(user.username.clone()),
       read_only: !user.can_write(),
-      default_schema: None,
+      ..InterceptContext::default()
     }
   }
 
@@ -7691,10 +7691,15 @@ mod tests {
       .unwrap_err();
     assert!(err.message().contains("delete refused"), "{err}");
 
-    // Every prepared path saw the authenticated caller.
+    // Every prepared path saw the authenticated caller; only the create asked
+    // for the schema alone.
+    let creating = InterceptContext {
+      schema_only: true,
+      ..caller("bob")
+    };
     assert_eq!(
       recorder.seen.lock().unwrap().clone(),
-      vec![caller("bob"); 4]
+      vec![creating, caller("bob"), caller("bob"), caller("bob")]
     );
   }
 
