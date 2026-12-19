@@ -25,7 +25,10 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
   credentials, so a client that always handshakes first cannot use certificate-only auth.
   Handshake checks credentials through `UserStore::authenticate_from`, which also receives the
   caller's socket address (`None` without one, such as over a Unix socket), so a store can key
-  failure backoff on the peer; the default ignores it and calls `authenticate`
+  failure backoff on the peer; the default ignores it and calls `authenticate`. A store that
+  overrides `UserStore::try_authenticate_from` can refuse a handshake with its own error, such as
+  `RESOURCE_EXHAUSTED` while it sheds load, so the client backs off rather than treating it as bad
+  credentials
 - **Custom actions** — extend `DoAction`/`ListActions` with application-specific handlers via the
   `CustomAction` trait
 - **TLS & mTLS** — optional transport security with configurable client certificate requirements
@@ -120,6 +123,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `max_decompressed_message_bytes`        | `268435456`     | Most one compressed Arrow IPC message may decompress to                            |
 | `[server]`   | `max_decoded_stream_bytes`              | `0`             | Most one DoPut, DoExchange or parameter stream may decode to (0 = unlimited)       |
 | `[server]`   | `max_concurrent_authentications`        | CPU count       | Most handshakes checking passwords at once; the rest wait                          |
+| `[server]`   | `max_authentication_wait_ms`            | `10000`         | Longest a handshake waits for that, then `RESOURCE_EXHAUSTED` (0 = no limit)       |
 | `[server]`   | `max_concurrent_streams`                | `200`           | Most HTTP/2 streams per connection; the client holds further calls (0 = 1)         |
 | `[server]`   | `max_concurrent_requests_per_connection` | `200`           | Calls per connection whose handler has not returned (0 = 1); keep ≥ `max_concurrent_streams` |
 | `[server]`   | `load_shed`                             | `true`          | Refuse a call over that limit at once with `RESOURCE_EXHAUSTED` (not retried)      |
@@ -258,7 +262,7 @@ status details (a `google.rpc.ErrorInfo`). sagitta's own reasons have the domain
 | `ALREADY_EXISTS`                        | `TABLE_ALREADY_EXISTS`                                                                        |
 | `UNIMPLEMENTED`                         | `UNSUPPORTED_COMMAND`, `TRANSACTIONS_UNSUPPORTED`                                             |
 | `FAILED_PRECONDITION`                   | `SCHEMA_CHANGED`                                                                              |
-| `RESOURCE_EXHAUSTED`, so wait and retry | `TOO_MANY_REQUESTS`, `TOO_MANY_STATEMENTS`, `TOO_MANY_PREPARED_STATEMENTS`                    |
+| `RESOURCE_EXHAUSTED`, so wait and retry | `TOO_MANY_REQUESTS`, `TOO_MANY_STATEMENTS`, `TOO_MANY_PREPARED_STATEMENTS`, `TOO_MANY_HANDSHAKES` |
 | `RESOURCE_EXHAUSTED`, so ask for less   | `QUERY_MEMORY_LIMIT`, `STATEMENT_TOO_LARGE`, `MESSAGE_TOO_LARGE`                              |
 | `DEADLINE_EXCEEDED`                     | `QUERY_TIMEOUT`                                                                               |
 
