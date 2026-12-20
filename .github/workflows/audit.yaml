@@ -216,10 +216,12 @@ jobs:
       github.event_name != 'pull_request' && (github.event_name == 'workflow_dispatch' ||
       github.event.schedule == '0 6 * * 1')
     runs-on: ubuntu-24.04
-    # The largest builds take most of an hour on two jobs, before the fuzz time.
-    timeout-minutes: 90
+    # A cold build of the largest trees takes over an hour on two jobs, before the fuzz time. The
+    # build and fuzz share FUZZ_BUDGET_SECONDS, so the job keeps time for its report steps.
+    timeout-minutes: 160
     env:
       FUZZ_SECONDS: 600
+      FUZZ_BUDGET_SECONDS: 8400
       FUZZ_TOOLCHAIN: nightly-2026-10-01
       # The prebuilt cargo-fuzz is a static musl binary and would default to its own target.
       FUZZ_TARGET_TRIPLE: x86_64-unknown-linux-gnu
@@ -278,6 +280,42 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
+          deadline=$(( $(date +%s) + FUZZ_BUDGET_SECONDS ))
+          # Runs a command until the shared deadline; 124 when it runs out of time.
+          bounded() {
+            local left=$(( deadline - $(date +%s) ))
+            [ "$left" -gt 0 ] || return 124
+            timeout --kill-after=60 "$left" "$@"
+          }
+          section() {
+            {
+              echo "### $1"
+              echo
+              echo '```'
+              grep -v '^#[0-9]' "$2" | tail -40
+              echo '```'
+              echo
+            } >> fuzz-report.md
+          }
+          out_of_time() {
+            echo "timed-out=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "### $1"
+              echo
+              echo "Ran out of the ${FUZZ_BUDGET_SECONDS}-second budget for the build and fuzz time."
+              echo
+            } >> fuzz-report.md
+          }
+          # Build every target first, so a slow build reports as the build running out of time.
+          bounded cargo "+$FUZZ_TOOLCHAIN" fuzz build --target "$FUZZ_TARGET_TRIPLE" --sanitizer "$FUZZ_SANITIZER" 2>&1 | tee build.log
+          rc=$?
+          if [ "$rc" -eq 124 ]; then
+            out_of_time "build"
+            exit 1
+          elif [ "$rc" -ne 0 ]; then
+            section "build" build.log
+            exit 1
+          fi
           status=0
           for target in $(cargo "+$FUZZ_TOOLCHAIN" fuzz list); do
             echo "::group::${target}"
@@ -286,16 +324,15 @@ jobs:
             dirs=("fuzz/corpus/${target}")
             mkdir -p "${dirs[0]}"
             [ -d "fuzz/seeds/${target}" ] && dirs+=("fuzz/seeds/${target}")
-            if ! cargo "+$FUZZ_TOOLCHAIN" fuzz run --target "$FUZZ_TARGET_TRIPLE" --sanitizer "$FUZZ_SANITIZER" "$target" "${dirs[@]}" -- -max_total_time="$FUZZ_SECONDS" 2>&1 | tee fuzz.log; then
+            bounded cargo "+$FUZZ_TOOLCHAIN" fuzz run --target "$FUZZ_TARGET_TRIPLE" --sanitizer "$FUZZ_SANITIZER" "$target" "${dirs[@]}" -- -max_total_time="$FUZZ_SECONDS" 2>&1 | tee fuzz.log
+            rc=$?
+            if [ "$rc" -eq 124 ]; then
               status=1
-              {
-                echo "### ${target}"
-                echo
-                echo '```'
-                grep -v '^#[0-9]' fuzz.log | tail -40
-                echo '```'
-                echo
-              } >> fuzz-report.md
+              out_of_time "${target}"
+            elif [ "$rc" -ne 0 ]; then
+              status=1
+              echo "found-crasher=true" >> "$GITHUB_OUTPUT"
+              section "${target}" fuzz.log
             fi
             echo "::endgroup::"
           done
@@ -324,11 +361,23 @@ jobs:
         if: steps.scan.outcome == 'failure'
         env:
           ARTIFACT_URL: ${{ steps.crashers.outputs.artifact-url }}
+          TIMED_OUT: ${{ steps.scan.outputs.timed-out }}
+          FOUND_CRASHER: ${{ steps.scan.outputs.found-crasher }}
         run: |
+          if [ "$TIMED_OUT" = "true" ] && [ "$FOUND_CRASHER" != "true" ]; then
+            echo "title=the fuzz run ran out of time" >> "$GITHUB_OUTPUT"
+          else
+            echo "title=a fuzz target found a crasher" >> "$GITHUB_OUTPUT"
+          fi
           {
             echo "body<<FUZZ_REPORT_EOF"
-            echo "A fuzz target failed. Download the crashers (${ARTIFACT_URL}) into fuzz/artifacts,"
-            echo "then reproduce with \`cargo +${FUZZ_TOOLCHAIN} fuzz run --target ${FUZZ_TARGET_TRIPLE} --sanitizer ${FUZZ_SANITIZER} <target> fuzz/artifacts/<target>/<file>\`."
+            if [ "$TIMED_OUT" = "true" ] && [ "$FOUND_CRASHER" != "true" ]; then
+              echo "The fuzz run ran out of time before every target finished. Raise FUZZ_BUDGET_SECONDS"
+              echo "and the job's timeout-minutes together, or lower FUZZ_SECONDS."
+            else
+              echo "A fuzz target failed. Download the crashers (${ARTIFACT_URL}) into fuzz/artifacts,"
+              echo "then reproduce with \`cargo +${FUZZ_TOOLCHAIN} fuzz run --target ${FUZZ_TARGET_TRIPLE} --sanitizer ${FUZZ_SANITIZER} <target> fuzz/artifacts/<target>/<file>\`."
+            fi
             echo
             cat fuzz-report.md
             echo "FUZZ_REPORT_EOF"
@@ -350,7 +399,7 @@ jobs:
         uses: ./.github/actions/report-scan-failure
         with:
           mode: report
-          title: "${{ github.event.repository.name }}: a fuzz target found a crasher"
+          title: "${{ github.event.repository.name }}: ${{ steps.report.outputs.title }}"
           body: ${{ steps.report.outputs.body }}
           github-token: ${{ steps.app-token.outputs.token }}
       - name: Resolve stale failure issue
@@ -361,6 +410,15 @@ jobs:
         with:
           mode: resolve
           title: "${{ github.event.repository.name }}: a fuzz target found a crasher"
+          github-token: ${{ steps.app-token.outputs.token }}
+      - name: Resolve stale time-out issue
+        if:
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          (steps.scan.outcome == 'success')
+        uses: ./.github/actions/report-scan-failure
+        with:
+          mode: resolve
+          title: "${{ github.event.repository.name }}: the fuzz run ran out of time"
           github-token: ${{ steps.app-token.outputs.token }}
       - name: Fail job if the scan failed
         if: steps.scan.outcome == 'failure'
