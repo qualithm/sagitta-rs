@@ -261,6 +261,20 @@ pub trait ExchangeHandler: Send + Sync {
   ) -> Result<ExchangeOutput, Status>;
 }
 
+/// A request carried more than one `authorization` value.
+#[derive(Debug)]
+struct RepeatedAuthorization;
+
+/// Split an `authorization` value into its scheme and credential.
+///
+/// The scheme ends at the first run of whitespace (RFC 9110 section 11.1); the credential is
+/// trimmed. Returns `None` when either part is empty.
+fn split_authorization(value: &str) -> Option<(&str, &str)> {
+  let (scheme, credential) = value.trim().split_once(char::is_whitespace)?;
+  let credential = credential.trim();
+  (!scheme.is_empty() && !credential.is_empty()).then_some((scheme, credential))
+}
+
 /// Arrow Flight service implementation for Sagitta.
 ///
 /// Handles all Flight and Flight SQL RPCs with pluggable storage,
@@ -707,13 +721,28 @@ impl SagittaService {
     self
   }
 
-  /// Extract Bearer token from request metadata.
+  /// Extract the bearer token from a request's single `authorization` value.
   ///
-  /// Looks for `authorization` header with `Bearer <token>` format.
+  /// The scheme is matched without regard to case. Returns `None` when the header is absent,
+  /// repeated, not a bearer token or has no credential.
   fn extract_bearer_token<T>(request: &Request<T>) -> Option<AuthToken> {
-    let auth_header = request.metadata().get("authorization")?;
-    let auth_str = auth_header.to_str().ok()?;
-    auth_str.strip_prefix("Bearer ").map(AuthToken::new)
+    let value = Self::single_authorization(request.metadata()).ok()??;
+    let (scheme, credential) = split_authorization(value.to_str().ok()?)?;
+    scheme
+      .eq_ignore_ascii_case("bearer")
+      .then(|| AuthToken::new(credential))
+  }
+
+  /// The request's `authorization` value, `None` when absent, or an error when it is repeated.
+  fn single_authorization(
+    metadata: &tonic::metadata::MetadataMap,
+  ) -> Result<Option<&tonic::metadata::AsciiMetadataValue>, RepeatedAuthorization> {
+    let mut values = metadata.get_all("authorization").iter();
+    let first = values.next();
+    if values.next().is_some() {
+      return Err(RepeatedAuthorization);
+    }
+    Ok(first)
   }
 
   /// Read the `authorization` header a Handshake carries.
@@ -724,18 +753,23 @@ impl SagittaService {
   fn handshake_header(
     metadata: &tonic::metadata::MetadataMap,
   ) -> Result<HandshakeHeader, HandshakeOutcome> {
-    let Some(value) = metadata.get("authorization") else {
+    let value =
+      Self::single_authorization(metadata).map_err(|_| HandshakeOutcome::MalformedCredentials)?;
+    let Some(value) = value else {
       return Ok(HandshakeHeader::Absent);
     };
     let value = value
       .to_str()
       .map_err(|_| HandshakeOutcome::MalformedCredentials)?;
-    if let Some(token) = value.strip_prefix("Bearer ") {
-      return Ok(HandshakeHeader::Bearer(AuthToken::new(token)));
+    let (scheme, credential) =
+      split_authorization(value).ok_or(HandshakeOutcome::MalformedCredentials)?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+      return Ok(HandshakeHeader::Bearer(AuthToken::new(credential)));
     }
-    let encoded = value
-      .strip_prefix("Basic ")
-      .ok_or(HandshakeOutcome::UnsupportedScheme)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+      return Err(HandshakeOutcome::UnsupportedScheme);
+    }
+    let encoded = credential;
     let malformed = |_| HandshakeOutcome::MalformedCredentials;
     let decoded = BASE64_STANDARD.decode(encoded).map_err(malformed)?;
     let decoded = String::from_utf8(decoded).map_err(|_| HandshakeOutcome::MalformedCredentials)?;
@@ -962,6 +996,11 @@ impl SagittaService {
   #[allow(clippy::result_large_err)]
   fn authenticated_user<T>(&self, request: &Request<T>) -> Result<User, Status> {
     if request.metadata().contains_key("authorization") {
+      if Self::single_authorization(request.metadata()).is_err() {
+        return Err(Status::unauthenticated(
+          "more than one authorization header",
+        ));
+      }
       let token = Self::extract_bearer_token(request)
         .ok_or_else(|| Status::unauthenticated("authorization header is not a bearer token"))?;
       return self
@@ -2798,6 +2837,90 @@ mod tests {
     assert!(result.is_err());
     let status = result.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
+  }
+
+  #[test]
+  fn test_extract_bearer_token_reads_any_case_and_spacing() {
+    use tonic::metadata::MetadataValue;
+
+    for value in [
+      "bearer test-token",
+      "BEARER test-token",
+      "Bearer  test-token",
+      "Bearer\ttest-token ",
+    ] {
+      let mut request = Request::new(());
+      request
+        .metadata_mut()
+        .insert("authorization", MetadataValue::try_from(value).unwrap());
+      let token = SagittaService::extract_bearer_token(&request);
+      assert_eq!(
+        token.as_ref().map(AuthToken::as_str),
+        Some("test-token"),
+        "{value:?}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_authenticate_request_reads_a_lowercase_scheme() {
+    use crate::MemoryStore;
+    use tonic::metadata::MetadataValue;
+
+    let store = Arc::new(MemoryStore::new());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
+    let admin = user_store
+      .authenticate("admin", &users.admin_password)
+      .unwrap();
+    let token = user_store.create_token(&admin);
+    let service = SagittaService::with_user_store(store, user_store).await;
+
+    let mut request = Request::new(());
+    request.metadata_mut().insert(
+      "authorization",
+      MetadataValue::try_from(format!("bearer  {token}")).unwrap(),
+    );
+    assert_eq!(
+      service.authenticate_request(&request).unwrap().username,
+      "admin"
+    );
+  }
+
+  #[tokio::test]
+  async fn test_authenticate_request_refusals_say_why() {
+    use crate::MemoryStore;
+    use tonic::metadata::MetadataValue;
+
+    let store = Arc::new(MemoryStore::new());
+    let service = SagittaService::builder(store).build().await;
+    let refusal = |values: &[&str]| {
+      let mut request = Request::new(());
+      for value in values {
+        request
+          .metadata_mut()
+          .append("authorization", MetadataValue::try_from(*value).unwrap());
+      }
+      let status = service.authenticate_request(&request).unwrap_err();
+      assert_eq!(status.code(), tonic::Code::Unauthenticated);
+      status.message().to_string()
+    };
+
+    let messages = [
+      refusal(&[]),
+      refusal(&["Digest abc"]),
+      refusal(&["Bearer unknown-token"]),
+      refusal(&["Bearer a", "Bearer b"]),
+    ];
+    assert_eq!(
+      messages,
+      [
+        "missing authorization header",
+        "authorization header is not a bearer token",
+        "invalid or expired token",
+        "more than one authorization header",
+      ]
+    );
   }
 
   #[tokio::test]
@@ -8285,6 +8408,35 @@ mod tests {
   }
 
   #[test]
+  fn test_handshake_header_reads_schemes_in_any_case() {
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(Some("basic YTpi"))),
+      Ok(HandshakeHeader::Basic("a".to_string(), "b".to_string()))
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(Some("BEARER  abc "))),
+      Ok(HandshakeHeader::Bearer(AuthToken::new("abc")))
+    );
+  }
+
+  #[test]
+  fn test_handshake_header_refuses_a_repeated_or_empty_header() {
+    let mut repeated = auth_metadata(Some("Bearer abc"));
+    repeated.append(
+      "authorization",
+      tonic::metadata::MetadataValue::from_static("Bearer def"),
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&repeated),
+      Err(HandshakeOutcome::MalformedCredentials)
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(Some("Bearer"))),
+      Err(HandshakeOutcome::MalformedCredentials)
+    );
+  }
+
+  #[test]
   fn test_handshake_header_refuses_malformed_and_other_schemes() {
     let non_utf8 = format!("Basic {}", BASE64_STANDARD.encode([0xff, 0xfe, b':']));
     for value in [
@@ -8307,7 +8459,7 @@ mod tests {
       SagittaService::handshake_header(&non_ascii),
       Err(HandshakeOutcome::MalformedCredentials)
     );
-    for value in ["Digest abc", "basic YTpi", "Token abc"] {
+    for value in ["Digest abc", "Token abc"] {
       assert_eq!(
         SagittaService::handshake_header(&auth_metadata(Some(value))),
         Err(HandshakeOutcome::UnsupportedScheme),
