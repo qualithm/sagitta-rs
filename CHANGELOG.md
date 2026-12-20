@@ -4,9 +4,20 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
-## 0.25.1
+## 0.26.0
+
+### Breaking
+
+- `ListFlights` matches its criteria as a path prefix on whole segments, where it matched any
+  substring of the path: `test` lists `test/a` but no longer `contest/x` or `metrics/latest_test`.
+  `Store::list` now receives the first segment of the criteria.
 
 ### Changed
+
+- An `authorization` scheme is read in any case and with any spacing, and a request with two
+  `authorization` values is refused.
+- GetSqlInfo reports the Arrow version sagitta is built with, and adds identifier case, DDL support,
+  null ordering, keywords, column aliasing and name length limits.
 
 - `ALTER TABLE ... ADD COLUMN` gives a column the type `CREATE TABLE` gives the same declaration:
   `VARCHAR` and `TEXT` become `Utf8View` and `TIMESTAMP` becomes nanoseconds, where ALTER used
@@ -15,6 +26,11 @@ has a Migration section. Every release is on
 ### Fixed
 
 - The published crate includes the licence text and leaves out the benches.
+
+### Migration
+
+- A client that relied on substring criteria lists with an empty expression and filters the paths
+  itself.
 
 ## 0.25.0
 
