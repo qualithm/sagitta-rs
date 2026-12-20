@@ -4,6 +4,18 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.25.1
+
+### Changed
+
+- `ALTER TABLE ... ADD COLUMN` gives a column the type `CREATE TABLE` gives the same declaration:
+  `VARCHAR` and `TEXT` become `Utf8View` and `TIMESTAMP` becomes nanoseconds, where ALTER used
+  `Utf8` and microseconds. It now also takes `DECIMAL`, `TIME` and `TIMESTAMP WITH TIME ZONE`.
+
+### Fixed
+
+- The published crate includes the licence text and leaves out the benches.
+
 ## 0.25.0
 
 ### Breaking

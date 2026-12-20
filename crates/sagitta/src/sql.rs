@@ -6037,10 +6037,6 @@ mod tests {
       ("ALTER TABLE test.m DROP COLUMN gone", false),
       ("ALTER TABLE test.m DROP COLUMN id, DROP COLUMN v", false),
       ("ALTER TABLE test.m ADD COLUMN z WHATEVER", false),
-      (
-        "ALTER TABLE test.m ADD COLUMN z TIMESTAMP WITH TIME ZONE",
-        false,
-      ),
     ] {
       let result = try_update(&engine, query).await;
       if unsupported {
@@ -6250,48 +6246,96 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_alter_table_maps_column_types() {
+  async fn test_alter_table_gives_the_types_create_table_gives() {
     let (store, engine) = create_upsert_engine(&["id"], vec![]).await;
+    let columns = [
+      "INT",
+      "BIGINT",
+      "SMALLINT",
+      "TINYINT",
+      "FLOAT",
+      "DOUBLE",
+      "DOUBLE PRECISION",
+      "BOOLEAN",
+      "VARCHAR",
+      "VARCHAR(20)",
+      "TEXT",
+      "BYTEA",
+      "DATE",
+      "TIME",
+      "TIMESTAMP",
+      "TIMESTAMP WITH TIME ZONE",
+      "DECIMAL(10,2)",
+    ];
+    let definitions: Vec<String> = columns
+      .iter()
+      .enumerate()
+      .map(|(i, sql)| format!("c{i} {sql}"))
+      .collect();
 
     run_update(
       &engine,
-      "ALTER TABLE test.m ADD COLUMN a INT, ADD COLUMN b BIGINT, ADD COLUMN c SMALLINT, \
-       ADD COLUMN d TINYINT, ADD COLUMN e FLOAT, ADD COLUMN f DOUBLE, ADD COLUMN g BOOLEAN, \
-       ADD COLUMN h TEXT, ADD COLUMN i BYTEA, ADD COLUMN j DATE, ADD COLUMN k TIMESTAMP, \
-       ADD COLUMN l VARCHAR(20), ADD COLUMN n INTEGER NOT NULL, \
-       ADD COLUMN o UTF8, ADD COLUMN p DOUBLE PRECISION, ADD COLUMN q INT8",
+      &format!("CREATE TABLE test.created ({})", definitions.join(", ")),
     )
     .await;
+    let adds: Vec<String> = definitions
+      .iter()
+      .map(|d| format!("ADD COLUMN {d}"))
+      .collect();
+    run_update(&engine, &format!("ALTER TABLE test.m {}", adds.join(", "))).await;
 
+    let types = |name: &str| {
+      let store = store.clone();
+      let path = DataPath::new(vec!["test".to_string(), name.to_string()]);
+      async move {
+        let schema = store.get_schema(&path).await.unwrap();
+        schema
+          .fields()
+          .iter()
+          .filter(|f| f.name().starts_with('c'))
+          .map(|f| (f.name().clone(), f.data_type().clone()))
+          .collect::<Vec<_>>()
+      }
+    };
+    let created = types("created").await;
+    assert_eq!(created.len(), columns.len());
+    assert_eq!(types("m").await, created);
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_keeps_the_schema_metadata() {
+    use std::collections::HashMap;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let metadata = HashMap::from([("origin".to_string(), "pyarrow".to_string())]);
+    let schema = Arc::new(Schema::new_with_metadata(
+      vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+      ],
+      metadata.clone(),
+    ));
+    let path = DataPath::new(vec!["test".to_string(), "meta".to_string()]);
+    store.put(path.clone(), schema, vec![]).await.unwrap();
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+
+    for statement in [
+      "ALTER TABLE test.meta ADD COLUMN w BIGINT",
+      "ALTER TABLE test.meta DROP COLUMN v",
+      "ALTER TABLE test.meta RENAME COLUMN w TO x",
+    ] {
+      run_update(&engine, statement).await;
+      let schema = store.get_schema(&path).await.unwrap();
+      assert_eq!(schema.metadata(), &metadata, "{statement}");
+    }
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_keeps_a_not_null_added_to_an_empty_table() {
+    let (store, engine) = create_upsert_engine(&["id"], vec![]).await;
+    run_update(&engine, "ALTER TABLE test.m ADD COLUMN n INTEGER NOT NULL").await;
     let path = DataPath::new(vec!["test".to_string(), "m".to_string()]);
     let schema = store.get_schema(&path).await.unwrap();
-    let types: Vec<DataType> = schema
-      .fields()
-      .iter()
-      .skip(1)
-      .map(|f| f.data_type().clone())
-      .collect();
-    assert_eq!(
-      types,
-      vec![
-        DataType::Int32,
-        DataType::Int64,
-        DataType::Int16,
-        DataType::Int8,
-        DataType::Float32,
-        DataType::Float64,
-        DataType::Boolean,
-        DataType::Utf8,
-        DataType::Binary,
-        DataType::Date32,
-        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
-        DataType::Utf8,
-        DataType::Int32,
-        DataType::Utf8,
-        DataType::Float64,
-        DataType::Int64,
-      ]
-    );
     assert!(!schema.field_with_name("n").unwrap().is_nullable());
   }
 
@@ -9082,7 +9126,7 @@ mod tests {
     let schema_after = store.get_schema(&path).await.unwrap();
     assert_eq!(schema_after.fields().len(), 3);
     assert_eq!(schema_after.field(2).name(), "new_col");
-    assert_eq!(schema_after.field(2).data_type(), &DataType::Utf8);
+    assert_eq!(schema_after.field(2).data_type(), &DataType::Utf8View);
 
     // Data should still be there with nulls in new column
     let batches: Vec<_> = {
