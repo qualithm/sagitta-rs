@@ -20,9 +20,10 @@ has a Migration section. Every release is on
   `authorization` values is refused.
 - `MemoryStore` reports a poisoned lock as `Error::Internal`, not the retryable `Error::Aborted`,
   and the `Store` docs name the error each method returns.
+- A statement query's `FlightInfo` echoes its command as the descriptor only up to 64 KiB, so a
+  long query's answer stays under a client's decode limit.
 - GetSqlInfo reports the Arrow version sagitta is built with, and adds identifier case, DDL support,
   null ordering, keywords, column aliasing and name length limits.
-
 - `ALTER TABLE ... ADD COLUMN` gives a column the type `CREATE TABLE` gives the same declaration:
   `VARCHAR` and `TEXT` become `Utf8View` and `TIMESTAMP` becomes nanoseconds, where ALTER used
   `Utf8` and microseconds. It now also takes `DECIMAL`, `TIME` and `TIMESTAMP WITH TIME ZONE`.
