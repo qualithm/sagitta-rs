@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, new_null_array};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::sql::sqlparser::ast::{
-  AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DataType as SqlDataType, TimezoneInfo,
+  AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DataType as SqlDataType,
 };
 use futures::TryStreamExt;
 use tracing::info;
@@ -27,49 +27,6 @@ enum Source {
 /// The altered table's fields, each with where its values come from.
 type Layout = Vec<(Field, Source)>;
 
-/// The Arrow type a column definition's SQL type names.
-fn arrow_type(data_type: &SqlDataType) -> SqlResult<DataType> {
-  let arrow = match data_type {
-    SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::Int32 => {
-      DataType::Int32
-    }
-    SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => DataType::Int64,
-    SqlDataType::SmallInt(_) | SqlDataType::Int2(_) | SqlDataType::Int16 => DataType::Int16,
-    SqlDataType::TinyInt(_) => DataType::Int8,
-    SqlDataType::Float(_) | SqlDataType::Float4 | SqlDataType::Float32 | SqlDataType::Real => {
-      DataType::Float32
-    }
-    SqlDataType::Double(_)
-    | SqlDataType::DoublePrecision
-    | SqlDataType::Float8
-    | SqlDataType::Float64 => DataType::Float64,
-    SqlDataType::Boolean | SqlDataType::Bool => DataType::Boolean,
-    SqlDataType::Varchar(_)
-    | SqlDataType::CharVarying(_)
-    | SqlDataType::CharacterVarying(_)
-    | SqlDataType::Char(_)
-    | SqlDataType::Character(_)
-    | SqlDataType::Text
-    | SqlDataType::String(_) => DataType::Utf8,
-    SqlDataType::Binary(_) | SqlDataType::Bytea | SqlDataType::Blob(_) => DataType::Binary,
-    SqlDataType::Date | SqlDataType::Date32 => DataType::Date32,
-    SqlDataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
-      DataType::Timestamp(TimeUnit::Microsecond, None)
-    }
-    SqlDataType::Custom(name, modifiers)
-      if modifiers.is_empty() && name.to_string().eq_ignore_ascii_case("utf8") =>
-    {
-      DataType::Utf8
-    }
-    _ => {
-      return Err(SqlError::SyntaxError(format!(
-        "unsupported column type: {data_type}"
-      )));
-    }
-  };
-  Ok(arrow)
-}
-
 /// The index of the layout field named `name`.
 fn position(layout: &[(Field, Source)], name: &str) -> Option<usize> {
   layout.iter().position(|(field, _)| field.name() == name)
@@ -79,11 +36,11 @@ fn position(layout: &[(Field, Source)], name: &str) -> Option<usize> {
 fn add_column(
   layout: &mut Layout,
   column: &ColumnDef,
+  data_type: DataType,
   if_not_exists: bool,
   has_rows: bool,
 ) -> SqlResult<()> {
   let name = normalize_ident(&column.name);
-  let data_type = arrow_type(&column.data_type)?;
   let mut nullable = true;
   for option in &column.options {
     match option.option {
@@ -114,15 +71,26 @@ fn add_column(
   Ok(())
 }
 
-/// Apply one ALTER TABLE operation to `layout`.
-fn apply(layout: &mut Layout, operation: AlterTableOperation, has_rows: bool) -> SqlResult<()> {
+/// Apply one ALTER TABLE operation to `layout`. `added` yields the Arrow type of each column the
+/// statement adds, in order.
+fn apply(
+  layout: &mut Layout,
+  operation: AlterTableOperation,
+  has_rows: bool,
+  added: &mut impl Iterator<Item = DataType>,
+) -> SqlResult<()> {
   match operation {
     AlterTableOperation::AddColumn {
       if_not_exists,
       column_def,
       column_position: None,
       ..
-    } => add_column(layout, &column_def, if_not_exists, has_rows),
+    } => {
+      let data_type = added
+        .next()
+        .ok_or_else(|| SqlError::Internal("added column has no resolved type".to_string()))?;
+      add_column(layout, &column_def, data_type, if_not_exists, has_rows)
+    }
     AlterTableOperation::DropColumn {
       column_names,
       if_exists,
@@ -194,6 +162,17 @@ fn rebuild(
 }
 
 impl SqlEngine {
+  /// The Arrow type `data_type` names, converted the way CREATE TABLE converts it.
+  async fn column_type(&self, data_type: &SqlDataType) -> SqlResult<DataType> {
+    let plan = self
+      .session_ctx()
+      .state()
+      .create_logical_plan(&format!("SELECT CAST(NULL AS {data_type})"))
+      .await
+      .map_err(|_| SqlError::SyntaxError(format!("unsupported column type: {data_type}")))?;
+    Ok(plan.schema().field(0).data_type().clone())
+  }
+
   /// Execute an ALTER TABLE statement: ADD, DROP and RENAME COLUMN, applied
   /// in order.
   ///
@@ -212,6 +191,12 @@ impl SqlEngine {
       return Err(SqlError::UnsupportedCommand(
         "ALTER TABLE takes no IF EXISTS, ON CLUSTER, SET LOCATION or table type".to_string(),
       ));
+    }
+    let mut added = Vec::new();
+    for operation in &alter.operations {
+      if let AlterTableOperation::AddColumn { column_def, .. } = operation {
+        added.push(self.column_type(&column_def.data_type).await?);
+      }
     }
     let path = self.named_table_path(store, &alter.name).await?;
     let _write = lock_table(&path).await;
@@ -234,8 +219,9 @@ impl SqlEngine {
       .enumerate()
       .map(|(index, field)| (field.as_ref().clone(), Source::Column(index)))
       .collect();
+    let mut added = added.into_iter();
     for operation in alter.operations {
-      apply(&mut layout, operation, has_rows)?;
+      apply(&mut layout, operation, has_rows, &mut added)?;
     }
 
     let new_schema = Arc::new(Schema::new_with_metadata(
