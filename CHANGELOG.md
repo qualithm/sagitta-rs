@@ -18,6 +18,8 @@ has a Migration section. Every release is on
 
 - An `authorization` scheme is read in any case and with any spacing, and a request with two
   `authorization` values is refused.
+- `MemoryStore` reports a poisoned lock as `Error::Internal`, not the retryable `Error::Aborted`,
+  and the `Store` docs name the error each method returns.
 - GetSqlInfo reports the Arrow version sagitta is built with, and adds identifier case, DDL support,
   null ordering, keywords, column aliasing and name length limits.
 

@@ -252,20 +252,25 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the caller may use no store at all.
+  /// Returns [`Error::PermissionDenied`] or [`Error::Unauthenticated`] if the caller may use no
+  /// store at all.
   async fn for_caller(&self, ctx: &InterceptContext) -> Result<Option<Arc<dyn Store>>> {
     let _ = ctx;
     Ok(None)
   }
 
-  /// List all available datasets, optionally filtered by schema name.
+  /// List all available datasets, optionally narrowed by their first path segment.
   ///
-  /// When `schema_filter` is `Some`, only datasets whose path starts with
-  /// that schema segment are returned.
+  /// When `schema_filter` is `Some`, only datasets whose first path segment
+  /// equals it are returned. `ListFlights` passes the first segment of its
+  /// criteria here and matches the rest itself, so a store may also ignore the
+  /// filter and return every dataset. Listing every schema of the SQL catalog
+  /// takes `None`.
   ///
   /// # Errors
   ///
-  /// Returns an error if the underlying storage is inaccessible.
+  /// Returns [`Error::Unavailable`] or [`Error::Internal`] if the underlying
+  /// storage cannot be read.
   async fn list(&self, schema_filter: Option<&str>) -> Result<Vec<Dataset>>;
 
   /// Get metadata for a specific dataset.
@@ -295,8 +300,8 @@ pub trait Store: Send + Sync {
   /// indices, which allows backends to avoid loading unreferenced columns.
   /// Callers must not reference columns outside the original schema.
   ///
-  /// Returns a default implementation that calls [`Self::get_batches`] and
-  /// applies the projection in memory.
+  /// The default implementation calls [`Self::get_batches`] and applies the
+  /// projection in memory.
   ///
   /// # Errors
   ///
@@ -382,6 +387,10 @@ pub trait Store: Send + Sync {
   /// effort and inexact**: the query engine re-applies every filter above the
   /// scan, so a backend may honor any subset (including none) and return a
   /// superset of the matching rows without affecting correctness.
+  ///
+  /// `limit` counts rows that match every filter, so a backend may stop at
+  /// `limit` rows only when it applies every filter exactly; one that applies
+  /// some filters inexactly, or none, must not cut its output at `limit`.
   ///
   /// The default implementation ignores `filters` and delegates to
   /// [`Self::scan_with_limit`]. Backends with statistics (e.g. min/max bounds
@@ -530,7 +539,8 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the write fails.
+  /// Returns [`Error::InvalidRequest`] for batches that do not match `schema`, and
+  /// [`Error::Unavailable`] or [`Error::Internal`] if the write fails.
   async fn put(&self, path: DataPath, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<()>;
 
   /// Create the dataset at `path` unless there is one, returning whether it did.
@@ -544,7 +554,7 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the check or the write fails.
+  /// Returns [`Error::Unavailable`] or [`Error::Internal`] if the check or the write fails.
   async fn create_if_absent(
     &self,
     path: DataPath,
@@ -562,7 +572,11 @@ pub trait Store: Send + Sync {
   ///
   /// Callers pass batches that already match the dataset schema (see
   /// [`conform_batch`]), and an implementation may refuse one that does not.
-  /// Returns an error if the dataset does not exist.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::NotFound`] if the dataset does not exist, and
+  /// [`Error::InvalidRequest`] for a batch that does not match its schema.
   async fn append_batches(&self, path: &DataPath, batches: Vec<RecordBatch>) -> Result<()>;
 
   /// Ingest record batches into a dataset, carrying opaque request metadata and
@@ -588,7 +602,8 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the write fails.
+  /// Returns [`Error::InvalidRequest`] for batches that cannot be conformed to the dataset
+  /// schema, and [`Error::Unavailable`] or [`Error::Internal`] if the write fails.
   async fn ingest(
     &self,
     path: &DataPath,
@@ -633,7 +648,7 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the caller may not write to `path`.
+  /// Returns [`Error::PermissionDenied`] if the caller may not write to `path`.
   async fn authorize_put(&self, ctx: &InterceptContext, path: &DataPath) -> Result<()> {
     let _ = (ctx, path);
     Ok(())
@@ -656,8 +671,8 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the caller may not write to `path` or the write
-  /// fails.
+  /// Returns [`Error::PermissionDenied`] if the caller may not write to `path`, and what
+  /// [`Self::ingest`] returns if the write fails.
   async fn ingest_with_context(
     &self,
     ctx: &InterceptContext,
@@ -672,7 +687,9 @@ pub trait Store: Send + Sync {
 
   /// Truncate a dataset, removing all data but keeping the schema.
   ///
-  /// Returns an error if the dataset does not exist.
+  /// # Errors
+  ///
+  /// Returns [`Error::NotFound`] if the dataset does not exist.
   async fn truncate(&self, path: &DataPath) -> Result<()>;
 
   /// Update the schema for an existing dataset.
@@ -690,7 +707,8 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the underlying storage is inaccessible.
+  /// Returns [`Error::Unavailable`] or [`Error::Internal`] if the underlying storage cannot be
+  /// read.
   async fn contains(&self, path: &DataPath) -> Result<bool>;
 
   /// Remove a dataset.
@@ -735,21 +753,24 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the underlying storage is inaccessible.
+  /// Returns [`Error::Unavailable`] or [`Error::Internal`] if the underlying storage cannot be
+  /// read.
   async fn drop_schema(&self, name: &str) -> Result<bool>;
 
   /// List explicitly created schema names.
   ///
   /// # Errors
   ///
-  /// Returns an error if the underlying storage is inaccessible.
+  /// Returns [`Error::Unavailable`] or [`Error::Internal`] if the underlying storage cannot be
+  /// read.
   async fn list_schemas(&self) -> Result<Vec<String>>;
 
   /// Check whether a named schema has been explicitly created.
   ///
   /// # Errors
   ///
-  /// Returns an error if the underlying storage is inaccessible.
+  /// Returns [`Error::Unavailable`] or [`Error::Internal`] if the underlying storage cannot be
+  /// read.
   async fn schema_exists(&self, name: &str) -> Result<bool>;
 
   // -------------------------------------------------------------------------
@@ -769,7 +790,8 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the backend cannot start a transaction.
+  /// Returns [`Error::Unimplemented`] if the backend has no transactions, or
+  /// [`Error::Unavailable`] if it cannot start one.
   async fn begin_transaction(&self) -> Result<Bytes> {
     Ok(Bytes::new())
   }
@@ -792,7 +814,8 @@ pub trait Store: Send + Sync {
   ///
   /// # Errors
   ///
-  /// Returns an error if the backend cannot roll back the transaction.
+  /// Returns [`Error::NotFound`] if the transaction is unknown, or
+  /// [`Error::Unavailable`] if the backend cannot roll it back.
   async fn rollback_transaction(&self, _id: &Bytes) -> Result<()> {
     Ok(())
   }
