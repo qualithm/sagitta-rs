@@ -42,7 +42,7 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 ```toml
 # Cargo.toml
 [dependencies]
-sagitta = "0.25"
+sagitta = "0.26"
 ```
 
 See the [changelog](CHANGELOG.md) for what each version changed and how to move to it.
@@ -211,6 +211,14 @@ resolves names itself reads the schema from `InterceptContext::default_schema`.
 Sessions live in one process until they are closed, so send a client's calls to one replica. A
 statement whose cookie names a session the server does not have fails with `NOT_FOUND` rather than
 read another schema's tables; call `SetSessionOptions` again for a new one.
+
+### Listing datasets
+
+`ListFlights` reads its criteria expression as a `/`-separated path prefix matched on whole
+segments: `sales` lists `sales/orders` and `sales/eu/orders` but not `wholesales/orders`. Leading and
+trailing slashes and whitespace are ignored, an empty expression lists every dataset, and one that is
+not UTF-8 is refused with `INVALID_ARGUMENT`. `Store::list` receives the first segment, so a store
+can narrow the listing itself.
 
 ### DoExchange
 

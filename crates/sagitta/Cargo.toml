@@ -10,6 +10,8 @@ readme = "../../README.md"
 documentation = "https://docs.rs/sagitta"
 keywords = ["arrow", "flight", "sql", "datafusion", "grpc"]
 categories = ["database-implementations", "network-programming"]
+# The published crate carries the licence text and leaves out the benches.
+include = ["src/**", "examples/**", "LICENSE", "README.md"]
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

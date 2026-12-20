@@ -261,6 +261,20 @@ pub trait ExchangeHandler: Send + Sync {
   ) -> Result<ExchangeOutput, Status>;
 }
 
+/// A request carried more than one `authorization` value.
+#[derive(Debug)]
+struct RepeatedAuthorization;
+
+/// Split an `authorization` value into its scheme and credential.
+///
+/// The scheme ends at the first run of whitespace (RFC 9110 section 11.1); the credential is
+/// trimmed. Returns `None` when either part is empty.
+fn split_authorization(value: &str) -> Option<(&str, &str)> {
+  let (scheme, credential) = value.trim().split_once(char::is_whitespace)?;
+  let credential = credential.trim();
+  (!scheme.is_empty() && !credential.is_empty()).then_some((scheme, credential))
+}
+
 /// Arrow Flight service implementation for Sagitta.
 ///
 /// Handles all Flight and Flight SQL RPCs with pluggable storage,
@@ -707,13 +721,28 @@ impl SagittaService {
     self
   }
 
-  /// Extract Bearer token from request metadata.
+  /// Extract the bearer token from a request's single `authorization` value.
   ///
-  /// Looks for `authorization` header with `Bearer <token>` format.
+  /// The scheme is matched without regard to case. Returns `None` when the header is absent,
+  /// repeated, not a bearer token or has no credential.
   fn extract_bearer_token<T>(request: &Request<T>) -> Option<AuthToken> {
-    let auth_header = request.metadata().get("authorization")?;
-    let auth_str = auth_header.to_str().ok()?;
-    auth_str.strip_prefix("Bearer ").map(AuthToken::new)
+    let value = Self::single_authorization(request.metadata()).ok()??;
+    let (scheme, credential) = split_authorization(value.to_str().ok()?)?;
+    scheme
+      .eq_ignore_ascii_case("bearer")
+      .then(|| AuthToken::new(credential))
+  }
+
+  /// The request's `authorization` value, `None` when absent, or an error when it is repeated.
+  fn single_authorization(
+    metadata: &tonic::metadata::MetadataMap,
+  ) -> Result<Option<&tonic::metadata::AsciiMetadataValue>, RepeatedAuthorization> {
+    let mut values = metadata.get_all("authorization").iter();
+    let first = values.next();
+    if values.next().is_some() {
+      return Err(RepeatedAuthorization);
+    }
+    Ok(first)
   }
 
   /// Read the `authorization` header a Handshake carries.
@@ -724,18 +753,23 @@ impl SagittaService {
   fn handshake_header(
     metadata: &tonic::metadata::MetadataMap,
   ) -> Result<HandshakeHeader, HandshakeOutcome> {
-    let Some(value) = metadata.get("authorization") else {
+    let value =
+      Self::single_authorization(metadata).map_err(|_| HandshakeOutcome::MalformedCredentials)?;
+    let Some(value) = value else {
       return Ok(HandshakeHeader::Absent);
     };
     let value = value
       .to_str()
       .map_err(|_| HandshakeOutcome::MalformedCredentials)?;
-    if let Some(token) = value.strip_prefix("Bearer ") {
-      return Ok(HandshakeHeader::Bearer(AuthToken::new(token)));
+    let (scheme, credential) =
+      split_authorization(value).ok_or(HandshakeOutcome::MalformedCredentials)?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+      return Ok(HandshakeHeader::Bearer(AuthToken::new(credential)));
     }
-    let encoded = value
-      .strip_prefix("Basic ")
-      .ok_or(HandshakeOutcome::UnsupportedScheme)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+      return Err(HandshakeOutcome::UnsupportedScheme);
+    }
+    let encoded = credential;
     let malformed = |_| HandshakeOutcome::MalformedCredentials;
     let decoded = BASE64_STANDARD.decode(encoded).map_err(malformed)?;
     let decoded = String::from_utf8(decoded).map_err(|_| HandshakeOutcome::MalformedCredentials)?;
@@ -962,6 +996,11 @@ impl SagittaService {
   #[allow(clippy::result_large_err)]
   fn authenticated_user<T>(&self, request: &Request<T>) -> Result<User, Status> {
     if request.metadata().contains_key("authorization") {
+      if Self::single_authorization(request.metadata()).is_err() {
+        return Err(Status::unauthenticated(
+          "more than one authorization header",
+        ));
+      }
       let token = Self::extract_bearer_token(request)
         .ok_or_else(|| Status::unauthenticated("authorization header is not a bearer token"))?;
       return self
@@ -1635,19 +1674,19 @@ impl SagittaService {
           .await?;
 
         let ticket = ticket(TicketKind::Statement(result.handle));
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
         let endpoint = FlightEndpoint::new().with_ticket(ticket);
 
-        let info = FlightInfo::new()
+        let mut info = FlightInfo::new()
           .try_with_schema(&self.wire_schema(&result.schema))
           .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
           .with_endpoint(endpoint)
           .with_total_records(result.total_records)
           .with_total_bytes(-1);
+        // The descriptor is optional: echoing a long query would double the answer's size and
+        // push it past a client's decode limit.
+        if cmd.len() <= MAX_ECHOED_COMMAND_BYTES {
+          info = info.with_descriptor(FlightDescriptor::new_cmd(cmd));
+        }
 
         info!(
           total_records = result.total_records,
@@ -1934,6 +1973,23 @@ fn stream_read_status(context: &str, error: &Status) -> Status {
   }
 }
 
+/// The leading path segments a ListFlights criteria expression names.
+///
+/// The expression is a `/`-separated path prefix matched on whole segments: `sales` lists
+/// `sales/orders` and `sales/eu/orders` but not `wholesales/x`. Surrounding whitespace and slashes
+/// are ignored, and an empty expression lists every dataset.
+fn criteria_prefix(expression: &str) -> Vec<&str> {
+  expression
+    .trim()
+    .trim_matches('/')
+    .split('/')
+    .filter(|segment| !segment.is_empty())
+    .collect()
+}
+
+/// The largest statement command a FlightInfo echoes back as its descriptor.
+const MAX_ECHOED_COMMAND_BYTES: usize = 64 * 1024;
+
 /// Refuse a read-only caller with `PERMISSION_DENIED`.
 #[allow(clippy::result_large_err)]
 fn require_write(ctx: &InterceptContext) -> Result<(), Status> {
@@ -1964,24 +2020,23 @@ impl FlightServiceTrait for SagittaService {
     let criteria = request.into_inner();
     debug!(expression_len = criteria.expression.len(), "list_flights");
 
-    // The criteria expression is a substring of the dataset path.
     let filter = std::str::from_utf8(&criteria.expression)
-      .map_err(|_| Status::invalid_argument("criteria expression is not valid UTF-8"))?
-      .trim();
+      .map_err(|_| Status::invalid_argument("criteria expression is not valid UTF-8"))?;
+    let prefix = criteria_prefix(filter);
 
-    // Get the datasets the caller may see
+    // The store narrows the listing by the first segment; the rest of the prefix is matched here
     let store = self.caller_store(&Self::intercept_context(&user)).await?;
-    let stored_datasets = store.list(None).await.map_err(Status::from)?;
-
-    let filtered_datasets: Vec<Dataset> = if filter.is_empty() {
-      stored_datasets
-    } else {
-      debug!(filter = %filter, "applying criteria filter");
-      stored_datasets
-        .into_iter()
-        .filter(|f| f.path.to_string().contains(filter))
-        .collect()
-    };
+    let stored_datasets = store
+      .list(prefix.first().copied())
+      .await
+      .map_err(Status::from)?;
+    let filtered_datasets: Vec<Dataset> = stored_datasets
+      .into_iter()
+      .filter(|dataset| {
+        let segments = dataset.path.segments();
+        segments.len() >= prefix.len() && segments.iter().zip(&prefix).all(|(s, p)| s == p)
+      })
+      .collect();
 
     // Convert to FlightInfo
     let flight_infos: Vec<FlightInfo> = filtered_datasets
@@ -2800,6 +2855,90 @@ mod tests {
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
   }
 
+  #[test]
+  fn test_extract_bearer_token_reads_any_case_and_spacing() {
+    use tonic::metadata::MetadataValue;
+
+    for value in [
+      "bearer test-token",
+      "BEARER test-token",
+      "Bearer  test-token",
+      "Bearer\ttest-token ",
+    ] {
+      let mut request = Request::new(());
+      request
+        .metadata_mut()
+        .insert("authorization", MetadataValue::try_from(value).unwrap());
+      let token = SagittaService::extract_bearer_token(&request);
+      assert_eq!(
+        token.as_ref().map(AuthToken::as_str),
+        Some("test-token"),
+        "{value:?}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_authenticate_request_reads_a_lowercase_scheme() {
+    use crate::MemoryStore;
+    use tonic::metadata::MetadataValue;
+
+    let store = Arc::new(MemoryStore::new());
+    let users = TestUsers::new();
+    let user_store = Arc::new(users.store);
+    let admin = user_store
+      .authenticate("admin", &users.admin_password)
+      .unwrap();
+    let token = user_store.create_token(&admin);
+    let service = SagittaService::with_user_store(store, user_store).await;
+
+    let mut request = Request::new(());
+    request.metadata_mut().insert(
+      "authorization",
+      MetadataValue::try_from(format!("bearer  {token}")).unwrap(),
+    );
+    assert_eq!(
+      service.authenticate_request(&request).unwrap().username,
+      "admin"
+    );
+  }
+
+  #[tokio::test]
+  async fn test_authenticate_request_refusals_say_why() {
+    use crate::MemoryStore;
+    use tonic::metadata::MetadataValue;
+
+    let store = Arc::new(MemoryStore::new());
+    let service = SagittaService::builder(store).build().await;
+    let refusal = |values: &[&str]| {
+      let mut request = Request::new(());
+      for value in values {
+        request
+          .metadata_mut()
+          .append("authorization", MetadataValue::try_from(*value).unwrap());
+      }
+      let status = service.authenticate_request(&request).unwrap_err();
+      assert_eq!(status.code(), tonic::Code::Unauthenticated);
+      status.message().to_string()
+    };
+
+    let messages = [
+      refusal(&[]),
+      refusal(&["Digest abc"]),
+      refusal(&["Bearer unknown-token"]),
+      refusal(&["Bearer a", "Bearer b"]),
+    ];
+    assert_eq!(
+      messages,
+      [
+        "missing authorization header",
+        "authorization header is not a bearer token",
+        "invalid or expired token",
+        "more than one authorization header",
+      ]
+    );
+  }
+
   #[tokio::test]
   async fn test_authenticate_request_missing_header() {
     use crate::MemoryStore;
@@ -2906,10 +3045,10 @@ mod tests {
     let store = Arc::new(MemoryStore::with_test_fixtures());
     let (service, _, token) = service_with_auth(store).await;
 
-    // Filter for "integers"
+    // Filter for "test/integers"
     let request = token_request(
       Criteria {
-        expression: bytes::Bytes::from("integers"),
+        expression: bytes::Bytes::from("test/integers"),
       },
       &token,
     );
@@ -2956,6 +3095,58 @@ mod tests {
 
     // Should return all 9 test fixtures
     assert_eq!(flights.len(), 9);
+  }
+
+  #[tokio::test]
+  async fn test_list_flights_criteria_match_whole_leading_segments() {
+    use crate::MemoryStore;
+    use futures::StreamExt;
+
+    use arrow_schema::{DataType, Field, Schema};
+
+    let store = Arc::new(MemoryStore::new());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    for path in [
+      vec!["test", "a"],
+      vec!["test", "b", "c"],
+      vec!["contest", "x"],
+      vec!["metrics", "latest_test"],
+    ] {
+      let path = DataPath::new(path.into_iter().map(String::from).collect());
+      store.put(path, schema.clone(), vec![]).await.unwrap();
+    }
+    let (service, _, token) = service_with_auth(store).await;
+
+    for (expression, expected) in [
+      ("test", vec!["test/a", "test/b/c"]),
+      (" /test/ ", vec!["test/a", "test/b/c"]),
+      ("test/b", vec!["test/b/c"]),
+      ("tes", vec![]),
+      ("latest_test", vec![]),
+      (
+        "",
+        vec!["contest/x", "metrics/latest_test", "test/a", "test/b/c"],
+      ),
+    ] {
+      let request = token_request(
+        Criteria {
+          expression: bytes::Bytes::from(expression),
+        },
+        &token,
+      );
+      let mut paths: Vec<String> = service
+        .list_flights(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|info| info.unwrap().flight_descriptor.unwrap().path.join("/"))
+        .collect();
+      paths.sort();
+      assert_eq!(paths, expected, "{expression:?}");
+    }
   }
 
   #[tokio::test]
@@ -6706,6 +6897,55 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_a_long_statement_query_answers_without_echoing_it() {
+    use crate::MemoryStore;
+    use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+
+    let store = Arc::new(MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    let padding = "x".repeat(5 * 512 * 1024);
+    let query = format!("SELECT id FROM test.integers -- {padding}");
+    let cmd = CommandStatementQuery {
+      query: query.clone(),
+      transaction_id: None,
+    }
+    .as_any()
+    .encode_to_vec();
+    let info = service
+      .get_flight_info(token_request(FlightDescriptor::new_cmd(cmd), &token))
+      .await
+      .unwrap()
+      .into_inner();
+
+    assert!(info.encoded_len() < 64 * 1024, "{}", info.encoded_len());
+    assert!(info.flight_descriptor.is_none());
+    let ticket = &info.endpoint[0].ticket.as_ref().unwrap().ticket;
+    assert!(
+      !ticket
+        .windows(padding.len())
+        .any(|w| w == padding.as_bytes())
+    );
+
+    // A short query is still echoed.
+    let short = CommandStatementQuery {
+      query: "SELECT id FROM test.integers".to_string(),
+      transaction_id: None,
+    }
+    .as_any()
+    .encode_to_vec();
+    let info = service
+      .get_flight_info(token_request(
+        FlightDescriptor::new_cmd(short.clone()),
+        &token,
+      ))
+      .await
+      .unwrap()
+      .into_inner();
+    assert_eq!(info.flight_descriptor.unwrap().cmd, short);
+  }
+
+  #[tokio::test]
   async fn test_get_flight_info_cmd_statement_query() {
     use crate::MemoryStore;
     use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
@@ -8285,6 +8525,35 @@ mod tests {
   }
 
   #[test]
+  fn test_handshake_header_reads_schemes_in_any_case() {
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(Some("basic YTpi"))),
+      Ok(HandshakeHeader::Basic("a".to_string(), "b".to_string()))
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(Some("BEARER  abc "))),
+      Ok(HandshakeHeader::Bearer(AuthToken::new("abc")))
+    );
+  }
+
+  #[test]
+  fn test_handshake_header_refuses_a_repeated_or_empty_header() {
+    let mut repeated = auth_metadata(Some("Bearer abc"));
+    repeated.append(
+      "authorization",
+      tonic::metadata::MetadataValue::from_static("Bearer def"),
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&repeated),
+      Err(HandshakeOutcome::MalformedCredentials)
+    );
+    assert_eq!(
+      SagittaService::handshake_header(&auth_metadata(Some("Bearer"))),
+      Err(HandshakeOutcome::MalformedCredentials)
+    );
+  }
+
+  #[test]
   fn test_handshake_header_refuses_malformed_and_other_schemes() {
     let non_utf8 = format!("Basic {}", BASE64_STANDARD.encode([0xff, 0xfe, b':']));
     for value in [
@@ -8307,7 +8576,7 @@ mod tests {
       SagittaService::handshake_header(&non_ascii),
       Err(HandshakeOutcome::MalformedCredentials)
     );
-    for value in ["Digest abc", "basic YTpi", "Token abc"] {
+    for value in ["Digest abc", "Token abc"] {
       assert_eq!(
         SagittaService::handshake_header(&auth_metadata(Some(value))),
         Err(HandshakeOutcome::UnsupportedScheme),

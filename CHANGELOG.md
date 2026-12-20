@@ -4,6 +4,40 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.26.0
+
+### Breaking
+
+- `ListFlights` matches its criteria as a path prefix on whole segments, where it matched any
+  substring of the path: `test` lists `test/a` but no longer `contest/x` or `metrics/latest_test`.
+  `Store::list` now receives the first segment of the criteria.
+- `CREATE TABLE` refuses column `DEFAULT` values and `PRIMARY KEY` or `UNIQUE` constraints with
+  `UnsupportedCommand`, where it accepted them and stored neither.
+
+### Changed
+
+- An `authorization` scheme is read in any case and with any spacing, and a request with two
+  `authorization` values is refused.
+- `MemoryStore` reports a poisoned lock as `Error::Internal`, not the retryable `Error::Aborted`,
+  and the `Store` docs name the error each method returns.
+- A statement query's `FlightInfo` echoes its command as the descriptor only up to 64 KiB, so a
+  long query's answer stays under a client's decode limit.
+- GetSqlInfo reports the Arrow version sagitta is built with, and adds identifier case, DDL support,
+  null ordering, keywords, column aliasing and name length limits.
+- `ALTER TABLE ... ADD COLUMN` gives a column the type `CREATE TABLE` gives the same declaration:
+  `VARCHAR` and `TEXT` become `Utf8View` and `TIMESTAMP` becomes nanoseconds, where ALTER used
+  `Utf8` and microseconds. It now also takes `DECIMAL`, `TIME` and `TIMESTAMP WITH TIME ZONE`.
+
+### Fixed
+
+- The published crate includes the licence text and leaves out the benches.
+
+### Migration
+
+- A client that relied on substring criteria lists with an empty expression and filters the paths
+  itself.
+- Drop `DEFAULT` values and key constraints from `CREATE TABLE`; they were never applied.
+
 ## 0.25.0
 
 ### Breaking

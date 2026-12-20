@@ -8,9 +8,11 @@ use crate::Store;
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray, UInt8Array};
 use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder};
 use arrow_flight::sql::{
-  Command, CommandGetDbSchemas, CommandGetTables, Nullable, Searchable, SqlInfo, XdbcDataType,
+  Command, CommandGetDbSchemas, CommandGetTables, Nullable, Searchable, SqlInfo, SqlNullOrdering,
+  SqlSupportedCaseSensitivity, XdbcDataType,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::sql::sqlparser::keywords::ALL_KEYWORDS;
 use tracing::{debug, info};
 
 use crate::catalog::StoreCatalog;
@@ -155,6 +157,10 @@ impl MetadataQuery {
   }
 }
 
+/// The arrow-flight version sagitta is built against, which GetSqlInfo advertises. A test checks
+/// it against `Cargo.lock`.
+const ARROW_VERSION: &str = "60.2.0";
+
 /// Static SQL info data for the server.
 static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyLock::new(|| {
   let mut builder = SqlInfoDataBuilder::new();
@@ -162,7 +168,7 @@ static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyL
   // Server identification
   builder.append(SqlInfo::FlightSqlServerName, "Sagitta");
   builder.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
-  builder.append(SqlInfo::FlightSqlServerArrowVersion, "57.0.0");
+  builder.append(SqlInfo::FlightSqlServerArrowVersion, ARROW_VERSION);
 
   // Server capabilities
   builder.append(SqlInfo::FlightSqlServerReadOnly, false);
@@ -174,6 +180,30 @@ static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyL
   // SQL features
   builder.append(SqlInfo::SqlIdentifierQuoteChar, "\"");
   builder.append(SqlInfo::SqlTransactionsSupported, false);
+  // DataFusion folds unquoted names to lowercase. A quoted name keeps its case and matches only
+  // that spelling, which no case-sensitivity value describes.
+  builder.append(
+    SqlInfo::SqlIdentifierCase,
+    SqlSupportedCaseSensitivity::SqlCaseSensitivityLowercase as i32,
+  );
+  builder.append(
+    SqlInfo::SqlQuotedIdentifierCase,
+    SqlSupportedCaseSensitivity::SqlCaseSensitivityUnknown as i32,
+  );
+  // CREATE and DROP SCHEMA and TABLE are supported; catalogs are fixed.
+  builder.append(SqlInfo::SqlDdlCatalog, false);
+  builder.append(SqlInfo::SqlDdlSchema, true);
+  builder.append(SqlInfo::SqlDdlTable, true);
+  // An ascending sort puts nulls last, as the largest values.
+  builder.append(
+    SqlInfo::SqlNullOrdering,
+    SqlNullOrdering::SqlNullsSortedHigh as i32,
+  );
+  builder.append(SqlInfo::SqlKeywords, ALL_KEYWORDS);
+  builder.append(SqlInfo::SqlSupportsColumnAliasing, true);
+  // Zero: names have no length limit.
+  builder.append(SqlInfo::SqlMaxColumnNameLength, 0i64);
+  builder.append(SqlInfo::SqlMaxTableNameLength, 0i64);
 
   builder.build().expect("valid sql info data")
 });
@@ -1513,6 +1543,95 @@ mod tests {
     let (schema, batches) = engine.get_sql_info(&[]).unwrap();
     assert!(!schema.fields().is_empty());
     assert!(!batches.is_empty());
+  }
+
+  /// The `version` `Cargo.lock` resolves for `package`.
+  fn locked_version(package: &str) -> String {
+    let lock = include_str!("../../../Cargo.lock");
+    let entry = format!("name = \"{package}\"\nversion = \"");
+    let start = lock.find(&entry).expect("package in Cargo.lock") + entry.len();
+    lock[start..]
+      .split('"')
+      .next()
+      .expect("version string")
+      .to_string()
+  }
+
+  #[test]
+  fn test_advertised_arrow_version_is_the_locked_arrow_flight() {
+    assert_eq!(ARROW_VERSION, locked_version("arrow-flight"));
+  }
+
+  #[test]
+  fn test_sql_info_advertises_every_code() {
+    use arrow_array::UInt32Array;
+
+    let engine = create_test_engine();
+    let (_, batches) = engine.get_sql_info(&[]).unwrap();
+    let names = batches[0]
+      .column(0)
+      .as_any()
+      .downcast_ref::<UInt32Array>()
+      .unwrap();
+    let mut codes: Vec<u32> = names.values().to_vec();
+    codes.sort_unstable();
+    let mut expected: Vec<u32> = [
+      SqlInfo::FlightSqlServerName,
+      SqlInfo::FlightSqlServerVersion,
+      SqlInfo::FlightSqlServerArrowVersion,
+      SqlInfo::FlightSqlServerReadOnly,
+      SqlInfo::FlightSqlServerSql,
+      SqlInfo::FlightSqlServerTransaction,
+      SqlInfo::FlightSqlServerCancel,
+      SqlInfo::SqlIdentifierQuoteChar,
+      SqlInfo::SqlTransactionsSupported,
+      SqlInfo::SqlIdentifierCase,
+      SqlInfo::SqlQuotedIdentifierCase,
+      SqlInfo::SqlDdlCatalog,
+      SqlInfo::SqlDdlSchema,
+      SqlInfo::SqlDdlTable,
+      SqlInfo::SqlNullOrdering,
+      SqlInfo::SqlKeywords,
+      SqlInfo::SqlSupportsColumnAliasing,
+      SqlInfo::SqlMaxColumnNameLength,
+      SqlInfo::SqlMaxTableNameLength,
+    ]
+    .iter()
+    .map(|info| *info as u32)
+    .collect();
+    expected.sort_unstable();
+    assert_eq!(codes, expected);
+  }
+
+  /// The Int32 value GetSqlInfo returns for `info`.
+  fn sql_info_int(engine: &MetadataEngine, info: SqlInfo) -> i32 {
+    use arrow_array::UnionArray;
+
+    let (_, batches) = engine.get_sql_info(&[info as u32]).unwrap();
+    let values = batches[0]
+      .column(1)
+      .as_any()
+      .downcast_ref::<UnionArray>()
+      .unwrap();
+    values
+      .value(0)
+      .as_any()
+      .downcast_ref::<Int32Array>()
+      .unwrap()
+      .value(0)
+  }
+
+  #[test]
+  fn test_sql_info_identifier_case_and_null_ordering_match_datafusion() {
+    let engine = create_test_engine();
+    assert_eq!(
+      sql_info_int(&engine, SqlInfo::SqlIdentifierCase),
+      SqlSupportedCaseSensitivity::SqlCaseSensitivityLowercase as i32
+    );
+    assert_eq!(
+      sql_info_int(&engine, SqlInfo::SqlNullOrdering),
+      SqlNullOrdering::SqlNullsSortedHigh as i32
+    );
   }
 
   #[test]
