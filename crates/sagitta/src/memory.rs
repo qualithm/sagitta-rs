@@ -1386,11 +1386,32 @@ mod tests {
     .join();
 
     let path = DataPath::new(vec!["poisoned".to_string()]);
+    let other = DataPath::new(vec!["other".to_string()]);
     let schema = Arc::new(arrow_schema::Schema::empty());
-    let err = store.put(path, schema, vec![]).await.unwrap_err();
-    assert!(matches!(err, Error::Internal(_)), "{err}");
-    let err = store.create_schema("s").await.unwrap_err();
-    assert!(matches!(err, Error::Internal(_)), "{err}");
+    let errors = [
+      store
+        .put(path.clone(), schema.clone(), vec![])
+        .await
+        .unwrap_err(),
+      store
+        .create_if_absent(path.clone(), schema.clone(), vec![])
+        .await
+        .unwrap_err(),
+      store.append_batches(&path, vec![]).await.unwrap_err(),
+      store.truncate(&path).await.unwrap_err(),
+      store
+        .update_schema(&path, schema.clone())
+        .await
+        .unwrap_err(),
+      store.remove(&path).await.unwrap_err(),
+      store.copy(&path, other.clone()).await.unwrap_err(),
+      store.rename(&path, other).await.unwrap_err(),
+      store.create_schema("s").await.unwrap_err(),
+      store.drop_schema("s").await.unwrap_err(),
+    ];
+    for err in errors {
+      assert!(matches!(err, Error::Internal(_)), "{err}");
+    }
   }
 
   #[tokio::test]
