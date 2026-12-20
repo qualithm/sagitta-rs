@@ -2368,9 +2368,13 @@ mod tests {
     assert_eq!(status.code(), tonic::Code::Unauthenticated, "{status}");
     assert_eq!(status.message(), "invalid or expired token");
 
+    // The scheme is read in any case, so a lowercase one still lifts the certificate's access.
+    let mut lowercase = connect("reader-device", None).await;
+    lowercase.authorization = Some(format!("bearer {writer_token}").parse().unwrap());
+    mtls_put(&mut lowercase).await.unwrap();
+
     // A header that is not a valid `Bearer <token>` is refused, never answered by the certificate.
     let malformed = [
-      format!("bearer {writer_token}"),
       format!("Basic {writer_token}"),
       format!("Bearer{writer_token}"),
       String::new(),
