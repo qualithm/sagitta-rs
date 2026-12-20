@@ -11,6 +11,8 @@ has a Migration section. Every release is on
 - `ListFlights` matches its criteria as a path prefix on whole segments, where it matched any
   substring of the path: `test` lists `test/a` but no longer `contest/x` or `metrics/latest_test`.
   `Store::list` now receives the first segment of the criteria.
+- `CREATE TABLE` refuses column `DEFAULT` values and `PRIMARY KEY` or `UNIQUE` constraints with
+  `UnsupportedCommand`, where it accepted them and stored neither.
 
 ### Changed
 
@@ -31,6 +33,7 @@ has a Migration section. Every release is on
 
 - A client that relied on substring criteria lists with an empty expression and filters the paths
   itself.
+- Drop `DEFAULT` values and key constraints from `CREATE TABLE`; they were never applied.
 
 ## 0.25.0
 
