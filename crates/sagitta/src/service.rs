@@ -1674,19 +1674,19 @@ impl SagittaService {
           .await?;
 
         let ticket = ticket(TicketKind::Statement(result.handle));
-
-        // Create CMD descriptor for the response
-        let response_descriptor = FlightDescriptor::new_cmd(cmd);
-
         let endpoint = FlightEndpoint::new().with_ticket(ticket);
 
-        let info = FlightInfo::new()
+        let mut info = FlightInfo::new()
           .try_with_schema(&self.wire_schema(&result.schema))
           .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
-          .with_descriptor(response_descriptor)
           .with_endpoint(endpoint)
           .with_total_records(result.total_records)
           .with_total_bytes(-1);
+        // The descriptor is optional: echoing a long query would double the answer's size and
+        // push it past a client's decode limit.
+        if cmd.len() <= MAX_ECHOED_COMMAND_BYTES {
+          info = info.with_descriptor(FlightDescriptor::new_cmd(cmd));
+        }
 
         info!(
           total_records = result.total_records,
@@ -1986,6 +1986,9 @@ fn criteria_prefix(expression: &str) -> Vec<&str> {
     .filter(|segment| !segment.is_empty())
     .collect()
 }
+
+/// The largest statement command a FlightInfo echoes back as its descriptor.
+const MAX_ECHOED_COMMAND_BYTES: usize = 64 * 1024;
 
 /// Refuse a read-only caller with `PERMISSION_DENIED`.
 #[allow(clippy::result_large_err)]
@@ -6891,6 +6894,55 @@ mod tests {
     // Verify PERMISSION_DENIED status code is correct
     let status = Status::permission_denied("write access required");
     assert_eq!(status.code(), tonic::Code::PermissionDenied);
+  }
+
+  #[tokio::test]
+  async fn test_a_long_statement_query_answers_without_echoing_it() {
+    use crate::MemoryStore;
+    use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
+
+    let store = Arc::new(MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+
+    let padding = "x".repeat(5 * 512 * 1024);
+    let query = format!("SELECT id FROM test.integers -- {padding}");
+    let cmd = CommandStatementQuery {
+      query: query.clone(),
+      transaction_id: None,
+    }
+    .as_any()
+    .encode_to_vec();
+    let info = service
+      .get_flight_info(token_request(FlightDescriptor::new_cmd(cmd), &token))
+      .await
+      .unwrap()
+      .into_inner();
+
+    assert!(info.encoded_len() < 64 * 1024, "{}", info.encoded_len());
+    assert!(info.flight_descriptor.is_none());
+    let ticket = &info.endpoint[0].ticket.as_ref().unwrap().ticket;
+    assert!(
+      !ticket
+        .windows(padding.len())
+        .any(|w| w == padding.as_bytes())
+    );
+
+    // A short query is still echoed.
+    let short = CommandStatementQuery {
+      query: "SELECT id FROM test.integers".to_string(),
+      transaction_id: None,
+    }
+    .as_any()
+    .encode_to_vec();
+    let info = service
+      .get_flight_info(token_request(
+        FlightDescriptor::new_cmd(short.clone()),
+        &token,
+      ))
+      .await
+      .unwrap()
+      .into_inner();
+    assert_eq!(info.flight_descriptor.unwrap().cmd, short);
   }
 
   #[tokio::test]
