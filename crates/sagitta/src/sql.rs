@@ -1734,6 +1734,17 @@ impl SqlEngine {
   ) -> SqlResult<(DataPath, i64)> {
     match ddl {
       DdlStatement::CreateMemoryTable(create) => {
+        // Neither is stored or enforced, so refuse them rather than drop them unseen.
+        if !create.column_defaults.is_empty() {
+          return Err(SqlError::UnsupportedCommand(
+            "column DEFAULT values in CREATE TABLE".to_string(),
+          ));
+        }
+        if !create.constraints.is_empty() {
+          return Err(SqlError::UnsupportedCommand(
+            "PRIMARY KEY and UNIQUE constraints in CREATE TABLE".to_string(),
+          ));
+        }
         let path = self.table_path(store, &create.name).await?;
         let _write = lock_table(&path).await;
 
@@ -6243,6 +6254,31 @@ mod tests {
         "{statement}"
       );
     }
+  }
+
+  #[tokio::test]
+  async fn test_create_table_refuses_defaults_and_constraints() {
+    let (store, engine) = create_upsert_engine(&["id"], vec![]).await;
+
+    for query in [
+      "CREATE TABLE test.j (id INT, status VARCHAR DEFAULT 'new')",
+      "CREATE TABLE test.j (id INT PRIMARY KEY, status VARCHAR)",
+      "CREATE TABLE test.j (id INT UNIQUE)",
+      "CREATE TABLE test.j (id INT, status VARCHAR, PRIMARY KEY (id))",
+    ] {
+      let result = try_update(&engine, query).await;
+      assert!(
+        matches!(result, Err(SqlError::UnsupportedCommand(_))),
+        "{query}: {result:?}"
+      );
+      let path = DataPath::new(vec!["test".to_string(), "j".to_string()]);
+      assert!(!store.contains(&path).await.unwrap(), "{query}");
+    }
+    run_update(
+      &engine,
+      "CREATE TABLE test.j (id INT NOT NULL, status VARCHAR)",
+    )
+    .await;
   }
 
   #[tokio::test]
