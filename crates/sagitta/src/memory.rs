@@ -76,7 +76,7 @@ impl MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     datasets.insert(
       path,
@@ -583,7 +583,7 @@ impl Store for MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
     let Entry::Vacant(slot) = datasets.entry(path) else {
       return Ok(false);
     };
@@ -598,7 +598,7 @@ impl Store for MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     let entry = datasets
       .get_mut(path)
@@ -635,7 +635,7 @@ impl Store for MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     let entry = datasets
       .get_mut(path)
@@ -650,7 +650,7 @@ impl Store for MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     let entry = datasets
       .get_mut(path)
@@ -674,7 +674,7 @@ impl Store for MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     datasets
       .remove(path)
@@ -700,7 +700,7 @@ impl Store for MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     datasets.insert(dst, MemoryEntry { schema, batches });
 
@@ -711,7 +711,7 @@ impl Store for MemoryStore {
     let mut datasets = self
       .datasets
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     let entry = datasets
       .remove(src)
@@ -726,7 +726,7 @@ impl Store for MemoryStore {
     let mut schemas = self
       .schemas
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     if !schemas.insert(name.to_string()) {
       return Err(Error::AlreadyExists(format!("schema {name}")));
@@ -739,7 +739,7 @@ impl Store for MemoryStore {
     let mut schemas = self
       .schemas
       .write()
-      .map_err(|_| Error::Aborted("write conflict: store lock poisoned".to_string()))?;
+      .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
     Ok(schemas.remove(name))
   }
@@ -760,18 +760,6 @@ impl Store for MemoryStore {
       .map_err(|e| Error::Internal(format!("failed to acquire read lock: {}", e)))?;
 
     Ok(schemas.contains(name))
-  }
-
-  async fn begin_transaction(&self) -> Result<bytes::Bytes> {
-    Ok(bytes::Bytes::new())
-  }
-
-  async fn commit_transaction(&self, _id: &bytes::Bytes) -> Result<()> {
-    Ok(())
-  }
-
-  async fn rollback_transaction(&self, _id: &bytes::Bytes) -> Result<()> {
-    Ok(())
   }
 }
 
@@ -1384,6 +1372,25 @@ mod tests {
     store.create_schema("duplicate").await.unwrap();
     let err = store.create_schema("duplicate").await.unwrap_err();
     assert!(matches!(err, Error::AlreadyExists(_)), "{err}");
+  }
+
+  #[tokio::test]
+  async fn test_a_poisoned_lock_is_internal_not_retryable() {
+    let store = Arc::new(MemoryStore::new());
+    let poisoner = store.clone();
+    let _ = std::thread::spawn(move || {
+      let _datasets = poisoner.datasets.write().unwrap();
+      let _schemas = poisoner.schemas.write().unwrap();
+      panic!("poison the store's locks");
+    })
+    .join();
+
+    let path = DataPath::new(vec!["poisoned".to_string()]);
+    let schema = Arc::new(arrow_schema::Schema::empty());
+    let err = store.put(path, schema, vec![]).await.unwrap_err();
+    assert!(matches!(err, Error::Internal(_)), "{err}");
+    let err = store.create_schema("s").await.unwrap_err();
+    assert!(matches!(err, Error::Internal(_)), "{err}");
   }
 
   #[tokio::test]
