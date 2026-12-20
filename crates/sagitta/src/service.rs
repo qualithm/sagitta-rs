@@ -1973,6 +1973,20 @@ fn stream_read_status(context: &str, error: &Status) -> Status {
   }
 }
 
+/// The leading path segments a ListFlights criteria expression names.
+///
+/// The expression is a `/`-separated path prefix matched on whole segments: `sales` lists
+/// `sales/orders` and `sales/eu/orders` but not `wholesales/x`. Surrounding whitespace and slashes
+/// are ignored, and an empty expression lists every dataset.
+fn criteria_prefix(expression: &str) -> Vec<&str> {
+  expression
+    .trim()
+    .trim_matches('/')
+    .split('/')
+    .filter(|segment| !segment.is_empty())
+    .collect()
+}
+
 /// Refuse a read-only caller with `PERMISSION_DENIED`.
 #[allow(clippy::result_large_err)]
 fn require_write(ctx: &InterceptContext) -> Result<(), Status> {
@@ -2003,24 +2017,23 @@ impl FlightServiceTrait for SagittaService {
     let criteria = request.into_inner();
     debug!(expression_len = criteria.expression.len(), "list_flights");
 
-    // The criteria expression is a substring of the dataset path.
     let filter = std::str::from_utf8(&criteria.expression)
-      .map_err(|_| Status::invalid_argument("criteria expression is not valid UTF-8"))?
-      .trim();
+      .map_err(|_| Status::invalid_argument("criteria expression is not valid UTF-8"))?;
+    let prefix = criteria_prefix(filter);
 
-    // Get the datasets the caller may see
+    // The store narrows the listing by the first segment; the rest of the prefix is matched here
     let store = self.caller_store(&Self::intercept_context(&user)).await?;
-    let stored_datasets = store.list(None).await.map_err(Status::from)?;
-
-    let filtered_datasets: Vec<Dataset> = if filter.is_empty() {
-      stored_datasets
-    } else {
-      debug!(filter = %filter, "applying criteria filter");
-      stored_datasets
-        .into_iter()
-        .filter(|f| f.path.to_string().contains(filter))
-        .collect()
-    };
+    let stored_datasets = store
+      .list(prefix.first().copied())
+      .await
+      .map_err(Status::from)?;
+    let filtered_datasets: Vec<Dataset> = stored_datasets
+      .into_iter()
+      .filter(|dataset| {
+        let segments = dataset.path.segments();
+        segments.len() >= prefix.len() && segments.iter().zip(&prefix).all(|(s, p)| s == p)
+      })
+      .collect();
 
     // Convert to FlightInfo
     let flight_infos: Vec<FlightInfo> = filtered_datasets
@@ -3029,10 +3042,10 @@ mod tests {
     let store = Arc::new(MemoryStore::with_test_fixtures());
     let (service, _, token) = service_with_auth(store).await;
 
-    // Filter for "integers"
+    // Filter for "test/integers"
     let request = token_request(
       Criteria {
-        expression: bytes::Bytes::from("integers"),
+        expression: bytes::Bytes::from("test/integers"),
       },
       &token,
     );
@@ -3079,6 +3092,58 @@ mod tests {
 
     // Should return all 9 test fixtures
     assert_eq!(flights.len(), 9);
+  }
+
+  #[tokio::test]
+  async fn test_list_flights_criteria_match_whole_leading_segments() {
+    use crate::MemoryStore;
+    use futures::StreamExt;
+
+    use arrow_schema::{DataType, Field, Schema};
+
+    let store = Arc::new(MemoryStore::new());
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    for path in [
+      vec!["test", "a"],
+      vec!["test", "b", "c"],
+      vec!["contest", "x"],
+      vec!["metrics", "latest_test"],
+    ] {
+      let path = DataPath::new(path.into_iter().map(String::from).collect());
+      store.put(path, schema.clone(), vec![]).await.unwrap();
+    }
+    let (service, _, token) = service_with_auth(store).await;
+
+    for (expression, expected) in [
+      ("test", vec!["test/a", "test/b/c"]),
+      (" /test/ ", vec!["test/a", "test/b/c"]),
+      ("test/b", vec!["test/b/c"]),
+      ("tes", vec![]),
+      ("latest_test", vec![]),
+      (
+        "",
+        vec!["contest/x", "metrics/latest_test", "test/a", "test/b/c"],
+      ),
+    ] {
+      let request = token_request(
+        Criteria {
+          expression: bytes::Bytes::from(expression),
+        },
+        &token,
+      );
+      let mut paths: Vec<String> = service
+        .list_flights(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|info| info.unwrap().flight_descriptor.unwrap().path.join("/"))
+        .collect();
+      paths.sort();
+      assert_eq!(paths, expected, "{expression:?}");
+    }
   }
 
   #[tokio::test]
