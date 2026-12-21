@@ -148,6 +148,11 @@ pub use types::{DataPath, FlightDescriptorExt};
 /// embedder's types are the ones the traits name.
 pub use {arrow_array, arrow_flight, arrow_schema, datafusion};
 
+/// The README's examples, compiled with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;
+
 /// Internal implementation details.
 ///
 /// Types in this module are not part of the stable public API and may

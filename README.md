@@ -68,7 +68,7 @@ Add `sagitta` as a dependency and use `Sagitta` to build a custom server. `InMem
 for development and tests only: it keeps plaintext passwords in memory. In production, implement
 `UserStore` against your identity provider.
 
-```rust
+```rust,no_run
 use std::sync::Arc;
 
 use sagitta::{AccessLevel, Config, InMemoryUserStore, MemoryStore, Sagitta, UserStore};
@@ -89,6 +89,26 @@ async fn main() -> anyhow::Result<()> {
         .await
 }
 ```
+
+### Embedding
+
+An embedder brings its own parts to `Sagitta::builder()`:
+
+- **`Store`** holds the data. `Store::ingest_with_context` receives the caller with each path
+  `DoPut`, and `Store::for_caller` returns the store a caller reads through
+  (see [Per-caller stores](#per-caller-stores)).
+- **`StatementInterceptor`** sees a Flight SQL statement before the engine runs it, ad hoc or
+  prepared, and may refuse it, answer it or let it through.
+- **`SessionExtension`** registers SQL functions and optimizer rules on the engine's session once,
+  when the server is built.
+- **`UserStore`**, `CustomAction` and `ExchangeHandler` cover sign-in, actions and `DoExchange`.
+
+An interceptor does not see a call that carries no SQL statement: `ListFlights`, `GetFlightInfo`,
+`GetSchema` and `DoGet` on a path, a path `DoPut`, `DoExchange`, the Flight SQL metadata commands
+such as `GetTables`, and custom actions. Refuse those in the store `Store::for_caller` returns,
+`Store::authorize_put` or the handler itself.
+
+The metrics to watch are [listed below](#metrics), with their labels.
 
 ### Crates
 
@@ -142,6 +162,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `max_concurrent_queries`                | `0`             | Most queries running at once; more wait (0 = no limit)                             |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement may sit unused (0 = never expire)                |
+| `[store_options]` | _any_                              | —               | Options handed to the storage backend, which defines the keys                      |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
 | `[tls]`      | `key_path`                              | —               | Server private key path                                                            |
 | `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS; gates the transport, identity comes from the `UserStore`  |
@@ -422,6 +443,9 @@ docker compose -f docker/docker-compose.yaml up --build -d
 docker compose -f docker/docker-compose.yaml logs -f
 docker compose -f docker/docker-compose.yaml down
 ```
+
+This builds `sagitta:dev` from source on Alpine, so its binary links musl. The published
+`ghcr.io/qualithm/sagitta-rs` image is distroless and links glibc.
 
 ## Minimum Supported Rust Version
 
