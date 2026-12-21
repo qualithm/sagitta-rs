@@ -55,8 +55,9 @@ use crate::error::{ERROR_DOMAIN, ErrorReason, limit_error};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
-use crate::statement_cache::{InterceptionLimits, StatementCache, StatementCacheLimits};
+use crate::statement_cache::{InterceptionLimits, Redeemed, StatementCache, StatementCacheLimits};
 use crate::statement_log::{statement_fingerprint, statement_kind};
+use crate::ticket_key::TicketKey;
 
 mod params;
 mod rewrite;
@@ -984,10 +985,19 @@ impl SqlEngine {
   /// `DoGet`. Forgets every statement awaiting its `DoGet`, so set them before
   /// serving.
   pub fn set_interception_limits(&mut self, limits: InterceptionLimits) {
+    let key = self.statements.ticket_key();
     self.statements = StatementCache::new(StatementCacheLimits {
       interception: limits,
       ..StatementCacheLimits::default()
-    });
+    })
+    .with_ticket_key(key);
+  }
+
+  /// Seal statement tickets under `key`, so an engine with the same key redeems them. Forgets
+  /// every statement awaiting its `DoGet`, so set it before serving.
+  pub fn set_ticket_key(&mut self, key: TicketKey) {
+    let statements = std::mem::take(&mut self.statements);
+    self.statements = StatementCache::new(statements.limits()).with_ticket_key(Some(key));
   }
 
   /// Release the interceptor results held for the caller in `ctx`, after a write of its own.
@@ -1208,8 +1218,9 @@ impl SqlEngine {
     {
       let schema = interception.schema();
       let total_records = interception.total_records();
-      let handle = self.statements.insert(ctx, query, Some(interception))?;
-      self.statements.advertise(&handle, schema.clone());
+      let handle = self
+        .statements
+        .issue(ctx, query, Some(interception), schema.clone())?;
       info!(
         statement_kind,
         statement_fingerprint,
@@ -1228,9 +1239,8 @@ impl SqlEngine {
 
     let schema = df.schema().inner().clone();
 
-    // The handle names the query held here; it never carries the SQL.
-    let handle = self.statements.insert(ctx, query, None)?;
-    self.statements.advertise(&handle, schema.clone());
+    // The handle names the query held here; it never carries the SQL in the clear.
+    let handle = self.statements.issue(ctx, query, None, schema.clone())?;
 
     // Total records is unknown until execution (-1 per Flight SQL spec)
     info!(
@@ -1300,14 +1310,16 @@ impl SqlEngine {
     ticket: &TicketStatementQuery,
     ctx: &InterceptContext,
   ) -> SqlResult<(SchemaRef, QueryDataStream)> {
-    let ctx = &self
+    let Redeemed {
+      ctx,
+      query,
+      advertised,
+      held,
+    } = self
       .statements
-      .issued_context(&ticket.statement_handle, ctx);
-    let (query, held) = self
-      .statements
-      .get(&ticket.statement_handle, ctx)
+      .redeem_ticket(&ticket.statement_handle, ctx)
       .ok_or_else(|| SqlError::StatementNotFound("unknown or expired handle".to_string()))?;
-    let advertised = self.statements.advertised(&ticket.statement_handle);
+    let ctx = &ctx;
 
     let started = Instant::now();
     let statement_fingerprint = statement_fingerprint(&query);
@@ -4148,6 +4160,159 @@ mod tests {
       executions
         .iter()
         .all(|(p, _)| p.as_deref() == Some("alice"))
+    );
+  }
+
+  /// Two engines over one store, as two replicas of a service, sharing `key` when it is given.
+  async fn replicas(key: Option<TicketKey>) -> (SqlEngine, SqlEngine) {
+    let store = Arc::new(MemoryStore::with_test_fixtures());
+    let mut engines = Vec::new();
+    for _ in 0..2 {
+      let mut engine = SqlEngine::new(store.clone(), "default", "test").await;
+      if let Some(key) = &key {
+        engine.set_ticket_key(key.clone());
+      }
+      engines.push(engine);
+    }
+    let second = engines.pop().unwrap();
+    (engines.pop().unwrap(), second)
+  }
+
+  fn shared_key() -> TicketKey {
+    TicketKey::new(&[9; 32]).unwrap()
+  }
+
+  async fn issue(engine: &SqlEngine, sql: &str, ctx: &InterceptContext) -> TicketStatementQuery {
+    let cmd = CommandStatementQuery {
+      query: sql.to_string(),
+      transaction_id: None,
+    };
+    let result = engine.execute_statement_query_with_context(&cmd, ctx).await;
+    TicketStatementQuery {
+      statement_handle: result.unwrap().handle,
+    }
+  }
+
+  async fn redeem(
+    engine: &SqlEngine,
+    ticket: &TicketStatementQuery,
+    ctx: &InterceptContext,
+  ) -> SqlResult<usize> {
+    use futures::TryStreamExt;
+
+    let (_, stream) = engine
+      .get_statement_query_data_stream_with_context(ticket, ctx)
+      .await?;
+    let batches: Vec<_> = stream
+      .try_collect()
+      .await
+      .map_err(|e| SqlError::QueryExecution(e.to_string()))?;
+    Ok(batches.iter().map(|b| b.num_rows()).sum())
+  }
+
+  #[tokio::test]
+  async fn test_a_ticket_is_redeemed_on_a_second_engine_sharing_the_key() {
+    let (first, second) = replicas(Some(shared_key())).await;
+    let mut alice = as_user("alice");
+    alice.default_schema = Some("test".to_string());
+    let ticket = issue(&first, "SELECT id FROM integers", &alice).await;
+    let handle = &ticket.statement_handle;
+    assert!(!handle.windows(8).any(|w| w == b"integers"));
+
+    // The schema the statement was issued under travels with it.
+    let bare = as_user("alice");
+    assert_eq!(redeem(&second, &ticket, &bare).await.unwrap(), 100);
+    assert_eq!(redeem(&first, &ticket, &bare).await.unwrap(), 100);
+
+    let bob = redeem(&second, &ticket, &as_user("bob")).await;
+    assert!(matches!(bob, Err(SqlError::StatementNotFound(_))));
+  }
+
+  #[tokio::test]
+  async fn test_a_second_engine_refuses_a_ticket_not_sealed_under_its_key() {
+    let alice = as_user("alice");
+    let refused = |result: SqlResult<usize>| {
+      assert!(
+        matches!(result, Err(SqlError::StatementNotFound(_))),
+        "{result:?}"
+      );
+    };
+
+    let (first, second) = replicas(None).await;
+    let ticket = issue(&first, "SELECT 1", &alice).await;
+    assert_eq!(ticket.statement_handle.len(), 16);
+    refused(redeem(&second, &ticket, &alice).await);
+
+    let (first, second) = replicas(Some(shared_key())).await;
+    let ticket = issue(&first, "SELECT 1", &alice).await;
+    let (keyless, _) = replicas(None).await;
+    refused(redeem(&keyless, &ticket, &alice).await);
+    let (rotated, _) = replicas(Some(TicketKey::new(&[1; 32]).unwrap())).await;
+    refused(redeem(&rotated, &ticket, &alice).await);
+
+    // Neither engine takes a changed ticket, the issuer included, nor bare SQL.
+    let mut changed = ticket.statement_handle.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    for forged in [
+      Bytes::from(changed),
+      Bytes::from_static(b"SELECT id FROM test.integers"),
+    ] {
+      let forged = TicketStatementQuery {
+        statement_handle: forged,
+      };
+      refused(redeem(&first, &forged, &alice).await);
+      refused(redeem(&second, &forged, &alice).await);
+    }
+  }
+
+  #[tokio::test]
+  async fn test_a_statement_too_large_to_seal_stays_with_its_issuer() {
+    let (first, second) = replicas(Some(shared_key())).await;
+    let alice = as_user("alice");
+    let sql = format!("SELECT '{}' AS a", "x".repeat(64 * 1024));
+    let ticket = issue(&first, &sql, &alice).await;
+    assert_eq!(ticket.statement_handle.len(), 16);
+    assert_eq!(redeem(&first, &ticket, &alice).await.unwrap(), 1);
+    assert!(redeem(&second, &ticket, &alice).await.is_err());
+  }
+
+  #[tokio::test]
+  async fn test_a_moved_ticket_consults_the_interceptor_and_keeps_its_schema() {
+    let (mut first, mut second) = replicas(Some(shared_key())).await;
+    let here = Arc::new(CountingInterceptor::default());
+    let there = Arc::new(CountingInterceptor::default());
+    first.set_interceptor(here.clone());
+    second.set_interceptor(there.clone());
+    // Limits set after the key keep it.
+    second.set_interception_limits(InterceptionLimits::default());
+    let alice = as_user("alice");
+    let sql = "LATEST readings";
+
+    let ticket = issue(&first, sql, &alice).await;
+    assert_eq!(redeem(&first, &ticket, &alice).await.unwrap(), 3);
+    assert_eq!((here.executions_of(sql), there.executions_of(sql)), (1, 0));
+    assert_eq!(redeem(&second, &ticket, &alice).await.unwrap(), 3);
+    assert_eq!((here.executions_of(sql), there.executions_of(sql)), (1, 1));
+
+    // A schema that changed since is refused wherever the ticket is redeemed.
+    let (first, second) = replicas(Some(shared_key())).await;
+    let update = |query: &str| CommandStatementUpdate {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    for ddl in [
+      "CREATE TABLE moved (a BIGINT)",
+      "INSERT INTO moved VALUES (1)",
+    ] {
+      first.execute_statement_update(&update(ddl)).await.unwrap();
+    }
+    let ticket = issue(&first, "SELECT * FROM moved", &alice).await;
+    let alter = update("ALTER TABLE moved ADD COLUMN b BIGINT");
+    first.execute_statement_update(&alter).await.unwrap();
+    let changed = redeem(&second, &ticket, &alice).await;
+    assert!(
+      matches!(changed, Err(SqlError::SchemaChanged)),
+      "{changed:?}"
     );
   }
 

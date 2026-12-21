@@ -2,10 +2,14 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use clap::Parser;
-use sagitta::{Config, LoggingConfig, Sagitta};
+use sagitta::{Config, LoggingConfig, Sagitta, TicketKey};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+
+/// The secret replicas share so that each redeems the others' statement tickets.
+const TICKET_KEY_ENV: &str = "SAGITTA_TICKET_KEY";
 
 /// Arrow Flight SQL server for data infrastructure.
 #[derive(Debug, Parser)]
@@ -41,6 +45,13 @@ async fn main() -> anyhow::Result<()> {
     None => Config::default(),
   };
 
+  let ticket_key = std::env::var(TICKET_KEY_ENV)
+    .ok()
+    .filter(|secret| !secret.is_empty())
+    .map(|secret| TicketKey::new(secret.as_bytes()))
+    .transpose()
+    .with_context(|| format!("invalid {TICKET_KEY_ENV}"))?;
+
   init_logging(&config.logging);
   info!(
     config_path = %path
@@ -49,8 +60,13 @@ async fn main() -> anyhow::Result<()> {
     listen_addr = %config.listen_addr,
     tls = config.tls.is_some(),
     mtls = config.tls.as_ref().is_some_and(|tls| tls.ca_path.is_some()),
+    ticket_key = ticket_key.is_some(),
     "config_loaded"
   );
 
-  Sagitta::builder().config(config).serve().await
+  let mut server = Sagitta::builder().config(config);
+  if let Some(key) = ticket_key {
+    server = server.ticket_key(key);
+  }
+  server.serve().await
 }
