@@ -1,0 +1,98 @@
+# Changes the code of sql.rs and service.rs one place at a time and runs the unit tests on each
+# change. A change no test notices is a survivor: a line that is covered but not asserted on.
+# Weekly and on dispatch only: it reports, and never holds up a PR.
+name: Mutation Testing
+
+on:
+  schedule:
+    - cron: "0 8 * * 6" # Saturday at 08:00 UTC
+  workflow_dispatch: {}
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.0" # As ci.yaml
+  SHARDS: 8
+
+jobs:
+  mutants:
+    name: Mutants (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7] # SHARDS of them
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # DataFusion's debug build and the copies cargo-mutants makes fill the default disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-mutants@27.1.0
+      # Exit 2 is survivors and 3 is time-outs, which are the report; anything else is a broken run.
+      # The run stops itself before the job's limit, so a slow shard still reports what it tested.
+      - name: Test the mutants
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          SHARD: ${{ matrix.shard }}
+        run: |
+          rc=0
+          timeout --signal=INT --kill-after=60 320m cargo mutants --package sagitta \
+            --file crates/sagitta/src/sql.rs --file crates/sagitta/src/service.rs \
+            --shard "$SHARD/$SHARDS" --no-times --colors never -- --lib || rc=$?
+          case "$rc" in
+            0 | 2 | 3) ;;
+            124) echo "::warning::shard $SHARD ran out of time: its report is partial" ;;
+            *) exit "$rc" ;;
+          esac
+      - name: Upload the outcome
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: |
+            mutants.out/*.txt
+            mutants.out/outcomes.json
+          retention-days: 90
+
+  report:
+    name: Survivors
+    needs: mutants
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: mutants-*
+      - name: List the survivors
+        run: |
+          shopt -s nullglob
+          count() { cat /dev/null mutants-*/"$1".txt | wc -l | tr -d ' '; }
+          {
+            echo "## Survivors in sql.rs and service.rs"
+            echo
+            echo "$(count missed) survived, $(count caught) caught, $(count timeout) timed out," \
+              "$(count unviable) did not compile."
+            echo
+            echo '```'
+            cat /dev/null mutants-*/missed.txt | sort
+            echo '```'
+          } | head -c 1000000 >> "$GITHUB_STEP_SUMMARY"

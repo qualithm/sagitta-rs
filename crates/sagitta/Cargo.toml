@@ -97,6 +97,8 @@ tracing-subscriber.workspace = true
 rcgen = "0.14.7"
 tempfile = "3.27.0"
 criterion = { workspace = true }
+# A paused clock for timer tests
+tokio = { workspace = true, features = ["test-util"] }
 metrics-util = { version = "0.19.1", features = ["debugging"] }
 
 # Its tests run with the crate's.

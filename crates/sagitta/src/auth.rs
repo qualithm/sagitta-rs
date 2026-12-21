@@ -279,6 +279,8 @@ pub struct InMemoryUserStore {
   max_tokens: usize,
   /// Most live tokens one user may hold.
   max_tokens_per_user: usize,
+  /// Reads the time tokens are minted and expire by; tests replace it.
+  clock: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
 /// How a user's password is checked.
@@ -429,7 +431,15 @@ impl InMemoryUserStore {
       token_ttl_secs,
       max_tokens: DEFAULT_MAX_TOKENS,
       max_tokens_per_user: DEFAULT_MAX_TOKENS_PER_USER,
+      clock: Box::new(Instant::now),
     }
+  }
+
+  /// Read the time from `clock` instead of the system's monotonic clock.
+  #[cfg(test)]
+  fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+    self.clock = Box::new(clock);
+    self
   }
 
   /// Set the most live tokens across every user and per user; each is at least 1. Minting past
@@ -533,7 +543,7 @@ impl InMemoryUserStore {
     OsRng.fill_bytes(&mut bytes);
     let token = AuthToken::new(URL_SAFE_NO_PAD.encode(bytes));
 
-    let now = Instant::now();
+    let now = (self.clock)();
     let mut tokens = self.tokens.write().unwrap();
     if self.sweep_due(&tokens, now) {
       tokens.sweep(self.ttl(), now);
@@ -583,7 +593,7 @@ impl UserStore for InMemoryUserStore {
     let tokens = self.tokens.read().unwrap();
     let (user, created_at) = tokens.by_token.get(token)?;
     match self.ttl() {
-      Some(ttl) if Instant::now().duration_since(*created_at) >= ttl => None,
+      Some(ttl) if (self.clock)().duration_since(*created_at) >= ttl => None,
       _ => Some(user.clone()),
     }
   }
@@ -681,42 +691,39 @@ mod tests {
     lookup.join().unwrap();
   }
 
+  /// A store whose clock stands still until the returned handle moves it on.
+  fn clocked_store(token_ttl_secs: u64) -> (InMemoryUserStore, impl Fn(Duration)) {
+    let now = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let clock = now.clone();
+    let store =
+      InMemoryUserStore::with_token_ttl(token_ttl_secs).with_clock(move || *clock.lock().unwrap());
+    (store, move |by| *now.lock().unwrap() += by)
+  }
+
   #[test]
-  fn test_expired_token_is_refused_before_any_sweep() {
-    let store = InMemoryUserStore::with_token_ttl(1);
+  fn test_token_expires_at_its_ttl_before_any_sweep() {
+    let (store, advance) = clocked_store(60);
     let token = store.create_token(&alice());
-    // A machine up for under two seconds has no instant that old to backdate to.
-    let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(2)) else {
-      return;
-    };
-    store
-      .tokens
-      .write()
-      .unwrap()
-      .by_token
-      .get_mut(&token)
-      .unwrap()
-      .1 = backdated;
+    advance(Duration::from_secs(60) - Duration::from_nanos(1));
+    assert!(store.user_for_token(&token).is_some());
+    advance(Duration::from_nanos(1));
     assert!(store.user_for_token(&token).is_none());
     assert_eq!(store.tokens.read().unwrap().len(), 1);
   }
 
   #[test]
+  fn test_token_without_a_ttl_never_expires() {
+    let (store, advance) = clocked_store(0);
+    let token = store.create_token(&alice());
+    advance(Duration::from_secs(10 * 365 * 24 * 3600));
+    assert!(store.user_for_token(&token).is_some());
+  }
+
+  #[test]
   fn test_minting_sweeps_expired_tokens() {
-    let store = InMemoryUserStore::with_token_ttl(10);
-    let old = store.create_token(&alice());
-    let now = Instant::now();
-    let (Some(expired), Some(swept)) = (
-      now.checked_sub(Duration::from_secs(20)),
-      now.checked_sub(Duration::from_secs(5)),
-    ) else {
-      return;
-    };
-    {
-      let mut tokens = store.tokens.write().unwrap();
-      tokens.by_token.get_mut(&old).unwrap().1 = expired;
-      tokens.last_sweep = Some(swept);
-    }
+    let (store, advance) = clocked_store(10);
+    store.create_token(&alice());
+    advance(Duration::from_secs(20));
     let fresh = store.create_token(&alice());
     let tokens = store.tokens.read().unwrap();
     assert_eq!(tokens.len(), 1);
