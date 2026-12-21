@@ -56,9 +56,9 @@ jobs:
           rc=0
           timeout --signal=INT --kill-after=60 320m cargo mutants --package sagitta \
             --file crates/sagitta/src/sql.rs --file crates/sagitta/src/service.rs \
-            --shard "$SHARD/$SHARDS" --no-times --colors never -- --lib || rc=$?
+            --shard "$SHARD/$SHARDS" --sharding round-robin --no-times --colors never -- --lib || rc=$?
           case "$rc" in
-            0 | 2 | 3) ;;
+            0 | 2 | 3) touch mutants.out/finished.txt ;;
             124) echo "::warning::shard $SHARD ran out of time: its report is partial" ;;
             *) exit "$rc" ;;
           esac
@@ -85,12 +85,17 @@ jobs:
       - name: List the survivors
         run: |
           shopt -s nullglob
+          finished=(mutants-*/finished.txt)
           count() { cat /dev/null mutants-*/"$1".txt | wc -l | tr -d ' '; }
           {
             echo "## Survivors in sql.rs and service.rs"
             echo
             echo "$(count missed) survived, $(count caught) caught, $(count timeout) timed out," \
               "$(count unviable) did not compile."
+            if [ "${#finished[@]}" -ne "$SHARDS" ]; then
+              echo
+              echo "**Partial:** ${#finished[@]} of $SHARDS shards finished, so some changes were not tested."
+            fi
             echo
             echo '```'
             cat /dev/null mutants-*/missed.txt | sort
