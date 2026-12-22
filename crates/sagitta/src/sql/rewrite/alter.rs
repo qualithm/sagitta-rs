@@ -11,10 +11,9 @@ use futures::TryStreamExt;
 use tracing::info;
 
 use crate::DataPath;
-use crate::sql::{
-  CallerStore, SqlEngine, SqlError, SqlResult, normalize_ident, sql_error, version_to_rewrite,
-  write_back,
-};
+use crate::sql::dml::{version_to_rewrite, write_back};
+use crate::sql::engine::{CallerStore, SqlEngine, normalize_ident};
+use crate::sql::error::{SqlError, SqlResult, sql_error};
 use crate::store::lock_table;
 
 /// Where a column of the altered table takes its values from.
