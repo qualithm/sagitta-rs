@@ -6,7 +6,12 @@ name: Mutation Testing
 on:
   schedule:
     - cron: "0 8 * * 6" # Saturday at 08:00 UTC
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Test only the changes whose name matches this regex, such as sql.rs:.*sweep"
+        required: false
+        default: ""
 
 concurrency:
   group: mutants-${{ github.ref }}
@@ -52,11 +57,13 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
           SHARD: ${{ matrix.shard }}
+          ONLY: ${{ inputs.only }}
         run: |
           rc=0
           timeout --signal=INT --kill-after=60 320m cargo mutants --package sagitta \
             --file crates/sagitta/src/sql.rs --file crates/sagitta/src/service.rs \
-            --shard "$SHARD/$SHARDS" --sharding round-robin --no-times --colors never -- --lib || rc=$?
+            --shard "$SHARD/$SHARDS" --sharding round-robin --no-times --colors never \
+            ${ONLY:+--re "$ONLY"} -- --lib || rc=$?
           case "$rc" in
             0 | 2 | 3) touch mutants.out/finished.txt ;;
             124) echo "::warning::shard $SHARD ran out of time: its report is partial" ;;
@@ -83,6 +90,8 @@ jobs:
         with:
           pattern: mutants-*
       - name: List the survivors
+        env:
+          ONLY: ${{ inputs.only }}
         run: |
           shopt -s nullglob
           finished=(mutants-*/finished.txt)
@@ -90,6 +99,10 @@ jobs:
           {
             echo "## Survivors in sql.rs and service.rs"
             echo
+            if [ -n "$ONLY" ]; then
+              echo "Only changes matching \`$ONLY\` were tested."
+              echo
+            fi
             echo "$(count missed) survived, $(count caught) caught, $(count timeout) timed out," \
               "$(count unviable) did not compile."
             if [ "${#finished[@]}" -ne "$SHARDS" ]; then

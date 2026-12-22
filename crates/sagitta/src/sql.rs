@@ -3722,6 +3722,52 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_a_time_limit_holds_without_a_slot_limit() {
+    let store = Arc::new(HookStore::default());
+    let dyn_store: Arc<dyn Store> = store.clone();
+    put_int_table(&dyn_store, "t", &["id"], vec![vec![Some(1)]]).await;
+    let schema = dyn_store
+      .get_schema(&DataPath::from(vec!["test", "t"]))
+      .await
+      .unwrap();
+    store.stream_batches(move || {
+      let never = futures::stream::pending();
+      Box::pin(RecordBatchStreamAdapter::new(schema.clone(), never))
+    });
+    let mut engine = SqlEngine::new(dyn_store, DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    engine.set_query_limits(
+      QueryLimits {
+        timeout: Duration::from_millis(100),
+        max_concurrent: 0,
+        ..QueryLimits::default()
+      },
+      None,
+    );
+    let query = count_rows(&engine, "SELECT id FROM test.t");
+    let stopped = tokio::time::timeout(Duration::from_secs(20), query).await;
+    assert_eq!(stopped, Ok(Err(tonic::Code::DeadlineExceeded)));
+  }
+
+  #[tokio::test]
+  async fn test_a_slot_limit_holds_without_a_time_limit() {
+    let engine = limited_engine(QueryLimits {
+      timeout: Duration::ZERO,
+      max_concurrent: 1,
+      ..QueryLimits::default()
+    })
+    .await;
+    let running = open_query(&engine, "SELECT id FROM test.\"table\"")
+      .await
+      .unwrap();
+    let waiting = count_rows(&engine, "SELECT 1");
+    tokio::pin!(waiting);
+    let waited = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
+    assert!(waited.is_err(), "ran beside another query: {waited:?}");
+    drop(running);
+    assert_eq!(waiting.await, Ok(1));
+  }
+
+  #[tokio::test]
   async fn test_query_paths_still_run_select() {
     use futures::StreamExt;
 
@@ -4386,6 +4432,28 @@ mod tests {
       .bind_parameters_with_context(&statement.handle, Vec::new(), &alice)
       .unwrap_err();
     assert!(matches!(err, SqlError::PreparedStatementNotFound(_)));
+  }
+
+  #[tokio::test]
+  async fn test_a_sweep_keeps_statements_still_in_use() {
+    let engine = create_test_engine().await;
+    prepare_as(&engine, "SELECT 1", &as_user("alice"))
+      .await
+      .unwrap();
+    engine.handles.sweep();
+    assert_eq!(engine.handles.prepared_statements.read().unwrap().len(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_dropping_the_engine_stops_its_sweep() {
+    let engine = create_test_engine().await;
+    let handles = Arc::downgrade(&engine.handles);
+    tokio::task::yield_now().await;
+    drop(engine);
+    for _ in 0..10 {
+      tokio::task::yield_now().await;
+    }
+    assert!(handles.upgrade().is_none(), "the sweep still runs");
   }
 
   #[test]
@@ -5282,6 +5350,24 @@ mod tests {
     let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
     assert_eq!(batches.len(), 1);
     assert_eq!(*planner.executions.lock().unwrap(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_prepared_parameters_are_typed_when_an_interceptor_answers() {
+    let mut engine = create_test_engine().await;
+    engine.set_interceptor(Arc::new(MarkerInterceptor));
+    let request = ActionCreatePreparedStatementRequest {
+      query: "SELECT id AS \"TIMETRAVEL\" FROM test.\"table\" WHERE id = ?".to_string(),
+      transaction_id: None,
+    };
+    let created = engine.create_prepared_statement(&request).await.unwrap();
+    assert_eq!(
+      created.dataset_schema,
+      Some(MarkerInterceptor::intercepted_schema())
+    );
+    let parameters = created.parameter_schema.unwrap();
+    assert_eq!(parameters.fields().len(), 1);
+    assert_eq!(parameters.field(0).data_type(), &DataType::Int64);
   }
 
   #[tokio::test]
@@ -9252,6 +9338,91 @@ mod tests {
     assert_eq!(query_ids(&engine, "SELECT id FROM over_kept").await, [2]);
     assert_eq!(store.list(None).await.unwrap().len(), 1);
     assert!(!engine.catalog().schema_names().contains(&"s".to_string()));
+  }
+
+  #[tokio::test]
+  async fn test_drop_schema_cascade_passes_a_table_already_gone() {
+    let store = Arc::new(HookStore::default());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let create = "CREATE TABLE s.x AS SELECT CAST(1 AS BIGINT) AS id";
+    try_update(&engine, "CREATE SCHEMA s").await.unwrap();
+    try_update(&engine, create).await.unwrap();
+    // As when another statement drops it after this one lists the schema.
+    store.fail_times("remove", 1, || crate::Error::NotFound("s/x".to_string()));
+    try_update(&engine, "DROP SCHEMA s CASCADE").await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn test_drop_schema_takes_only_the_servers_catalog() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    try_update(&engine, "CREATE SCHEMA s").await.unwrap();
+    let other = try_update(&engine, "DROP SCHEMA elsewhere.s").await;
+    let err = other.unwrap_err().to_string();
+    assert!(err.contains("catalog 'elsewhere' does not exist"), "{err}");
+    assert!(store.schema_exists("s").await.unwrap());
+
+    let own = format!("DROP SCHEMA {DEFAULT_CATALOG}.s");
+    try_update(&engine, &own).await.unwrap();
+    assert!(!store.schema_exists("s").await.unwrap());
+  }
+
+  #[tokio::test]
+  async fn test_a_view_that_does_not_plan_is_not_reported_as_missing() {
+    let engine = create_test_engine().await;
+    let bad_column = "CREATE VIEW v AS SELECT nosuch FROM test.\"table\"";
+    let err = try_update(&engine, bad_column).await.unwrap_err();
+    assert!(
+      matches!(&err, SqlError::SyntaxError(m) if m.contains("nosuch")),
+      "{err:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn test_rewritten_statements_refuse_parameters() {
+    let engine = create_test_engine().await;
+    let store = engine.caller_store(&as_user("alice")).await.unwrap();
+    for sql in [
+      "ALTER TABLE test.\"table\" DROP COLUMN value",
+      "MERGE INTO test.\"table\" AS t USING test.\"table\" AS s ON t.id = s.id \
+       WHEN MATCHED THEN UPDATE SET value = $1",
+    ] {
+      let params = [ScalarValue::Int64(Some(1))];
+      let err = engine
+        .execute_update(&store, sql, &params)
+        .await
+        .unwrap_err();
+      assert!(
+        matches!(&err, SqlError::UnsupportedCommand(m) if m.contains("parameters")),
+        "{sql}: {err:?}"
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn test_an_insert_of_no_rows_does_not_reach_the_store() {
+    let store = Arc::new(HookStore::default());
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let create = "CREATE TABLE t AS SELECT CAST(1 AS BIGINT) AS id";
+    try_update(&engine, create).await.unwrap();
+    store.fail("append_batches", || {
+      crate::Error::Internal("appended".to_string())
+    });
+    let empty = "INSERT INTO t SELECT id FROM t WHERE id > 1";
+    assert_eq!(try_update(&engine, empty).await.unwrap(), 0);
+    let some = try_update(&engine, "INSERT INTO t VALUES (2)").await;
+    assert!(some.is_err());
+  }
+
+  #[tokio::test]
+  async fn test_refresh_lists_a_table_added_outside_sql() {
+    let store = create_test_store().await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    let listed = "SELECT table_name FROM information_schema.tables WHERE table_name = 'late'";
+    put_int_table(&store, "late", &["id"], vec![vec![Some(1)]]).await;
+    assert_eq!(count_rows(&engine, listed).await, Ok(0));
+    engine.refresh_tables().await;
+    assert_eq!(count_rows(&engine, listed).await, Ok(1));
   }
 
   #[tokio::test]

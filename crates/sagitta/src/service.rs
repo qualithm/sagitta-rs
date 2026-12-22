@@ -7033,6 +7033,40 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_get_flight_info_cmd_reports_its_size_as_unknown() {
+    use arrow_flight::sql::{CommandGetTableTypes, CommandPreparedStatementQuery};
+
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let (service, _, token) = service_with_auth(store).await;
+    let admin = InterceptContext {
+      principal: Some("admin".to_string()),
+      ..InterceptContext::default()
+    };
+    let request = ActionCreatePreparedStatementRequest {
+      query: "SELECT 1".to_string(),
+      transaction_id: None,
+    };
+    let prepared = service
+      .sql_engine
+      .create_prepared_statement_with_context(&request, &admin)
+      .await
+      .unwrap();
+    for (command, descriptor) in [
+      ("metadata", cmd_descriptor(CommandGetTableTypes {})),
+      ("statement", statement("SELECT 1")),
+      (
+        "prepared",
+        cmd_descriptor(CommandPreparedStatementQuery {
+          prepared_statement_handle: prepared.handle,
+        }),
+      ),
+    ] {
+      let info = flight_info(&service, descriptor, &token).await;
+      assert_eq!(info.total_bytes, -1, "{command}");
+    }
+  }
+
+  #[tokio::test]
   async fn test_get_flight_info_cmd_table_not_found() {
     use crate::MemoryStore;
     use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt};
@@ -8211,6 +8245,50 @@ mod tests {
     let service =
       SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), Arc::new(users)).await;
     (service, password)
+  }
+
+  #[tokio::test]
+  async fn test_a_panicking_user_store_panics_the_handshake() {
+    struct Panics(InMemoryUserStore);
+
+    impl UserStore for Panics {
+      fn authenticate(&self, _: &str, _: &str) -> Option<crate::User> {
+        panic!("the user store broke")
+      }
+      fn user_for_token(&self, token: &crate::AuthToken) -> Option<crate::User> {
+        self.0.user_for_token(token)
+      }
+      fn create_token(&self, user: &crate::User) -> crate::AuthToken {
+        self.0.create_token(user)
+      }
+    }
+
+    let users = Arc::new(Panics(InMemoryUserStore::new()));
+    let service = SagittaService::with_user_store(Arc::new(crate::MemoryStore::new()), users).await;
+    let handshake = tokio::spawn(async move {
+      let header = auth_metadata(Some(&basic_header("admin:x")));
+      service.authorize_handshake(None, &header, &[]).await
+    });
+    let panicked = handshake.await.expect_err("the handshake answered");
+    let message = panicked.into_panic();
+    assert_eq!(
+      message.downcast_ref::<&str>(),
+      Some(&"the user store broke")
+    );
+  }
+
+  #[test]
+  fn test_a_handshake_cancelled_by_shutdown_is_unavailable() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (service, password) = runtime.block_on(handshake_service());
+    let handle = runtime.handle().clone();
+    runtime.shutdown_background();
+
+    // The blocking pool drops the decision unrun.
+    let _entered = handle.enter();
+    let header = auth_metadata(Some(&basic_header(&format!("admin:{password}"))));
+    let decided = futures::executor::block_on(service.authorize_handshake(None, &header, &[]));
+    assert_eq!(decided.unwrap_err().code(), tonic::Code::Unavailable);
   }
 
   /// A user store whose `authenticate` blocks its thread for `delay`, like a password hash, and
@@ -9409,8 +9487,12 @@ mod tests {
       .do_exchange_inner(stream, &InterceptContext::default())
       .await;
 
-    assert!(result.is_err());
-    assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+    let status = result.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(
+      status.message().contains("exchange/store/<data_path...>"),
+      "{status}"
+    );
   }
 
   #[tokio::test]
