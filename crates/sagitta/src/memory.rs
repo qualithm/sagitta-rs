@@ -2,7 +2,8 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{DataPath, Error, Result};
 use arrow_array::builder::{
@@ -10,14 +11,20 @@ use arrow_array::builder::{
   Int16Builder, Int32Builder, Int64Builder, ListBuilder, StringBuilder,
   TimestampMicrosecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use async_trait::async_trait;
+use datafusion::arrow::compute::{cast, filter_record_batch, interleave, not};
+use datafusion::common::DFSchema;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::prelude::SessionContext;
 use futures::stream;
 
-use crate::store::{Dataset, Store};
+use crate::sql::store_error;
+use crate::store::{Dataset, DatasetVersion, Store, conform_batch};
 
 /// Entry stored in memory for each dataset.
 #[derive(Debug, Clone)]
@@ -28,6 +35,14 @@ struct MemoryEntry {
   total_records: u64,
   /// Arrow memory of `batches`, kept the same way.
   total_bytes: u64,
+  /// Names this state of the entry, from [`next_version`].
+  version: u64,
+}
+
+/// A version no entry of any store has had.
+fn next_version() -> u64 {
+  static LAST: AtomicU64 = AtomicU64::new(0);
+  LAST.fetch_add(1, Ordering::Relaxed)
 }
 
 impl MemoryEntry {
@@ -37,23 +52,38 @@ impl MemoryEntry {
       batches: Vec::new(),
       total_records: 0,
       total_bytes: 0,
+      version: 0,
     };
     entry.append(batches);
     entry
   }
 
+  /// Hold `batches` in place of what it holds.
+  fn replace(&mut self, batches: Vec<Arc<RecordBatch>>) {
+    self.clear();
+    for batch in batches {
+      self.push(batch);
+    }
+  }
+
+  fn push(&mut self, batch: Arc<RecordBatch>) {
+    self.total_records += batch.num_rows() as u64;
+    self.total_bytes += batch.get_array_memory_size() as u64;
+    self.batches.push(batch);
+  }
+
   fn append(&mut self, batches: Vec<RecordBatch>) {
     for batch in batches {
-      self.total_records += batch.num_rows() as u64;
-      self.total_bytes += batch.get_array_memory_size() as u64;
-      self.batches.push(Arc::new(batch));
+      self.push(Arc::new(batch));
     }
+    self.version = next_version();
   }
 
   fn clear(&mut self) {
     self.batches.clear();
     self.total_records = 0;
     self.total_bytes = 0;
+    self.version = next_version();
   }
 
   /// The dataset this entry is at `path`.
@@ -109,6 +139,56 @@ impl MemoryStore {
     datasets.insert(path, MemoryEntry::new(schema, batches));
 
     Ok(())
+  }
+
+  fn read(&self) -> Result<RwLockReadGuard<'_, HashMap<DataPath, MemoryEntry>>> {
+    let poisoned = |_| Error::Internal("store lock poisoned".to_string());
+    self.datasets.read().map_err(poisoned)
+  }
+
+  fn write(&self) -> Result<RwLockWriteGuard<'_, HashMap<DataPath, MemoryEntry>>> {
+    let poisoned = |_| Error::Internal("store lock poisoned".to_string());
+    self.datasets.write().map_err(poisoned)
+  }
+
+  /// Replace each batch at `path` with what `change` makes of it, `None` leaving it as it is, and
+  /// return the rows changed. Reads go on while `change` runs; a write in between starts it over.
+  fn change_rows(
+    &self,
+    path: &DataPath,
+    change: impl Fn(&SchemaRef, &RecordBatch) -> Result<Option<(RecordBatch, usize)>>,
+  ) -> Result<u64> {
+    let not_found = || Error::NotFound(path.to_string());
+    loop {
+      let entry = self.read()?.get(path).cloned().ok_or_else(not_found)?;
+      let mut changed = 0;
+      let mut batches = Vec::with_capacity(entry.batches.len());
+      for batch in &entry.batches {
+        // `update_schema` leaves the batches in the schema they were written in.
+        let current = if batch.schema_ref() == &entry.schema {
+          batch.as_ref().clone()
+        } else {
+          conform_batch(batch, &entry.schema).map_err(|e| Error::Internal(e.to_string()))?
+        };
+        match change(&entry.schema, &current)? {
+          Some((new, rows)) => {
+            changed += rows as u64;
+            if new.num_rows() > 0 {
+              batches.push(Arc::new(new));
+            }
+          }
+          None => batches.push(batch.clone()),
+        }
+      }
+      let mut datasets = self.write()?;
+      let current = datasets.get_mut(path).ok_or_else(not_found)?;
+      if current.version == entry.version {
+        if changed > 0 {
+          current.replace(batches);
+        }
+        return Ok(changed);
+      }
+    }
   }
 
   fn create_integers_fixture(&self) {
@@ -504,6 +584,36 @@ impl Default for MemoryStore {
   }
 }
 
+/// `expr` ready to run on batches of `schema`.
+fn compile(
+  context: &SessionContext,
+  schema: &SchemaRef,
+  expr: &Expr,
+) -> Result<Arc<dyn PhysicalExpr>> {
+  let schema = DFSchema::try_from(schema.as_ref().clone()).map_err(store_error)?;
+  context
+    .create_physical_expr(expr.clone(), &schema)
+    .map_err(store_error)
+}
+
+/// The value of `expr` for each row of `batch`.
+fn evaluate(expr: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> Result<ArrayRef> {
+  expr
+    .evaluate(batch)
+    .and_then(|value| value.into_array(batch.num_rows()))
+    .map_err(store_error)
+}
+
+/// The rows of `batch` that `predicate` is true for: never null.
+fn matches(predicate: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> Result<BooleanArray> {
+  let value = cast(&evaluate(predicate, batch)?, &DataType::Boolean)?;
+  let value = value
+    .as_any()
+    .downcast_ref::<BooleanArray>()
+    .ok_or_else(|| Error::Internal("a predicate is not boolean".to_string()))?;
+  Ok(value.iter().map(|v| Some(v == Some(true))).collect())
+}
+
 #[async_trait]
 impl Store for MemoryStore {
   async fn list(&self, schema_filter: Option<&str>) -> Result<Vec<Dataset>> {
@@ -578,6 +688,98 @@ impl Store for MemoryStore {
 
   async fn put(&self, path: DataPath, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<()> {
     self.put_sync(path, schema, batches)
+  }
+
+  async fn version(&self, path: &DataPath) -> Result<Option<DatasetVersion>> {
+    let datasets = self.read()?;
+    let entry = datasets
+      .get(path)
+      .ok_or_else(|| Error::NotFound(path.to_string()))?;
+    Ok(Some(DatasetVersion::new(entry.version.to_string())))
+  }
+
+  async fn put_if_version(
+    &self,
+    path: DataPath,
+    expected: &DatasetVersion,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+  ) -> Result<()> {
+    let mut datasets = self.write()?;
+    match datasets.get_mut(&path) {
+      Some(entry) if entry.version.to_string() == expected.as_str() => {
+        *entry = MemoryEntry::new(schema, batches);
+        Ok(())
+      }
+      _ => Err(Error::Aborted(format!(
+        "another write changed {path}; run the statement again"
+      ))),
+    }
+  }
+
+  async fn delete_where(&self, path: &DataPath, predicate: &Expr) -> Result<Option<u64>> {
+    let context = SessionContext::new();
+    let deleted = self.change_rows(path, |schema, batch| {
+      let matched = matches(&compile(&context, schema, predicate)?, batch)?;
+      let rows = matched.true_count();
+      if rows == 0 {
+        return Ok(None);
+      }
+      let kept = filter_record_batch(batch, &not(&matched)?)?;
+      Ok(Some((kept, rows)))
+    })?;
+    Ok(Some(deleted))
+  }
+
+  async fn update_where(
+    &self,
+    path: &DataPath,
+    assignments: &[(String, Expr)],
+    predicate: Option<&Expr>,
+  ) -> Result<Option<u64>> {
+    let context = SessionContext::new();
+    let updated = self.change_rows(path, |schema, batch| {
+      let matched = match predicate {
+        Some(predicate) => matches(&compile(&context, schema, predicate)?, batch)?,
+        None => BooleanArray::from(vec![true; batch.num_rows()]),
+      };
+      let rows = matched.true_count();
+      if rows == 0 {
+        return Ok(None);
+      }
+      let old = filter_record_batch(batch, &matched)?;
+      let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+      let mut columns = old.columns().to_vec();
+      for (name, value) in assignments {
+        let index = schema.index_of(name)?;
+        let value = evaluate(&compile(&context, schema, value)?, &old)?;
+        fields[index] = Field::new(name, value.data_type().clone(), true);
+        columns[index] = value;
+      }
+      let new = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+      let new = conform_batch(&new, schema)?;
+
+      // Each row from `new` where it matched, else from `batch`.
+      let mut next = 0;
+      let source: Vec<(usize, usize)> = (0..batch.num_rows())
+        .map(|row| {
+          if matched.value(row) {
+            next += 1;
+            (1, next - 1)
+          } else {
+            (0, row)
+          }
+        })
+        .collect();
+      let columns = batch
+        .columns()
+        .iter()
+        .zip(new.columns())
+        .map(|(old, new)| interleave(&[old.as_ref(), new.as_ref()], &source))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+      Ok(Some((RecordBatch::try_new(schema.clone(), columns)?, rows)))
+    })?;
+    Ok(Some(updated))
   }
 
   async fn create_if_absent(
@@ -658,6 +860,7 @@ impl Store for MemoryStore {
       .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
     entry.schema = schema;
+    entry.version = next_version();
 
     Ok(())
   }
@@ -696,6 +899,10 @@ impl Store for MemoryStore {
         .cloned()
         .ok_or_else(|| Error::NotFound(src.to_string()))?
     };
+    let entry = MemoryEntry {
+      version: next_version(),
+      ..entry
+    };
 
     let mut datasets = self
       .datasets
@@ -713,9 +920,10 @@ impl Store for MemoryStore {
       .write()
       .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
-    let entry = datasets
+    let mut entry = datasets
       .remove(src)
       .ok_or_else(|| Error::NotFound(src.to_string()))?;
+    entry.version = next_version();
 
     datasets.insert(dst, entry);
 
@@ -853,6 +1061,160 @@ mod tests {
     );
     let [listed, got, held] = totals(&store, &new).await;
     assert_eq!((listed, got), (held, held));
+  }
+
+  /// `test.integers` in two batches: ids 0 to 49, then 50 to 99.
+  async fn split_integers() -> (MemoryStore, DataPath) {
+    let store = MemoryStore::with_test_fixtures();
+    let path = DataPath::from(vec!["test", "integers"]);
+    let schema = store.get_schema(&path).await.unwrap();
+    let batch = store.batches(&path)[0].as_ref().clone();
+    let halves = vec![batch.slice(0, 50), batch.slice(50, 50)];
+    store.put(path.clone(), schema, halves).await.unwrap();
+    (store, path)
+  }
+
+  impl MemoryStore {
+    fn batches(&self, path: &DataPath) -> Vec<Arc<RecordBatch>> {
+      self.datasets.read().unwrap()[path].batches.clone()
+    }
+  }
+
+  #[tokio::test]
+  async fn test_row_level_changes_touch_only_the_batches_they_match() {
+    use datafusion::prelude::{col, lit};
+
+    let (store, path) = split_integers().await;
+    let before = store.batches(&path);
+    let at = store.version(&path).await.unwrap();
+
+    let none = store.delete_where(&path, &col("id").eq(lit(500_i64))).await;
+    assert_eq!(none.unwrap(), Some(0));
+    assert_eq!(store.version(&path).await.unwrap(), at, "nothing changed");
+
+    let set = [("value".to_string(), col("id") + lit(1_i64))];
+    let updated = store
+      .update_where(&path, &set, Some(&col("id").gt_eq(lit(98_i64))))
+      .await;
+    assert_eq!(updated.unwrap(), Some(2));
+    let after = store.batches(&path);
+    assert!(Arc::ptr_eq(&before[0], &after[0]));
+    assert_eq!(after[1].slice(0, 48), before[1].slice(0, 48));
+    let values = after[1].column(1).as_any();
+    let values = values.downcast_ref::<arrow_array::Int64Array>().unwrap();
+    assert_eq!(values.values()[47..], [970, 99, 100]);
+    assert_ne!(store.version(&path).await.unwrap(), at);
+
+    let deleted = store.delete_where(&path, &col("id").lt(lit(50_i64))).await;
+    assert_eq!(deleted.unwrap(), Some(50));
+    let left = store.batches(&path);
+    assert_eq!(left.len(), 1);
+    assert!(Arc::ptr_eq(&left[0], &after[1]));
+    let [listed, got, held] = totals(&store, &path).await;
+    assert_eq!((listed, got), (held, held));
+
+    // A value that does not fit its column changes nothing.
+    let set = [(
+      "value".to_string(),
+      lit(datafusion::common::ScalarValue::Int64(None)),
+    )];
+    let refused = store.update_where(&path, &set, None).await.unwrap_err();
+    assert!(matches!(refused, Error::InvalidRequest(_)), "{refused:?}");
+    assert!(Arc::ptr_eq(&store.batches(&path)[0], &left[0]));
+
+    let missing = DataPath::from(vec!["missing"]);
+    let refused = store.delete_where(&missing, &lit(true)).await.unwrap_err();
+    assert!(matches!(refused, Error::NotFound(_)), "{refused:?}");
+  }
+
+  #[tokio::test]
+  async fn test_row_level_changes_follow_a_schema_changed_since_the_rows_were_written() {
+    use datafusion::prelude::{col, lit};
+
+    let (store, path) = split_integers().await;
+    let schema = Arc::new(Schema::new(vec![
+      Field::new("id", DataType::Int64, false),
+      Field::new("value", DataType::Float64, false),
+      Field::new("note", DataType::Int64, true),
+    ]));
+    store.update_schema(&path, schema.clone()).await.unwrap();
+
+    let set = [("note".to_string(), col("id"))];
+    let updated = store
+      .update_where(&path, &set, Some(&col("value").eq(lit(990.0))))
+      .await;
+    assert_eq!(updated.unwrap(), Some(1));
+    let changed = store.batches(&path)[1].clone();
+    assert_eq!(changed.schema(), schema);
+    assert_eq!(changed.column(2).null_count(), 49);
+
+    let deleted = store.delete_where(&path, &col("note").is_null()).await;
+    assert_eq!(deleted.unwrap(), Some(99));
+  }
+
+  /// Every write makes an earlier version stale, one that removes the dataset and makes it again
+  /// included.
+  #[tokio::test]
+  async fn test_put_if_version_refuses_a_dataset_changed_since() {
+    let (store, path) = split_integers().await;
+    let schema = store.get_schema(&path).await.unwrap();
+    let batches: Vec<RecordBatch> = store
+      .batches(&path)
+      .iter()
+      .map(|b| b.as_ref().clone())
+      .collect();
+    let other = DataPath::from(vec!["other"]);
+
+    for write in 0..7 {
+      let at = store.version(&path).await.unwrap().unwrap();
+      match write {
+        0 => {
+          store
+            .put(path.clone(), schema.clone(), batches.clone())
+            .await
+        }
+        1 => store.append_batches(&path, batches.clone()).await,
+        2 => store.truncate(&path).await,
+        3 => store.update_schema(&path, schema.clone()).await,
+        4 => {
+          store.remove(&path).await.unwrap();
+          store
+            .put(path.clone(), schema.clone(), batches.clone())
+            .await
+        }
+        5 => {
+          store.copy(&path, other.clone()).await.unwrap();
+          store.copy(&other, path.clone()).await
+        }
+        _ => {
+          store.rename(&path, other.clone()).await.unwrap();
+          store.rename(&other, path.clone()).await
+        }
+      }
+      .unwrap();
+      let held = store.batches(&path);
+      let refused = store
+        .put_if_version(path.clone(), &at, schema.clone(), vec![])
+        .await
+        .unwrap_err();
+      assert!(matches!(refused, Error::Aborted(_)), "{write}: {refused:?}");
+      assert_eq!(store.batches(&path), held, "{write}");
+    }
+
+    let at = store.version(&path).await.unwrap().unwrap();
+    store
+      .put_if_version(path.clone(), &at, schema.clone(), vec![])
+      .await
+      .unwrap();
+    assert!(store.batches(&path).is_empty());
+
+    let at = store.version(&path).await.unwrap().unwrap();
+    store.remove(&path).await.unwrap();
+    let refused = store
+      .put_if_version(path.clone(), &at, schema, vec![])
+      .await;
+    assert!(matches!(refused, Err(Error::Aborted(_))), "{refused:?}");
+    assert!(!store.contains(&path).await.unwrap());
   }
 
   #[tokio::test]

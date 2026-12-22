@@ -10220,6 +10220,255 @@ mod tests {
     assert_becomes(&store, &path, 0).await;
   }
 
+  /// A write whose RPC [`assert_survives_a_drop_at_every_poll`] drops part-way.
+  #[derive(Debug, Clone, Copy)]
+  enum Write {
+    /// An update statement.
+    Sql(&'static str),
+    /// A `DoPut` of two rows to `t`.
+    Put,
+    /// An `EndTransaction`. The engine keeps no transactions, so it must change nothing.
+    EndTransaction,
+  }
+
+  /// What the store holds at each path: column names, and rows as text in no order. A schema made
+  /// by name is an entry with neither.
+  type Contents = std::collections::BTreeMap<String, (Vec<String>, Vec<String>)>;
+
+  async fn contents(store: &crate::MemoryStore) -> Contents {
+    use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+
+    let mut contents = Contents::new();
+    for dataset in store.list(None).await.unwrap() {
+      let stream = store.get_batches(&dataset.path).await.unwrap();
+      let batches: Vec<_> = stream.try_collect().await.unwrap();
+      let mut rows = Vec::new();
+      for batch in &batches {
+        let options = FormatOptions::default().with_null("null");
+        let columns: Vec<_> = batch
+          .columns()
+          .iter()
+          .map(|column| ArrayFormatter::try_new(column, &options).unwrap())
+          .collect();
+        for row in 0..batch.num_rows() {
+          let values: Vec<_> = columns.iter().map(|c| c.value(row).to_string()).collect();
+          rows.push(values.join(","));
+        }
+      }
+      rows.sort();
+      let names = dataset.schema.fields().iter().map(|f| f.name().clone());
+      contents.insert(dataset.path.to_string(), (names.collect(), rows));
+    }
+    for schema in store.list_schemas().await.unwrap() {
+      contents.insert(format!("schema {schema}"), Default::default());
+    }
+    contents
+  }
+
+  /// A service over a [`YieldingStore`](crate::yielding_store::YieldingStore) whose table `t` holds
+  /// the rows 1 and 2, beside an empty schema `spare`.
+  async fn yielding_service() -> (
+    SagittaService,
+    Arc<crate::yielding_store::YieldingStore>,
+    crate::AuthToken,
+  ) {
+    let store = Arc::new(crate::yielding_store::YieldingStore::default());
+    let (service, _, token) = service_with_auth(store.clone()).await;
+    run_write(&service, &token, Write::Put).await.unwrap();
+    store.create_schema("spare").await.unwrap();
+    // A table made by path is read by name at once, but listed only from the next refresh.
+    service.sql_engine.refresh_tables().await;
+    (service, store, token)
+  }
+
+  async fn run_write(
+    service: &SagittaService,
+    token: &crate::AuthToken,
+    write: Write,
+  ) -> Result<(), Status> {
+    use arrow_flight::sql::{CommandStatementUpdate, ProstMessageExt};
+
+    let ctx = InterceptContext::default();
+    match write {
+      Write::Sql(query) => {
+        let update = CommandStatementUpdate {
+          query: query.to_string(),
+          transaction_id: None,
+        };
+        let command = update.as_any().encode_to_vec().into();
+        service.do_put_cmd(command, &ctx).await.map(|_| ())
+      }
+      Write::Put => {
+        let messages = exchange_messages(&["t"]).await;
+        let stream = futures::stream::iter(messages.into_iter().map(Ok));
+        service.do_put_inner(stream, &ctx).await.map(|_| ())
+      }
+      Write::EndTransaction => {
+        let end = ActionEndTransactionRequest {
+          transaction_id: bytes::Bytes::from("tx"),
+          action: EndTransaction::Commit as i32,
+        };
+        let ended = run_action(service, "EndTransaction", end, token).await;
+        assert_eq!(ended.unwrap_err().code(), tonic::Code::Unimplemented);
+        Ok(())
+      }
+    }
+  }
+
+  /// The tables SQL lists and can read, which must be the ones the store holds.
+  async fn assert_catalog_agrees(service: &SagittaService, contents: &Contents, case: &str) {
+    let query = async |sql: String| {
+      let cmd = arrow_flight::sql::CommandStatementQuery {
+        query: sql,
+        transaction_id: None,
+      };
+      let info = service.sql_engine.execute_statement_query(&cmd).await?;
+      let ticket = arrow_flight::sql::TicketStatementQuery {
+        statement_handle: info.handle,
+      };
+      let (_, batches) = service.sql_engine.get_statement_query_data(&ticket).await?;
+      Ok::<usize, SqlError>(batches.iter().map(|b| b.num_rows()).sum())
+    };
+    for table in ["t", "made"] {
+      let held = contents.get(table).map(|(_, rows)| rows.len());
+      let read = query(format!("SELECT * FROM {table}")).await;
+      assert_eq!(read.ok(), held, "{case}: rows SQL reads from {table}");
+      let listed = query(format!(
+        "SELECT * FROM information_schema.tables WHERE table_name = '{table}'"
+      ))
+      .await
+      .unwrap();
+      assert_eq!(
+        listed,
+        usize::from(held.is_some()),
+        "{case}: {table} listed"
+      );
+    }
+  }
+
+  /// Drop `write`'s RPC after one poll, then two, and so on until it completes, on a new service
+  /// each time. The store must hold the tables as they were before the write or after it, at every
+  /// step and once all work has stopped; the catalog must agree, and the table take another write.
+  async fn assert_survives_a_drop_at_every_poll(write: Write) {
+    let (service, store, token) = yielding_service().await;
+    let before = contents(&store.inner).await;
+    run_write(&service, &token, write).await.unwrap();
+    let after = contents(&store.inner).await;
+    let whole = |now: &Contents, case: &str| {
+      assert!(now == &before || now == &after, "{case}: torn: {now:?}");
+    };
+
+    for polls in 1.. {
+      assert!(polls < 5_000, "{write:?} never completes");
+      let (service, store, token) = yielding_service().await;
+      let metrics = tokio::runtime::Handle::current().metrics();
+      let idle = metrics.num_alive_tasks();
+      let case = format!("{write:?} dropped after {polls} polls");
+
+      let mut finished = false;
+      {
+        let mut call = std::pin::pin!(run_write(&service, &token, write));
+        for _ in 0..polls {
+          if let std::task::Poll::Ready(result) = futures::poll!(call.as_mut()) {
+            result.unwrap();
+            finished = true;
+            break;
+          }
+          whole(&contents(&store.inner).await, &case);
+          tokio::task::yield_now().await;
+        }
+      }
+      // Whatever the call left running ends, or the test does.
+      let settled = async {
+        while metrics.num_alive_tasks() > idle {
+          whole(&contents(&store.inner).await, &case);
+          tokio::task::yield_now().await;
+        }
+      };
+      let limit = std::time::Duration::from_secs(10);
+      let settled = tokio::time::timeout(limit, settled).await;
+      assert!(settled.is_ok(), "{case}: work still running");
+
+      let now = contents(&store.inner).await;
+      whole(&now, &case);
+      assert_catalog_agrees(&service, &now, &case).await;
+      if finished {
+        assert_eq!(now, after, "{case}");
+        return;
+      }
+      let next = run_write(
+        &service,
+        &token,
+        Write::Sql("CREATE OR REPLACE TABLE t AS SELECT 1 AS x"),
+      );
+      let next = tokio::time::timeout(limit, next).await;
+      next.expect("the table takes another write").unwrap();
+    }
+  }
+
+  #[tokio::test]
+  async fn test_create_table_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Sql("CREATE TABLE made (id BIGINT)")).await;
+  }
+
+  #[tokio::test]
+  async fn test_create_or_replace_table_survives_a_drop() {
+    let sql = "CREATE OR REPLACE TABLE t AS SELECT 'new' AS name";
+    assert_survives_a_drop_at_every_poll(Write::Sql(sql)).await;
+  }
+
+  #[tokio::test]
+  async fn test_alter_table_survives_a_drop() {
+    let sql = "ALTER TABLE t ADD COLUMN note VARCHAR";
+    assert_survives_a_drop_at_every_poll(Write::Sql(sql)).await;
+  }
+
+  #[tokio::test]
+  async fn test_insert_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Sql("INSERT INTO t VALUES (3), (4)")).await;
+  }
+
+  #[tokio::test]
+  async fn test_update_survives_a_drop() {
+    let sql = "UPDATE t SET x = x + 10 WHERE x = 2";
+    assert_survives_a_drop_at_every_poll(Write::Sql(sql)).await;
+  }
+
+  #[tokio::test]
+  async fn test_delete_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Sql("DELETE FROM t WHERE x = 1")).await;
+  }
+
+  #[tokio::test]
+  async fn test_truncate_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Sql("TRUNCATE TABLE t")).await;
+  }
+
+  #[tokio::test]
+  async fn test_drop_table_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Sql("DROP TABLE t")).await;
+  }
+
+  #[tokio::test]
+  async fn test_create_schema_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Sql("CREATE SCHEMA extra")).await;
+  }
+
+  #[tokio::test]
+  async fn test_drop_schema_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Sql("DROP SCHEMA spare")).await;
+  }
+
+  #[tokio::test]
+  async fn test_do_put_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::Put).await;
+  }
+
+  #[tokio::test]
+  async fn test_end_transaction_survives_a_drop() {
+    assert_survives_a_drop_at_every_poll(Write::EndTransaction).await;
+  }
+
   #[tokio::test]
   async fn test_a_panicking_write_is_internal() {
     let store = Arc::new(crate::hook_store::HookStore::default());

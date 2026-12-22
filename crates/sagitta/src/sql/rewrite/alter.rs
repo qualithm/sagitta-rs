@@ -12,7 +12,8 @@ use tracing::info;
 
 use crate::DataPath;
 use crate::sql::{
-  CallerStore, SqlEngine, SqlError, SqlResult, normalize_ident, sql_error, table_error,
+  CallerStore, SqlEngine, SqlError, SqlResult, normalize_ident, sql_error, version_to_rewrite,
+  write_back,
 };
 use crate::store::lock_table;
 
@@ -200,11 +201,8 @@ impl SqlEngine {
     }
     let path = self.named_table_path(store, &alter.name).await?;
     let _write = lock_table(&path).await;
+    let (read_at, current_schema) = version_to_rewrite(store, &path, &[]).await?;
 
-    let current_schema = store
-      .get_schema(&path)
-      .await
-      .map_err(|e| table_error(e, path.to_string()))?;
     let current_batches: Vec<RecordBatch> = store
       .get_batches(&path)
       .await?
@@ -233,7 +231,7 @@ impl SqlEngine {
     ));
     let new_batches = rebuild(&new_schema, &layout, &current_batches)?;
 
-    store.put(path.clone(), new_schema, new_batches).await?;
+    write_back(store, &path, read_at, new_schema, new_batches).await?;
 
     self.catalog.add_table(&path);
 
