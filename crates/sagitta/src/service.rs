@@ -392,6 +392,7 @@ pub struct SagittaServiceBuilder {
   custom_actions: Vec<Arc<dyn CustomAction>>,
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
   interception_limits: crate::InterceptionLimits,
+  ticket_key: Option<crate::TicketKey>,
 }
 
 impl SagittaServiceBuilder {
@@ -408,6 +409,7 @@ impl SagittaServiceBuilder {
       custom_actions: Vec::new(),
       exchange_handlers: Vec::new(),
       interception_limits: crate::InterceptionLimits::default(),
+      ticket_key: None,
     }
   }
 
@@ -452,6 +454,14 @@ impl SagittaServiceBuilder {
   #[must_use]
   pub fn interception_limits(mut self, limits: crate::InterceptionLimits) -> Self {
     self.interception_limits = limits;
+    self
+  }
+
+  /// Let every replica built with the same `key` redeem this one's statement tickets. See
+  /// [`TicketKey`](crate::TicketKey).
+  #[must_use]
+  pub fn ticket_key(mut self, key: crate::TicketKey) -> Self {
+    self.ticket_key = Some(key);
     self
   }
 
@@ -504,6 +514,9 @@ impl SagittaServiceBuilder {
       sql_engine.set_session_extension(extension);
     }
     sql_engine.set_interception_limits(self.interception_limits);
+    if let Some(key) = self.ticket_key {
+      sql_engine.set_ticket_key(key);
+    }
     SagittaService {
       metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema)
         .with_views(sql_engine.catalog()),
