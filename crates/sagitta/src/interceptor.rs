@@ -189,9 +189,12 @@ pub struct InterceptContext {
   /// asking again because it holds no result to send.
   ///
   /// An interceptor that records each read a caller makes can skip one with this set: the
-  /// `GetFlightInfo` that issued the ticket was the read. Its access checks must still run. A client
-  /// can redeem a ticket more than once before it expires, and each time gets what the query returns
-  /// then. sagitta sets it; a context passed to one of the engine's methods must leave it `false`.
+  /// `GetFlightInfo` was the read. Its access checks must still run. A client can send `DoGet` for one
+  /// `GetFlightInfo` many times, each getting what the query returns then, so only the first to ask
+  /// again has this set, and none does once a `DoGet` has sent its result whole. The rest are reads of
+  /// their own. A ticket another replica issued never has it set, since this one cannot tell whether
+  /// its rows were already sent: that read may be recorded twice, never missed. sagitta sets it; a
+  /// context passed to one of the engine's methods must leave it `false`.
   pub reexecution: bool,
 }
 
@@ -246,9 +249,10 @@ pub struct InterceptContext {
 /// again without a call while they are held, which is until the server has produced the last of
 /// them: a connection lost after that, as with a result small enough to be buffered whole, is not
 /// covered. A [`QueryInterception::Stream`] can be read only once, and another replica holds no
-/// result. The interceptor is asked again for each of these, and each such call has
-/// [`InterceptContext::reexecution`] set, so an interceptor that audits or bills a read can count
-/// it once.
+/// result. The interceptor is asked again for each of these. On the replica that issued the ticket
+/// the first such call has [`InterceptContext::reexecution`] set, so an interceptor that audits or
+/// bills a read can count it once. A read that fails twice, or is retried on another replica, is
+/// counted again, rather than a new one missed.
 ///
 /// # Transactions
 ///
