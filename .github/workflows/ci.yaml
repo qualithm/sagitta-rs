@@ -313,8 +313,11 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # v1: rust-cache 2.9.1 saved v0 caches without most of their build output,
+          # and an exact key match is never saved again (qualithm/pm#7437).
+          prefix-key: "v1-rust"
           shared-key: "dev"
           # PRs restore but never save. A PR-run cache is scoped to refs/pull/N/merge,
           # which no other branch can read and which dies with the PR — so saving one
@@ -369,8 +372,9 @@ jobs:
           components: llvm-tools-preview
       # Own cache key: llvm-cov adds -Cinstrument-coverage to RUSTFLAGS, which
       # invalidates every artifact built without it.
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: "v1-rust"
           shared-key: "coverage"
           save-if:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
@@ -627,8 +631,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
           toolchain: ${{ needs.changes.outputs.msrv }}
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: "v1-rust"
           shared-key: "msrv"
           save-if:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
@@ -653,8 +658,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: "v1-rust"
           shared-key: "published-crates"
           save-if:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
@@ -718,8 +724,9 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       # Own cache key: benchmarks build the release profile, which shares nothing
       # with the dev-profile artifacts the build job produces.
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: "v1-rust"
           shared-key: "bench"
           # This job is PR-only, so this is always false: restore-only. The bench key
           # is seeded by the Benchmark Baseline job on push to main and on the schedule.
@@ -768,8 +775,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: "v1-rust"
           shared-key: "bench"
       - name: Download baseline
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5

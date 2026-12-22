@@ -51,8 +51,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # v1: rust-cache 2.9.1 saved v0 caches without most of their build output,
+          # and an exact key match is never saved again (qualithm/pm#7437).
+          prefix-key: "v1-rust"
           shared-key: "release-${{ matrix.os }}-${{ matrix.target }}"
 
       - name: Build
@@ -719,8 +722,9 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: "v1-rust"
           shared-key: "release-publish"
 
       - name: Authenticate with crates.io
