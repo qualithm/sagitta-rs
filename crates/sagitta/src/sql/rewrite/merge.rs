@@ -10,10 +10,12 @@ use datafusion::sql::sqlparser::ast::{
 use tracing::info;
 
 use crate::DataPath;
-use crate::sql::{
-  CallerStore, SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
-  quote_sql_ident, read_only_sql_options, sql_error, table_error, version_to_rewrite, write_back,
+use crate::sql::dml::{conform_batch, version_to_rewrite, write_back};
+use crate::sql::engine::{
+  CallerStore, SqlEngine, normalize_ident, object_name_column, quote_sql_ident,
+  read_only_sql_options,
 };
+use crate::sql::error::{SqlError, SqlResult, sql_error, table_error};
 use crate::store::lock_table;
 
 /// What a MERGE WHEN clause does to the row it picks.

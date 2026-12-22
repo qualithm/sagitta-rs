@@ -1,4 +1,4 @@
-# Changes the code of sql.rs and service.rs one place at a time and runs the unit tests on each
+# Changes the code of the sql and service modules one place at a time and runs the unit tests on each
 # change. A change no test notices is a survivor: a line that is covered but not asserted on.
 # Weekly and on dispatch only: it reports, and never holds up a PR.
 name: Mutation Testing
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Test only the changes whose name matches this regex, such as sql.rs:.*sweep"
+        description: "Test only the changes whose name matches this regex, such as prepared.rs:.*sweep"
         required: false
         default: ""
 
@@ -61,7 +61,8 @@ jobs:
         run: |
           rc=0
           timeout --signal=INT --kill-after=60 320m cargo mutants --package sagitta \
-            --file crates/sagitta/src/sql.rs --file crates/sagitta/src/service.rs \
+            --file 'crates/sagitta/src/sql/{ddl,dml,engine,error,prepared,statement}.rs' \
+            --file crates/sagitta/src/service.rs --file 'crates/sagitta/src/service/*.rs' \
             --shard "$SHARD/$SHARDS" --sharding round-robin --no-times --colors never \
             ${ONLY:+--re "$ONLY"} -- --lib || rc=$?
           case "$rc" in
@@ -97,7 +98,7 @@ jobs:
           finished=(mutants-*/finished.txt)
           count() { cat /dev/null mutants-*/"$1".txt | wc -l | tr -d ' '; }
           {
-            echo "## Survivors in sql.rs and service.rs"
+            echo "## Survivors in the sql and service modules"
             echo
             if [ -n "$ONLY" ]; then
               echo "Only changes matching \`$ONLY\` were tested."
