@@ -13,7 +13,7 @@ use tracing::info;
 use crate::DataPath;
 use crate::sql::{
   CallerStore, SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
-  quote_sql_ident, read_only_sql_options, sql_error, table_error,
+  quote_sql_ident, read_only_sql_options, sql_error, version_to_rewrite, write_back,
 };
 use crate::store::lock_table;
 
@@ -81,12 +81,9 @@ impl SqlEngine {
     };
     let path = self.named_table_path(store, table_name).await?;
     let _write = lock_table(&path).await;
+    let (read_at, target_schema) = version_to_rewrite(store, &path, &[]).await?;
     let table_qualifier = path.segments().last().cloned().unwrap_or_default();
 
-    let target_schema = store
-      .get_schema(&path)
-      .await
-      .map_err(|e| table_error(e, path.to_string()))?;
     let target_qualified = self.qualified_table_sql(&path)?;
     let target_columns: Vec<String> = target_schema
       .fields()
@@ -304,7 +301,7 @@ impl SqlEngine {
       .iter()
       .map(|batch| conform_batch(batch, &target_schema))
       .collect::<SqlResult<Vec<_>>>()?;
-    store.put(path.clone(), target_schema, all_batches).await?;
+    write_back(store, &path, read_at, target_schema, all_batches).await?;
 
     info!(
         path = %path,

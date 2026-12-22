@@ -4,6 +4,25 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.30.0
+
+### Added
+
+- `Store::version` and `Store::put_if_version`, for a store that more than one server writes to. A
+  statement that reads a table and writes it back then fails with `ABORTED` when another write landed
+  in between, rather than undoing it; run it again. A store that implements neither behaves as
+  before.
+- `Store::delete_where` and `Store::update_where`, which `DELETE ... WHERE` and `UPDATE` offer a store
+  first, so it can change the matching rows without the engine rewriting the table. Both default to
+  the rewrite.
+
+### Changed
+
+- `MemoryStore` implements all four, so `UPDATE` and `DELETE` keep the batches they do not touch.
+- A statement that reads a table and writes it back fails with `ABORTED` when the table's columns
+  changed after it was planned, on every store. It used to write the table back without a column
+  added in between.
+
 ## 0.29.0
 
 ### Added
