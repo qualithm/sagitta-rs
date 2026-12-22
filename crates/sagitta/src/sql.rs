@@ -55,7 +55,9 @@ use crate::error::{ERROR_DOMAIN, ErrorReason, limit_error};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
-use crate::statement_cache::{InterceptionLimits, Redeemed, StatementCache, StatementCacheLimits};
+use crate::statement_cache::{
+  Completion, InterceptionLimits, Redeemed, StatementCache, StatementCacheLimits,
+};
 use crate::statement_log::{statement_fingerprint, statement_kind};
 use crate::ticket_key::TicketKey;
 
@@ -521,12 +523,34 @@ pub struct UpdateResult {
 /// access to query results without loading all data into memory.
 pub struct QueryDataStream {
   inner: SendableRecordBatchStream,
+  /// Run when the stream ends without an error.
+  completion: Option<Completion>,
 }
 
 impl QueryDataStream {
   /// Create a new streaming data source.
   pub fn new(stream: SendableRecordBatchStream) -> Self {
-    Self { inner: stream }
+    Self {
+      inner: stream,
+      completion: None,
+    }
+  }
+
+  /// This stream, running `completion` when it ends without an error.
+  fn on_completion(mut self, completion: Option<Completion>) -> Self {
+    self.completion = completion;
+    self
+  }
+
+  /// Every batch of the stream.
+  async fn collect(self) -> SqlResult<Vec<RecordBatch>> {
+    let batches = datafusion::physical_plan::common::collect(self.inner)
+      .await
+      .map_err(sql_error)?;
+    if let Some(completion) = self.completion {
+      completion.run();
+    }
+    Ok(batches)
   }
 }
 
@@ -622,6 +646,7 @@ impl QueryDataStream {
       }
     });
     Self::new(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+      .on_completion(self.completion)
   }
 }
 
@@ -637,12 +662,18 @@ impl Stream for QueryDataStream {
     match Pin::new(&mut self.inner).poll_next(cx) {
       Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
       Poll::Ready(Some(Err(e))) => {
+        self.completion = None;
         // An error raised mid-stream keeps its status, as one raised before the first batch
         // does.
         let status = tonic::Status::from(sql_error(e));
         Poll::Ready(Some(Err(FlightError::Tonic(Box::new(status)))))
       }
-      Poll::Ready(None) => Poll::Ready(None),
+      Poll::Ready(None) => {
+        if let Some(completion) = self.completion.take() {
+          completion.run();
+        }
+        Poll::Ready(None)
+      }
       Poll::Pending => Poll::Pending,
     }
   }
@@ -677,8 +708,8 @@ struct PreparedStatement {
   /// Interceptor results held at `GetFlightInfo` for `DoGet`, by the handle
   /// (statement or binding) they were produced for.
   held: HashMap<Bytes, Bytes>,
-  /// The result schema `GetFlightInfo` last advertised for each handle.
-  advertised: HashMap<Bytes, SchemaRef>,
+  /// What `GetFlightInfo` last answered for each handle.
+  advertised: HashMap<Bytes, Advertised>,
   /// When the statement was last used, for idle expiry.
   last_used: Instant,
 }
@@ -705,6 +736,15 @@ impl PreparedStatement {
         SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
       })
   }
+}
+
+/// What `GetFlightInfo` answered for a prepared query.
+#[derive(Debug, Clone)]
+struct Advertised {
+  /// The [`PreparedQuery::key`] it was asked about.
+  key: String,
+  /// The result schema it sent.
+  schema: SchemaRef,
 }
 
 /// One set of parameter values bound to a prepared statement.
@@ -789,10 +829,10 @@ struct PreparedQuery {
   /// Identifies the statement and binding, so a held result is only reused
   /// for the binding it was produced from.
   key: String,
-  /// The interceptor result held for this handle, if it was taken.
+  /// The handle of the interceptor result held for this one, if any.
   held: Option<Bytes>,
-  /// The result schema `GetFlightInfo` last advertised for this handle.
-  advertised: Option<SchemaRef>,
+  /// What `GetFlightInfo` last answered for this handle, whatever was bound then.
+  advertised: Option<Advertised>,
 }
 
 /// Default most prepared statements one principal may hold open.
@@ -1288,9 +1328,7 @@ impl SqlEngine {
     ticket: &TicketStatementQuery,
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
     let (schema, stream) = self.get_statement_query_data_stream(ticket).await?;
-    let batches = datafusion::physical_plan::common::collect(stream.inner)
-      .await
-      .map_err(sql_error)?;
+    let batches = stream.collect().await?;
     Ok((schema, batches.into_iter().map(Arc::new).collect()))
   }
 
@@ -1348,12 +1386,22 @@ impl SqlEngine {
     );
 
     // Stream the result the interceptor produced for this caller at
-    // GetFlightInfo. Without one (never held, expired, already streamed, or
-    // issued to another caller) the interceptor runs again for this caller, so
-    // its checks apply to whoever redeems the ticket.
-    let interception = match held {
-      Some(held) => Some(held),
-      None => self.intercept_query(ctx, &query).await?,
+    // GetFlightInfo, which stays held until it is streamed whole. Without one
+    // (never held, expired, already streamed, or issued to another caller) the
+    // interceptor runs again for this caller, so its checks apply to whoever
+    // redeems the ticket.
+    let (interception, completion) = match held {
+      Some(held) => {
+        let completion = self.statements.completion(&ticket.statement_handle, false);
+        (Some(held), completion)
+      }
+      None => {
+        let again = InterceptContext {
+          reexecution: true,
+          ..ctx.clone()
+        };
+        (self.intercept_query(&again, &query).await?, None)
+      }
     };
     if let Some(interception) = interception {
       let schema = interception.schema();
@@ -1365,7 +1413,8 @@ impl SqlEngine {
         duration_ms = started.elapsed().as_millis(),
         "query_data_intercepted"
       );
-      return Ok((schema, QueryDataStream::new(stream)));
+      let stream = QueryDataStream::new(stream).on_completion(completion);
+      return Ok((schema, stream));
     }
 
     // Execute the query using DataFusion
@@ -2590,7 +2639,7 @@ impl SqlEngine {
     debug!(handle = %String::from_utf8_lossy(&handle), "prepared_statement_query_started");
 
     let ctx = &self.prepared_context(&handle, ctx)?;
-    let prepared = self.prepared_query(&handle, ctx, false)?;
+    let prepared = self.prepared_query(&handle, ctx)?;
 
     // A registered interceptor sees the query as the redeeming caller. A
     // claimed result is held for this caller's DoGet, as on the statement path.
@@ -2606,7 +2655,13 @@ impl SqlEngine {
         .insert(ctx, &prepared.key, Some(interception))
         .ok();
       let replaced = self.with_prepared_statement(&handle, ctx, |stmt| {
-        stmt.advertised.insert(handle.clone(), schema.clone());
+        stmt.advertised.insert(
+          handle.clone(),
+          Advertised {
+            key: prepared.key.clone(),
+            schema: schema.clone(),
+          },
+        );
         Ok(match held {
           Some(held) => stmt.held.insert(handle.clone(), held),
           None => stmt.held.remove(&handle),
@@ -2636,7 +2691,13 @@ impl SqlEngine {
     }
     let schema = df.schema().inner().clone();
     self.with_prepared_statement(&handle, ctx, |stmt| {
-      stmt.advertised.insert(handle.clone(), schema.clone());
+      stmt.advertised.insert(
+        handle.clone(),
+        Advertised {
+          key: prepared.key.clone(),
+          schema: schema.clone(),
+        },
+      );
       Ok(())
     })?;
 
@@ -2663,9 +2724,7 @@ impl SqlEngine {
 
     // Collect the streaming path, so the interceptor applies here too.
     let (schema, stream) = self.get_prepared_statement_data_stream(handle).await?;
-    let batches = datafusion::physical_plan::common::collect(stream.inner)
-      .await
-      .map_err(sql_error)?;
+    let batches = stream.collect().await?;
 
     // Convert to Arc<RecordBatch>
     let batches: Vec<Arc<RecordBatch>> = batches.into_iter().map(Arc::new).collect();
@@ -2714,21 +2773,38 @@ impl SqlEngine {
     debug!(handle = %String::from_utf8_lossy(handle), "prepared_statement_stream_requested");
 
     let ctx = &self.prepared_context(handle, ctx)?;
-    let mut prepared = self.prepared_query(handle, ctx, true)?;
-    let advertised = prepared.advertised.take();
+    let mut prepared = self.prepared_query(handle, ctx)?;
+    let (asked, advertised) = prepared
+      .advertised
+      .take()
+      .map(|last| (last.key == prepared.key, last.schema))
+      .unzip();
 
     // Stream the result the interceptor produced for this caller at
-    // GetFlightInfo, if it is still held and was produced from this binding.
-    // Otherwise the interceptor runs again for the redeeming caller.
-    let held = prepared
-      .held
-      .and_then(|held| self.statements.remove(&held, ctx))
-      .and_then(|(held_key, held)| (held_key == prepared.key).then_some(held).flatten());
+    // GetFlightInfo, if it is still held and was produced from this binding. It
+    // stays held until it is streamed whole. Otherwise the interceptor runs
+    // again for the redeeming caller.
+    let mut completion = None;
+    let held = prepared.held.and_then(|handle| {
+      let (held_key, held) = self.statements.redeem(&handle, ctx)?;
+      let held = (held_key == prepared.key).then_some(held).flatten();
+      if held.is_some() {
+        completion = self.statements.completion(&handle, true);
+      } else {
+        self.statements.discard(&handle);
+      }
+      held
+    });
     let interception = match held {
       Some(held) => Some(held),
       None => {
+        let again = InterceptContext {
+          // A binding made since then has not been asked about.
+          reexecution: asked == Some(true),
+          ..ctx.clone()
+        };
         self
-          .intercept_prepared_query(ctx, &prepared.query, &prepared.params)
+          .intercept_prepared_query(&again, &prepared.query, &prepared.params)
           .await?
       }
     };
@@ -2740,7 +2816,8 @@ impl SqlEngine {
           handle = %String::from_utf8_lossy(handle),
           "prepared_statement_data_intercepted"
       );
-      return Ok((schema, QueryDataStream::new(stream)));
+      let stream = QueryDataStream::new(stream).on_completion(completion);
+      return Ok((schema, stream));
     }
 
     let df = self
@@ -2918,14 +2995,9 @@ impl SqlEngine {
   }
 
   /// The caller's prepared query `handle` with the values of the binding it
-  /// names, and (when `take_held` is set) the handle of the interceptor result
-  /// held for it at `GetFlightInfo`, which is taken.
-  fn prepared_query(
-    &self,
-    handle: &Bytes,
-    ctx: &InterceptContext,
-    take_held: bool,
-  ) -> SqlResult<PreparedQuery> {
+  /// names, and the handle of the interceptor result held for it at
+  /// `GetFlightInfo`, if any.
+  fn prepared_query(&self, handle: &Bytes, ctx: &InterceptContext) -> SqlResult<PreparedQuery> {
     let (query, parameter_count, binding, held, advertised) =
       self.with_prepared_statement(handle, ctx, |stmt| {
         if !stmt.is_query {
@@ -2934,11 +3006,7 @@ impl SqlEngine {
           ));
         }
         let binding = stmt.binding_for(handle)?;
-        let held = if take_held {
-          stmt.held.remove(handle)
-        } else {
-          None
-        };
+        let held = stmt.held.get(handle).cloned();
         let advertised = stmt.advertised.get(handle).cloned();
         Ok((
           stmt.query.clone(),
@@ -3708,6 +3776,8 @@ mod tests {
   #[derive(Default)]
   struct CountingInterceptor {
     executions: std::sync::Mutex<Vec<(Option<String>, String)>>,
+    /// [`InterceptContext::reexecution`] in each call.
+    reexecutions: std::sync::Mutex<Vec<bool>>,
   }
 
   impl CountingInterceptor {
@@ -3742,16 +3812,13 @@ mod tests {
         .lock()
         .unwrap()
         .push((ctx.principal.clone(), sql.to_string()));
+      self.reexecutions.lock().unwrap().push(ctx.reexecution);
       let schema = MarkerInterceptor::intercepted_schema();
-      let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
-      )
-      .unwrap();
-      Ok(Some(QueryInterception::Batches {
-        schema,
-        batches: vec![batch],
-      }))
+      let batch = |values: Vec<i64>| {
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap()
+      };
+      let batches = vec![batch(vec![1, 2]), batch(vec![3])];
+      Ok(Some(QueryInterception::Batches { schema, batches }))
     }
   }
 
@@ -4362,36 +4429,113 @@ mod tests {
     assert!(matches!(denied, Err(SqlError::StatementNotFound(_))));
   }
 
+  /// A `DoGet` dropped part-way starts again from the held result; once one has ended, the ticket
+  /// runs the query again and says so.
   #[tokio::test]
-  async fn test_redeemed_ticket_runs_again() {
-    use futures::TryStreamExt;
+  async fn test_redeemed_ticket_runs_again_only_once_streamed_whole() {
+    use futures::{StreamExt, TryStreamExt};
+
+    // Under a time limit the batches are read ahead in a task of their own.
+    for timeout in [Duration::ZERO, Duration::from_secs(60)] {
+      let mut engine = create_test_engine().await;
+      let limits = QueryLimits {
+        timeout,
+        ..QueryLimits::default()
+      };
+      engine.set_query_limits(limits, None);
+      let interceptor = Arc::new(CountingInterceptor::default());
+      engine.set_interceptor(interceptor.clone());
+      let alice = as_user("alice");
+      let cmd = CommandStatementQuery {
+        query: "SELECT * FROM readings".to_string(),
+        transaction_id: None,
+      };
+      let result = engine
+        .execute_statement_query_with_context(&cmd, &alice)
+        .await
+        .unwrap();
+      let ticket = TicketStatementQuery {
+        statement_handle: result.handle,
+      };
+      let open = async |ctx: &InterceptContext| {
+        engine
+          .get_statement_query_data_stream_with_context(&ticket, ctx)
+          .await
+          .map(|(_, stream)| stream)
+      };
+      let reexecutions = || interceptor.reexecutions.lock().unwrap().clone();
+
+      let mut dropped = open(&alice).await.unwrap();
+      assert_eq!(dropped.next().await.unwrap().unwrap().num_rows(), 2);
+      tokio::task::yield_now().await;
+      drop(dropped);
+      assert_eq!(engine.statements.held_len(), 1);
+      assert!(open(&as_user("bob")).await.is_err());
+
+      let retried: Vec<_> = open(&alice).await.unwrap().try_collect().await.unwrap();
+      assert_eq!(retried.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+      assert_eq!(reexecutions(), [false], "the retry asked the interceptor");
+      assert_eq!(engine.statements.held_len(), 0);
+
+      let again: Vec<_> = open(&alice).await.unwrap().try_collect().await.unwrap();
+      assert_eq!(again.len(), 2);
+      assert_eq!(reexecutions(), [false, true]);
+    }
+  }
+
+  /// A prepared query keeps its held result across a dropped `DoGet` too, and each execution of it
+  /// is a read of its own.
+  #[tokio::test]
+  async fn test_a_dropped_prepared_do_get_starts_again_from_the_held_result() {
+    use futures::{StreamExt, TryStreamExt};
 
     let mut engine = create_test_engine().await;
     let interceptor = Arc::new(CountingInterceptor::default());
     engine.set_interceptor(interceptor.clone());
-    let sql = "SELECT * FROM readings";
     let alice = as_user("alice");
-
-    let cmd = CommandStatementQuery {
-      query: sql.to_string(),
+    let request = ActionCreatePreparedStatementRequest {
+      query: "SELECT * FROM readings".to_string(),
       transaction_id: None,
     };
-    let result = engine
-      .execute_statement_query_with_context(&cmd, &alice)
+    let handle = engine
+      .create_prepared_statement_with_context(&request, &alice)
       .await
-      .unwrap();
-    let ticket = TicketStatementQuery {
-      statement_handle: result.handle,
+      .unwrap()
+      .handle;
+    let open = async || {
+      engine
+        .get_prepared_statement_data_stream_with_context(&handle, &alice)
+        .await
+        .unwrap()
+        .1
     };
+    let reexecutions = || interceptor.reexecutions.lock().unwrap().split_off(0);
+    assert_eq!(reexecutions(), [false]);
+    // With no GetFlightInfo before it, DoGet is the read.
+    open().await.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(reexecutions(), [false]);
+
     for _ in 0..2 {
-      let (_, stream) = engine
-        .get_statement_query_data_stream_with_context(&ticket, &alice)
+      let cmd = CommandPreparedStatementQuery {
+        prepared_statement_handle: handle.clone(),
+      };
+      engine
+        .execute_prepared_statement_query_with_context(&cmd, &alice)
         .await
         .unwrap();
-      let batches: Vec<_> = stream.try_collect().await.unwrap();
-      assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+      assert_eq!(reexecutions(), [false]);
+      open().await.next().await.unwrap().unwrap();
+      let retried: Vec<_> = open().await.try_collect().await.unwrap();
+      assert_eq!(retried.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+      assert!(reexecutions().is_empty(), "the retry asked the interceptor");
+      assert_eq!(
+        (engine.statements.held_len(), engine.statements.len()),
+        (0, 0)
+      );
+
+      open().await.try_collect::<Vec<_>>().await.unwrap();
+      assert_eq!(reexecutions(), [true]);
     }
-    assert_eq!(interceptor.executions_of(sql), 2);
   }
 
   /// Interceptor that records every call, refuses queries from denied
@@ -4711,13 +4855,17 @@ mod tests {
       .unwrap();
     prepared_update(&engine, &update, &alice).await.unwrap();
 
-    // Only the create asks for the schema alone.
+    // Only the create asks for the schema alone, and only the second DoGet asks again.
     let creating = InterceptContext {
       schema_only: true,
       ..alice.clone()
     };
+    let again = InterceptContext {
+      reexecution: true,
+      ..alice.clone()
+    };
     let seen = interceptor.seen.lock().unwrap().clone();
-    assert_eq!(seen, vec![creating, alice.clone(), alice.clone(), alice]);
+    assert_eq!(seen, vec![creating, alice.clone(), again, alice]);
   }
 
   #[tokio::test]
@@ -4811,8 +4959,18 @@ mod tests {
     bind(2).unwrap();
     prepared_get(&engine, &handle, &alice).await.unwrap();
 
-    // Create, GetFlightInfo, and DoGet again for the rebound query.
-    assert_eq!(interceptor.seen.lock().unwrap().len(), 3);
+    // Create, GetFlightInfo, and DoGet for the rebound query, which is a read of its own.
+    let reexecutions = || -> Vec<bool> {
+      let seen = interceptor.seen.lock().unwrap();
+      seen.iter().map(|ctx| ctx.reexecution).collect()
+    };
+    assert_eq!(reexecutions(), [false; 3]);
+
+    // Asked about this binding and streamed whole, DoGet asks again.
+    prepared_info(&engine, &handle, &alice).await.unwrap();
+    prepared_get(&engine, &handle, &alice).await.unwrap();
+    prepared_get(&engine, &handle, &alice).await.unwrap();
+    assert_eq!(reexecutions(), [false, false, false, false, true]);
   }
 
   #[tokio::test]

@@ -4,6 +4,20 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.29.0
+
+### Added
+
+- `InterceptContext::reexecution`, set when `DoGet` asks an interceptor for a query `GetFlightInfo`
+  already asked it for, so an interceptor that audits reads can record each once.
+
+### Changed
+
+- Rows an interceptor returned at `GetFlightInfo` stay held until a `DoGet` has produced the last of
+  them, so one that fails part-way can be retried within `held_ttl` without running the interceptor
+  again. They were released as soon as `DoGet` started. A small result is produced whole before it
+  is sent, so losing the connection then still runs the interceptor again.
+
 ## 0.28.0
 
 ### Breaking
