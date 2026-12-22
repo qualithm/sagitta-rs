@@ -12,7 +12,7 @@ use tracing::info;
 use crate::DataPath;
 use crate::sql::{
   CallerStore, SqlEngine, SqlError, SqlResult, conform_batch, normalize_ident, object_name_column,
-  quote_sql_ident, read_only_sql_options, sql_error, table_error,
+  quote_sql_ident, read_only_sql_options, sql_error, table_error, version_to_rewrite, write_back,
 };
 use crate::store::lock_table;
 
@@ -139,10 +139,7 @@ impl SqlEngine {
     let (target_name, target_ref) = merge_table(&merge.table, "target")?;
     let target_path = self.named_table_path(store, target_name).await?;
     let _write = lock_table(&target_path).await;
-    let target_schema = store
-      .get_schema(&target_path)
-      .await
-      .map_err(|e| table_error(e, target_path.to_string()))?;
+    let (read_at, target_schema) = version_to_rewrite(store, &target_path, &[]).await?;
     let target_sql = self.qualified_table_sql(&target_path)?;
 
     let (source_sql, source_ref) = match &merge.source {
@@ -416,9 +413,7 @@ impl SqlEngine {
       .iter()
       .map(|batch| conform_batch(batch, &target_schema))
       .collect::<SqlResult<Vec<_>>>()?;
-    store
-      .put(target_path.clone(), target_schema, all_batches)
-      .await?;
+    write_back(store, &target_path, read_at, target_schema, all_batches).await?;
 
     info!(
         target = %target_path,

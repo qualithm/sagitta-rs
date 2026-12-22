@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::{DataPath, Dataset, Error, MemoryStore, Result, Store};
+use crate::{DataPath, Dataset, DatasetVersion, Error, MemoryStore, Result, Store};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::logical_expr::Expr;
 use tokio::sync::Notify;
 
 type Failure = Box<dyn Fn() -> Error + Send + Sync>;
@@ -30,6 +31,7 @@ pub(crate) struct HookStore {
   batches: Mutex<Option<BatchStream>>,
   hidden: AtomicBool,
   uncounted: AtomicBool,
+  in_place: AtomicBool,
   gates: Mutex<HashMap<&'static str, Arc<Gate>>>,
 }
 
@@ -75,6 +77,12 @@ impl HookStore {
   /// Report every later dataset's totals as unknown.
   pub(crate) fn forget_totals(&self) {
     self.uncounted.store(true, Ordering::Relaxed);
+  }
+
+  /// Apply `delete_where` and `update_where` from now on, rather than leave the engine to rewrite
+  /// the table.
+  pub(crate) fn write_rows_in_place(&self) {
+    self.in_place.store(true, Ordering::Relaxed);
   }
 
   fn reported(&self, mut dataset: Dataset) -> Dataset {
@@ -139,6 +147,42 @@ impl Store for HookStore {
     self.check("put")?;
     self.pass("put").await;
     self.inner.put(path, schema, batches).await
+  }
+  async fn version(&self, path: &DataPath) -> Result<Option<DatasetVersion>> {
+    self.check("version")?;
+    self.pass("version").await;
+    self.inner.version(path).await
+  }
+  async fn delete_where(&self, path: &DataPath, predicate: &Expr) -> Result<Option<u64>> {
+    if !self.in_place.load(Ordering::Relaxed) {
+      return Ok(None);
+    }
+    self.inner.delete_where(path, predicate).await
+  }
+  async fn update_where(
+    &self,
+    path: &DataPath,
+    assignments: &[(String, Expr)],
+    predicate: Option<&Expr>,
+  ) -> Result<Option<u64>> {
+    if !self.in_place.load(Ordering::Relaxed) {
+      return Ok(None);
+    }
+    self.inner.update_where(path, assignments, predicate).await
+  }
+  async fn put_if_version(
+    &self,
+    path: DataPath,
+    expected: &DatasetVersion,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+  ) -> Result<()> {
+    self.check("put")?;
+    self.pass("put").await;
+    self
+      .inner
+      .put_if_version(path, expected, schema, batches)
+      .await
   }
   async fn create_if_absent(
     &self,

@@ -138,7 +138,9 @@ pub use statement_cache::{
   DEFAULT_INTERCEPTION_HELD_TTL, DEFAULT_INTERCEPTION_MAX_HELD,
   DEFAULT_INTERCEPTION_MAX_HELD_BYTES, InterceptionLimits,
 };
-pub use store::{Dataset, ScanRequest, Store, conform_batch, project_stream, store_for_caller};
+pub use store::{
+  Dataset, DatasetVersion, ScanRequest, Store, conform_batch, project_stream, store_for_caller,
+};
 pub use ticket_key::TicketKey;
 /// The DER certificate type [`UserStore::user_for_certificate`] takes, re-exported so
 /// implementors need no matching `tonic` dependency.

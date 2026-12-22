@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::DataPath;
 use crate::Store;
-use crate::store::{Dataset, ScanRequest, lock_table, store_for_caller};
+use crate::store::{Dataset, DatasetVersion, ScanRequest, lock_table, store_for_caller};
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
@@ -20,22 +20,24 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion::catalog::{CatalogProvider, MemoryCatalogProviderList};
-use datafusion::common::{ScalarValue, SchemaReference, TableReference};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchema, ScalarValue, SchemaReference, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::source_as_provider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::object_store::{
   DefaultObjectStoreRegistry, ObjectStoreRegistry, ObjectStoreUrl,
 };
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
   CreateCatalogSchema, CreateView, DdlStatement, DmlStatement, DropCatalogSchema, DropTable,
-  DropView, LogicalPlan, TableSource, WriteOp,
+  DropView, Expr, LogicalPlan, TableSource, WriteOp,
 };
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
@@ -226,6 +228,22 @@ fn sql_error(e: DataFusionError) -> SqlError {
       SqlError::SyntaxError(e.to_string())
     }
     _ => SqlError::QueryExecution(e.to_string()),
+  }
+}
+
+/// A DataFusion failure as a store error, of the kind [`sql_error`] gives it.
+pub(crate) fn store_error(e: DataFusionError) -> crate::Error {
+  use crate::Error;
+  match sql_error(e) {
+    SqlError::Store(e) => e,
+    SqlError::InvalidCommand(m) | SqlError::SyntaxError(m) => Error::InvalidRequest(m),
+    SqlError::UnsupportedCommand(m) => Error::Unimplemented(m),
+    SqlError::ResourceExhausted(m) => Error::ResourceExhausted(m),
+    SqlError::PermissionDenied(m) => Error::PermissionDenied(m),
+    SqlError::Unauthenticated(m) => Error::Unauthenticated(m),
+    SqlError::Unavailable(m) => Error::Unavailable(m),
+    SqlError::Cancelled(m) => Error::Cancelled(m),
+    other => Error::Internal(other.to_string()),
   }
 }
 
@@ -485,6 +503,151 @@ fn conform_batches(batches: &[RecordBatch], schema: &SchemaRef) -> SqlResult<Vec
 /// counting them would read the whole table.
 fn affected_total(dataset: &Dataset) -> i64 {
   dataset.total_records.map_or(-1, |total| total as i64)
+}
+
+/// The version and schema of the table at `path`, for a statement about to read and rewrite it.
+///
+/// Refuses the statement when the schema is no longer one of `planned`, the schemas it was planned
+/// on: its scan reads only the columns it knew, so writing back would drop another write's.
+async fn version_to_rewrite(
+  store: &Arc<dyn Store>,
+  path: &DataPath,
+  planned: &[SchemaRef],
+) -> SqlResult<(Option<DatasetVersion>, SchemaRef)> {
+  let failed = |e| table_error(e, path.to_string());
+  let version = store.version(path).await.map_err(failed)?;
+  let schema = store.get_schema(path).await.map_err(failed)?;
+  if planned.iter().any(|seen| seen.fields() != schema.fields()) {
+    return Err(SqlError::Store(crate::Error::Aborted(format!(
+      "another write changed the columns of {path}; run the statement again"
+    ))));
+  }
+  Ok((version, schema))
+}
+
+/// Write the whole table at `path`, provided it is still at `read_at`, the version it had before
+/// the statement read it. `None` writes it whatever has happened since.
+async fn write_back(
+  store: &Arc<dyn Store>,
+  path: &DataPath,
+  read_at: Option<DatasetVersion>,
+  schema: SchemaRef,
+  batches: Vec<RecordBatch>,
+) -> crate::Result<()> {
+  match read_at {
+    Some(version) => {
+      store
+        .put_if_version(path.clone(), &version, schema, batches)
+        .await
+    }
+    None => store.put(path.clone(), schema, batches).await,
+  }
+}
+
+/// The schema each scan in `plan` of the table stored at `path` was planned on, those in
+/// subqueries included: empty when it does not read the table.
+fn scanned_schemas(plan: &LogicalPlan, path: &DataPath) -> SqlResult<Vec<SchemaRef>> {
+  let mut schemas = Vec::new();
+  plan
+    .apply_with_subqueries(|node| {
+      if let LogicalPlan::TableScan(scan) = node
+        && stored_path(&scan.source, &scan.table_name).is_ok_and(|read| read == *path)
+      {
+        schemas.push(scan.source.schema());
+      }
+      Ok(TreeNodeRecursion::Continue)
+    })
+    .map_err(sql_error)?;
+  Ok(schemas)
+}
+
+/// Turns one statement's expressions into the ones a store's row-level methods take.
+struct RowExpressions {
+  state: SessionState,
+  schema: DFSchema,
+  /// Holds the statement's one `now()`.
+  simplifier: ExprSimplifier,
+}
+
+impl RowExpressions {
+  /// For a statement running in `ctx` on a table of `schema`.
+  fn new(ctx: &SessionContext, schema: &SchemaRef) -> SqlResult<Self> {
+    let schema = DFSchema::try_from(schema.as_ref().clone()).map_err(sql_error)?;
+    let state = ctx.state();
+    let context = SimplifyContext::builder()
+      .with_schema(Arc::new(schema.clone()))
+      .with_config_options(state.config_options().clone())
+      .with_current_time()
+      .build();
+    Ok(Self {
+      state,
+      schema,
+      simplifier: ExprSimplifier::new(context),
+    })
+  }
+
+  /// `expr` over the table's own columns by bare name, with types coerced and constants folded,
+  /// `now()` included. `None` when a row alone does not give its value, as with a subquery or an
+  /// async function, or it does not type-check, which running the statement reports.
+  fn convert(&self, expr: Expr) -> Option<Expr> {
+    let mut row_only = true;
+    let expr = expr
+      .transform_up(|expr| {
+        Ok(match expr {
+          Expr::Column(column) => {
+            row_only &= self.schema.has_column_with_unqualified_name(&column.name);
+            Transformed::yes(Expr::Column(Column::from_name(column.name)))
+          }
+          other => {
+            row_only &= match &other {
+              Expr::ScalarSubquery(_)
+              | Expr::InSubquery(_)
+              | Expr::Exists(_)
+              | Expr::SetComparison(_)
+              | Expr::OuterReferenceColumn(..)
+              | Expr::ScalarVariable(..) => false,
+              Expr::ScalarFunction(call) => call.func.as_async().is_none(),
+              _ => true,
+            };
+            Transformed::no(other)
+          }
+        })
+      })
+      .ok()?
+      .data;
+    if !row_only {
+      return None;
+    }
+    let expr = self.simplifier.coerce(expr, &self.schema).ok()?;
+    let expr = self.simplifier.simplify(expr).ok()?;
+    // Whatever else only a whole plan can run fails here.
+    let compiled = self.state.create_physical_expr(expr.clone(), &self.schema);
+    compiled.ok().map(|_| expr)
+  }
+}
+
+/// The columns the UPDATE input `plan` changes, each with its new value.
+fn update_assignments(plan: &LogicalPlan) -> Option<Vec<(String, Expr)>> {
+  let LogicalPlan::Projection(projection) = plan else {
+    return None;
+  };
+  let values = projection.expr.iter().zip(projection.schema.fields());
+  Some(
+    values
+      .map(|(expr, field)| (field.name().clone(), expr.clone().unalias()))
+      .filter(|(name, value)| !matches!(value, Expr::Column(column) if column.name == *name))
+      .collect(),
+  )
+}
+
+/// The rows a store's row-level method says it changed. A value that did not fit is the
+/// statement's fault.
+fn rows_changed(changed: crate::Result<Option<u64>>, path: &DataPath) -> SqlResult<Option<i64>> {
+  match changed {
+    Ok(rows) => Ok(rows.map(|rows| rows as i64)),
+    Err(crate::Error::InvalidRequest(msg)) => Err(SqlError::InvalidCommand(msg)),
+    Err(e) => Err(table_error(e, path.to_string())),
+  }
 }
 
 /// The rows of the dataset at `path`, by a scan that reads no column.
@@ -1614,6 +1777,18 @@ impl SqlEngine {
               }
             };
 
+            // An overwrite replaces whatever is there, unless its query read it.
+            let planned = if overwrite {
+              scanned_schemas(input, &path)?
+            } else {
+              Vec::new()
+            };
+            let read_at = if planned.is_empty() {
+              None
+            } else {
+              version_to_rewrite(store, &path, &planned).await?.0
+            };
+
             // For INSERT...SELECT, execute the input plan to get the data
             let df = ctx
               .execute_logical_plan(input.as_ref().clone())
@@ -1633,7 +1808,7 @@ impl SqlEngine {
                 .map_err(|e| table_error(e, path.to_string()))?;
               let batches = conform_batches(&batches, &schema)?;
               if overwrite {
-                store.put(path.clone(), schema, batches).await?;
+                write_back(store, &path, read_at, schema, batches).await?;
               } else {
                 store.append_batches(&path, batches).await?;
               }
@@ -1673,12 +1848,18 @@ impl SqlEngine {
             Ok((path, record_count))
           }
           WriteOp::Update => {
-            let schema = store
-              .get_schema(&path)
-              .await
-              .map_err(|e| table_error(e, path.to_string()))?;
+            let (read_at, schema) = version_to_rewrite(store, &path, &[target.schema()]).await?;
 
-            let has_filter = Self::dml_filter(input)?.is_some();
+            let filter = Self::dml_filter(input)?;
+            let has_filter = filter.is_some();
+
+            if let Some(record_count) = self
+              .update_in_place(&ctx, store, &path, &schema, input, filter)
+              .await?
+            {
+              info!(path = %path, record_count, "update_applied_by_store");
+              return Ok((path, record_count));
+            }
 
             // With WHERE, rewrite the input so every row passes through once
             // and the predicate is evaluated once per row.
@@ -1712,7 +1893,7 @@ impl SqlEngine {
             }
 
             let modified_batches = conform_batches(&modified_batches, &schema)?;
-            store.put(path.clone(), schema, modified_batches).await?;
+            write_back(store, &path, read_at, schema, modified_batches).await?;
 
             info!(
                 path = %path,
@@ -1723,16 +1904,12 @@ impl SqlEngine {
             Ok((path, record_count))
           }
           WriteOp::Delete => {
-            let info = store
-              .get(&path)
-              .await
-              .map_err(|e| table_error(e, path.to_string()))?;
-            let schema = store
-              .get_schema(&path)
-              .await
-              .map_err(|e| table_error(e, path.to_string()))?;
-            if Self::dml_filter(input)?.is_none() {
+            let Some(filter) = Self::dml_filter(input)? else {
               // DELETE without WHERE: remove all rows
+              let info = store
+                .get(&path)
+                .await
+                .map_err(|e| table_error(e, path.to_string()))?;
               let old_count = affected_total(&info);
               store.truncate(&path).await?;
 
@@ -1743,8 +1920,21 @@ impl SqlEngine {
               );
 
               return Ok((path, old_count));
+            };
+
+            let (read_at, schema) = version_to_rewrite(store, &path, &[target.schema()]).await?;
+            if let Some(predicate) = RowExpressions::new(&ctx, &schema)?.convert(filter)
+              && let Some(record_count) =
+                rows_changed(store.delete_where(&path, &predicate).await, &path)?
+            {
+              info!(path = %path, record_count, "delete_applied_by_store");
+              return Ok((path, record_count));
             }
 
+            let info = store
+              .get(&path)
+              .await
+              .map_err(|e| table_error(e, path.to_string()))?;
             // DELETE with WHERE: keep only non-matching rows. The plan is
             // filtered directly, so no literal is written back into SQL text.
             let sdf = ctx
@@ -1762,7 +1952,7 @@ impl SqlEngine {
             let deleted_count = old_count - new_count;
 
             let surviving_batches = conform_batches(&surviving_batches, &schema)?;
-            store.put(path.clone(), schema, surviving_batches).await?;
+            write_back(store, &path, read_at, schema, surviving_batches).await?;
 
             info!(
                 path = %path,
@@ -1846,6 +2036,17 @@ impl SqlEngine {
           // the input may read it and a failure leaves it in place.
         }
 
+        let planned = if create.or_replace {
+          scanned_schemas(&create.input, &path)?
+        } else {
+          Vec::new()
+        };
+        let read_at = if planned.is_empty() {
+          None
+        } else {
+          version_to_rewrite(store, &path, &planned).await?.0
+        };
+
         // Get schema from the input plan
         let schema = create.input.schema();
         let arrow_schema: SchemaRef = schema.inner().clone();
@@ -1863,7 +2064,7 @@ impl SqlEngine {
 
         // Store the table. Another server may have created it since the check.
         if create.or_replace {
-          store.put(path.clone(), arrow_schema, batches).await?;
+          write_back(store, &path, read_at, arrow_schema, batches).await?;
         } else if !store
           .create_if_absent(path.clone(), arrow_schema, batches)
           .await?
@@ -2198,6 +2399,40 @@ impl SqlEngine {
         "unsupported DELETE or UPDATE input".to_string(),
       )),
     }
+  }
+
+  /// Offer the UPDATE whose input is `input`, filtered on `filter`, to the store, returning the rows
+  /// it changed, or `None` when the engine is to rewrite the table.
+  async fn update_in_place(
+    &self,
+    ctx: &SessionContext,
+    store: &CallerStore,
+    path: &DataPath,
+    schema: &SchemaRef,
+    input: &LogicalPlan,
+    filter: Option<Expr>,
+  ) -> SqlResult<Option<i64>> {
+    let expressions = RowExpressions::new(ctx, schema)?;
+    let row = |expr| expressions.convert(expr);
+    let Some(assignments) = update_assignments(input).and_then(|assignments| {
+      let assignments = assignments.into_iter();
+      assignments
+        .map(|(column, value)| Some((column, row(value)?)))
+        .collect::<Option<Vec<_>>>()
+    }) else {
+      return Ok(None);
+    };
+    let predicate = match filter {
+      None => None,
+      Some(filter) => match row(filter) {
+        Some(predicate) => Some(predicate),
+        None => return Ok(None),
+      },
+    };
+    let changed = store
+      .update_where(path, &assignments, predicate.as_ref())
+      .await;
+    rows_changed(changed, path)
   }
 
   /// The rows a DELETE input of the shape [`Self::dml_filter`] accepts keeps:
@@ -5900,6 +6135,309 @@ mod tests {
       read_nullable_rows(&store).await,
       vec![(Some(1), Some(1)), (Some(2), None), (Some(3), Some(0))]
     );
+  }
+
+  /// A store shared with another server, whose write lands between a statement's read and its own,
+  /// refuses the statement instead of losing that write.
+  #[tokio::test]
+  async fn test_a_write_from_another_server_is_detected_not_lost() {
+    let rows = |rows: &[(i64, i64)]| -> Vec<Vec<Option<i64>>> {
+      rows.iter().map(|(a, b)| vec![Some(*a), Some(*b)]).collect()
+    };
+    let conflicting = [
+      "UPDATE test.t SET v = 0 WHERE id = 1",
+      "UPDATE test.t SET v = 0",
+      "DELETE FROM test.t WHERE id = 1",
+      "MERGE INTO test.t AS t USING test.s AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v",
+      "INSERT INTO test.t (id, v) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+      "ALTER TABLE test.t ADD COLUMN w BIGINT",
+      "INSERT OVERWRITE test.t SELECT id, v + 1 FROM test.t",
+      "CREATE OR REPLACE TABLE test.t AS SELECT id FROM test.t",
+    ];
+    // Neither reads what it replaces, so both replace the other server's write too.
+    let unconditional = [
+      "INSERT OVERWRITE test.t SELECT id, v FROM test.s",
+      "CREATE OR REPLACE TABLE test.t AS SELECT id, v FROM test.s",
+    ];
+    for (sql, conflicts) in conflicting
+      .map(|sql| (sql, true))
+      .into_iter()
+      .chain(unconditional.map(|sql| (sql, false)))
+    {
+      let hooks = Arc::new(HookStore::default());
+      let store: Arc<dyn Store> = hooks.clone();
+      put_int_table(&store, "t", &["id", "v"], rows(&[(1, 10), (2, 20)])).await;
+      put_int_table(&store, "s", &["id", "v"], rows(&[(1, 7)])).await;
+      let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+
+      let gate = hooks.gate("put");
+      let statement = async {
+        let cmd = CommandStatementUpdate {
+          query: sql.to_string(),
+          transaction_id: None,
+        };
+        engine.execute_statement_update(&cmd).await
+      };
+      let other_server = async {
+        gate.entered.notified().await;
+        let path = DataPath::from(vec!["test", "t"]);
+        let schema = hooks.inner.get_schema(&path).await.unwrap();
+        let three: arrow_array::ArrayRef = Arc::new(Int64Array::from(vec![3]));
+        let batch = RecordBatch::try_new(schema, vec![three.clone(), three]).unwrap();
+        hooks
+          .inner
+          .append_batches(&path, vec![batch])
+          .await
+          .unwrap();
+        gate.release.notify_one();
+      };
+      let (result, ()) = tokio::join!(statement, other_server);
+
+      let held = read_int_table(&store, "t").await;
+      if conflicts {
+        assert!(
+          matches!(result, Err(SqlError::Store(crate::Error::Aborted(_)))),
+          "{sql}: {result:?}"
+        );
+        assert_eq!(held, rows(&[(1, 10), (2, 20), (3, 3)]), "{sql}");
+      } else {
+        assert!(result.is_ok(), "{sql}: {result:?}");
+        assert_eq!(held, rows(&[(1, 7)]), "{sql}");
+      }
+      // The table takes the next write as usual.
+      run_update(&engine, "DELETE FROM test.t WHERE id = 3").await;
+    }
+  }
+
+  /// A statement planned before another server added a column refuses to write the table back
+  /// without that column's values.
+  #[tokio::test]
+  async fn test_a_column_added_while_a_statement_is_planned_is_not_lost() {
+    let rows = vec![vec![Some(1), Some(10)], vec![Some(2), Some(20)]];
+    let widened = vec![
+      vec![Some(1), Some(10), Some(7)],
+      vec![Some(2), Some(20), Some(8)],
+    ];
+    for in_place in [false, true] {
+      for sql in [
+        "UPDATE test.t SET v = 0 WHERE id = 1",
+        "UPDATE test.t SET v = 0",
+        "DELETE FROM test.t WHERE id = 1",
+        "INSERT OVERWRITE test.t SELECT id, v + 1 FROM test.t",
+        "CREATE OR REPLACE TABLE test.t AS SELECT * FROM test.t",
+      ] {
+        let hooks = Arc::new(HookStore::default());
+        if in_place {
+          hooks.write_rows_in_place();
+        }
+        let store: Arc<dyn Store> = hooks.clone();
+        put_int_table(&store, "t", &["id", "v"], rows.clone()).await;
+        let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+
+        let gate = hooks.gate("version");
+        let cmd = CommandStatementUpdate {
+          query: sql.to_string(),
+          transaction_id: None,
+        };
+        let other_server = async {
+          gate.entered.notified().await;
+          put_int_table(&store, "t", &["id", "v", "w"], widened.clone()).await;
+          gate.release.notify_one();
+        };
+        let (result, ()) = tokio::join!(engine.execute_statement_update(&cmd), other_server);
+
+        assert!(
+          matches!(result, Err(SqlError::Store(crate::Error::Aborted(_)))),
+          "{sql}: {result:?}"
+        );
+        assert_eq!(read_int_table(&store, "t").await, widened, "{sql}");
+        run_update(&engine, "UPDATE test.t SET v = 0 WHERE id = 1").await;
+        let mut held = read_int_table(&store, "t").await;
+        held.sort();
+        assert_eq!(held, [vec![Some(1), Some(0), Some(7)], widened[1].clone()]);
+      }
+    }
+  }
+
+  /// An async function that adds one, and a function refused to every caller.
+  fn register_row_functions(ctx: &SessionContext) {
+    use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
+    use datafusion::logical_expr::{
+      ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility, create_udf,
+    };
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct AddOneLater(Signature);
+
+    impl ScalarUDFImpl for AddOneLater {
+      fn name(&self) -> &str {
+        "add_one_later"
+      }
+      fn signature(&self) -> &Signature {
+        &self.0
+      }
+      fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Int64)
+      }
+      fn invoke_with_args(
+        &self,
+        _: ScalarFunctionArgs,
+      ) -> datafusion::error::Result<ColumnarValue> {
+        unreachable!("called as if it were not async")
+      }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncScalarUDFImpl for AddOneLater {
+      async fn invoke_async_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+      ) -> datafusion::error::Result<ColumnarValue> {
+        let array = args.args[0].clone().into_array(args.number_rows)?;
+        let ints = array.as_any().downcast_ref::<Int64Array>().unwrap();
+        let more: Int64Array = ints.iter().map(|v| v.map(|x| x + 1)).collect();
+        Ok(ColumnarValue::Array(Arc::new(more)))
+      }
+    }
+
+    let signature = Signature::exact(vec![DataType::Int64], Volatility::Volatile);
+    let add_one = AsyncScalarUDF::new(Arc::new(AddOneLater(signature)));
+    ctx.register_udf(add_one.into_scalar_udf());
+    ctx.register_udf(create_udf(
+      "refused",
+      vec![DataType::Int64],
+      DataType::Int64,
+      Volatility::Volatile,
+      Arc::new(|_: &[ColumnarValue]| {
+        let denied = crate::Error::PermissionDenied("no".to_string());
+        Err(DataFusionError::External(Box::new(denied)))
+      }),
+    ));
+  }
+
+  /// UPDATE and DELETE are the store's to apply when a row alone decides them, and never otherwise.
+  #[tokio::test]
+  async fn test_only_statements_a_row_decides_are_offered_to_the_store() {
+    let offered = [
+      ("UPDATE test.t SET v = 0 WHERE id = 1", 1),
+      ("UPDATE test.t SET v = 0", 2),
+      ("DELETE FROM test.t WHERE id = 1", 1),
+    ];
+    let rewritten = [
+      "UPDATE test.t SET v = add_one_later(id)",
+      "DELETE FROM test.t WHERE add_one_later(id) = 2",
+      "DELETE FROM test.t WHERE id = (SELECT max(id) FROM test.t)",
+      "DELETE FROM test.t WHERE id = ANY (SELECT id FROM test.t)",
+      "UPDATE test.t SET v = 0 WHERE id IN (SELECT id FROM test.t)",
+    ];
+    let statements = offered
+      .map(|(sql, rows)| (sql, Some(rows)))
+      .into_iter()
+      .chain(rewritten.map(|sql| (sql, None)));
+    for (sql, in_place) in statements {
+      let hooks = Arc::new(HookStore::default());
+      hooks.write_rows_in_place();
+      let store: Arc<dyn Store> = hooks.clone();
+      let rows = vec![vec![Some(1), Some(10)], vec![Some(2), Some(20)]];
+      put_int_table(&store, "t", &["id", "v"], rows).await;
+      let mut engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+      engine.set_session_extension(Arc::new(register_row_functions));
+
+      // Only a rewrite puts the table.
+      hooks.fail("put", || crate::Error::Unavailable("put".to_string()));
+      let cmd = CommandStatementUpdate {
+        query: sql.to_string(),
+        transaction_id: None,
+      };
+      let result = engine.execute_statement_update(&cmd).await;
+      match in_place {
+        Some(rows) => assert_eq!(result.unwrap().record_count, rows, "{sql}"),
+        None => assert!(
+          matches!(result, Err(SqlError::Store(crate::Error::Unavailable(_)))),
+          "{sql}: {result:?}"
+        ),
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn test_now_is_one_time_throughout_an_update_the_store_applies() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    put_int_table(&store, "s", &["id"], vec![vec![Some(1)]]).await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+    run_update(
+      &engine,
+      "CREATE TABLE test.c AS SELECT id, now() AS a, now() AS b FROM test.s",
+    )
+    .await;
+    run_update(&engine, "UPDATE test.c SET a = now(), b = now()").await;
+    assert_eq!(
+      run_update(&engine, "DELETE FROM test.c WHERE a = b").await,
+      1
+    );
+  }
+
+  /// UPDATE and DELETE leave the same rows, report the same count and fail the same way whether the
+  /// store applies them, as [`MemoryStore`] does, or the engine rewrites the table.
+  #[tokio::test]
+  async fn test_row_level_writes_match_a_rewrite() {
+    let statements = [
+      "UPDATE test.t SET v = v + 1 WHERE id = 1",
+      "UPDATE test.t SET v = v + 1",
+      "UPDATE test.t SET v = NULL WHERE id IN (1, 3)",
+      "UPDATE test.t SET id = v, v = id WHERE v > 5",
+      "UPDATE test.t AS x SET v = x.id * 2 WHERE x.v IS NULL",
+      "UPDATE test.t SET v = 100 / id WHERE id <> 0",
+      "UPDATE test.t SET v = '42' WHERE id = 2",
+      "UPDATE test.t SET v = 2.0 WHERE id = 2",
+      "UPDATE test.t SET v = 1.5 WHERE id = 2",
+      "UPDATE test.t SET v = 100 / id",
+      "UPDATE test.t SET v = CASE WHEN now() IS NULL THEN 1 ELSE 2 END WHERE id = 1",
+      "UPDATE test.t SET v = 1 WHERE NULL",
+      "UPDATE test.t SET v = 1 WHERE id = 99",
+      "UPDATE test.t SET v = 1 WHERE id = (SELECT max(id) FROM test.t)",
+      "DELETE FROM test.t WHERE v > 10",
+      "DELETE FROM test.t WHERE v IS NULL OR id = 0",
+      "DELETE FROM test.t WHERE NOT (v > 10)",
+      "DELETE FROM test.t WHERE id < 100",
+      "DELETE FROM test.t WHERE id = 99",
+      "DELETE FROM test.t WHERE 1 / id > 0",
+      "DELETE FROM test.t WHERE id IN (SELECT id FROM test.t WHERE v > 10)",
+      "DELETE FROM test.t WHERE id = ANY (SELECT id FROM test.t WHERE v > 10)",
+      "UPDATE test.t SET v = add_one_later(id) WHERE id > 1",
+      "UPDATE test.t SET v = refused(id)",
+      "DELETE FROM test.t WHERE refused(id) = 1",
+    ];
+    for sql in statements {
+      let mut outcomes = Vec::new();
+      let stores: [Arc<dyn Store>; 2] =
+        [Arc::new(MemoryStore::new()), Arc::new(HookStore::default())];
+      for store in stores {
+        let rows = [
+          (Some(0), Some(5)),
+          (Some(1), Some(10)),
+          (Some(2), None),
+          (Some(3), Some(30)),
+          (None, Some(40)),
+        ];
+        let rows = rows.map(|(id, v)| vec![id, v]).to_vec();
+        put_int_table(&store, "t", &["id", "v"], rows).await;
+        let mut engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
+        engine.set_session_extension(Arc::new(register_row_functions));
+        let cmd = CommandStatementUpdate {
+          query: sql.to_string(),
+          transaction_id: None,
+        };
+        let result = engine.execute_statement_update(&cmd).await;
+        let result = result
+          .map(|updated| updated.record_count)
+          .map_err(|e| tonic::Status::from(e).code());
+        let mut held = read_int_table(&store, "t").await;
+        held.sort();
+        outcomes.push((result, held));
+      }
+      assert_eq!(outcomes[0], outcomes[1], "{sql}");
+    }
   }
 
   #[tokio::test]
