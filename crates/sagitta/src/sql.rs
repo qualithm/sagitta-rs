@@ -5433,7 +5433,8 @@ mod tests {
 
   #[tokio::test]
   async fn test_execute_update_with_where() {
-    let engine = create_test_engine().await;
+    let store = create_test_store().await;
+    let engine = SqlEngine::new(store.clone(), DEFAULT_CATALOG, DEFAULT_SCHEMA).await;
 
     let cmd = CommandStatementUpdate {
       query: "UPDATE test.table SET value = 100 WHERE id = 1".to_string(),
@@ -5441,8 +5442,15 @@ mod tests {
     };
 
     let result = engine.execute_statement_update(&cmd).await.unwrap();
-    // Partial update - simulated as half of 3 rows = 1
     assert_eq!(result.record_count, 1);
+    assert_eq!(
+      read_int_table(&store, "table").await,
+      [
+        [Some(1), Some(100)],
+        [Some(2), Some(20)],
+        [Some(3), Some(30)]
+      ]
+    );
   }
 
   #[tokio::test]

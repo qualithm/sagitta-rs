@@ -8144,38 +8144,47 @@ mod tests {
 
   // ===== Handshake Tests =====
 
-  #[tokio::test]
-  async fn test_handshake_valid_credentials_via_do_action_healthcheck() {
-    // Handshake requires tonic Streaming which can't be constructed in unit tests.
-    // Instead verify the underlying auth plumbing used by handshake works correctly.
-    use crate::MemoryStore;
-
-    let store = Arc::new(MemoryStore::new());
-    let users = TestUsers::new();
-    let user_store = Arc::new(users.store);
-
-    // Authenticate like handshake does internally
-    let user = user_store.authenticate("admin", &users.admin_password);
-    assert!(user.is_some());
-    let user = user.unwrap();
-
-    let token = user_store.create_token(&user);
-    assert!(!token.as_str().is_empty());
-
-    // Token should be valid
-    let looked_up = user_store.user_for_token(&token);
-    assert!(looked_up.is_some());
-
-    let _ = store;
+  /// Call `handshake` over a loopback connection with a Basic header for `credentials`.
+  async fn handshake(
+    service: SagittaService,
+    credentials: &str,
+  ) -> Result<Response<Streaming<HandshakeResponse>>, Status> {
+    let messages = futures::stream::iter([HandshakeRequest {
+      protocol_version: 7,
+      payload: bytes::Bytes::new(),
+    }]);
+    let mut request = Request::new(messages);
+    *request.metadata_mut() = auth_metadata(Some(&basic_header(credentials)));
+    loopback_client(service).await.handshake(request).await
   }
 
-  #[test]
-  fn test_handshake_invalid_credentials_authentication_fails() {
-    let users = TestUsers::new();
-    let result = users
-      .store
-      .authenticate("admin", &format!("{}x", users.admin_password));
-    assert!(result.is_none());
+  #[tokio::test]
+  async fn test_handshake_returns_a_token_the_service_accepts() {
+    let (service, password) = handshake_service().await;
+    let users = service.user_store.clone();
+    let response = handshake(service, &format!("admin:{password}"))
+      .await
+      .unwrap();
+    let header = response.metadata().get("authorization").unwrap().clone();
+
+    let messages: Vec<HandshakeResponse> = response.into_inner().try_collect().await.unwrap();
+    let [message] = messages.as_slice() else {
+      panic!("{} handshake responses", messages.len());
+    };
+    assert_eq!(message.protocol_version, 7);
+    let token = std::str::from_utf8(&message.payload).unwrap();
+    assert_eq!(header, format!("Bearer {token}"));
+    let user = users.user_for_token(&crate::AuthToken::new(token)).unwrap();
+    assert_eq!(user.username, "admin");
+  }
+
+  #[tokio::test]
+  async fn test_handshake_refuses_a_wrong_password() {
+    let (service, password) = handshake_service().await;
+    let err = handshake(service, &format!("admin:{password}x"))
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
   }
 
   fn auth_metadata(value: Option<&str>) -> tonic::metadata::MetadataMap {

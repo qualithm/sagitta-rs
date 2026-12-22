@@ -3357,8 +3357,13 @@ mod tests {
         );
       }
       let requests = observed.of(crate::FLIGHT_RPC_REQUESTS_TOTAL);
-      let counted = requests.iter().filter(|(l, _)| l["method"] == method);
-      assert_eq!(counted.count(), 1, "{method}");
+      let counted: Vec<_> = requests
+        .iter()
+        .filter(|(l, _)| l["method"] == method)
+        .map(|(_, value)| *value)
+        .collect();
+      let once = metrics_util::debugging::DebugValue::Counter(1);
+      assert_eq!(counted, [&once], "{method}");
     }
     assert_eq!(observed.events("rpc_refused").len(), methods.len());
   }
