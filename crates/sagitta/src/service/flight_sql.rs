@@ -2898,4 +2898,89 @@ mod tests {
         .unwrap();
     }
   }
+
+  /// A binding's rows are counted before any is read out.
+  #[tokio::test]
+  async fn test_binding_refuses_many_rows_before_reading_them() {
+    use crate::MemoryStore;
+    use arrow_flight::sql::{CommandPreparedStatementUpdate, ProstMessageExt};
+
+    let service = Arc::new(
+      SagittaService::builder(Arc::new(MemoryStore::with_test_fixtures()))
+        .build()
+        .await,
+    );
+    let prepare = |query: &str| ActionCreatePreparedStatementRequest {
+      query: query.to_string(),
+      transaction_id: None,
+    };
+    let reader = InterceptContext {
+      read_only: true,
+      ..InterceptContext::default()
+    };
+    let bind = |handle: bytes::Bytes, rows: usize| {
+      let command = CommandPreparedStatementQuery {
+        prepared_statement_handle: handle,
+      };
+      let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+      let messages = batch_messages(descriptor, &null_rows(rows));
+      let (service, reader) = (service.clone(), reader.clone());
+      async move {
+        service
+          .do_put_inner(futures::stream::iter(messages), &reader)
+          .await
+      }
+    };
+
+    let query = service
+      .sql_engine
+      .create_prepared_statement_with_context(&prepare("SELECT ?"), &reader)
+      .await
+      .unwrap();
+    bind(query.handle.clone(), 1).await.expect("one row");
+    let err = bind(query.handle.clone(), 10_000_000).await.unwrap_err();
+    assert!(
+      err
+        .message()
+        .contains("a prepared query takes one parameter row, got 10000000"),
+      "{err}"
+    );
+    let err = bind(query.handle, 1 << 50).await.unwrap_err();
+    assert!(
+      err.message().contains("failed to decode parameter data"),
+      "{err}"
+    );
+
+    // An update takes many rows, up to a limit on what they take in memory.
+    let update = service
+      .sql_engine
+      .create_prepared_statement_with_context(
+        &prepare("DELETE FROM test.integers WHERE id = ?"),
+        &reader,
+      )
+      .await
+      .unwrap();
+    bind(update.handle.clone(), 1_000)
+      .await
+      .expect("a thousand rows");
+    let err = bind(update.handle.clone(), 10_000_000).await.unwrap_err();
+    assert!(
+      err.message().contains("the parameter rows take over"),
+      "{err}"
+    );
+    let command = CommandPreparedStatementUpdate {
+      prepared_statement_handle: update.handle,
+    };
+    let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+    let messages = batch_messages(descriptor, &null_rows(10_000_000));
+    let writer = InterceptContext::default();
+    let err = service
+      .do_put_inner(futures::stream::iter(messages), &writer)
+      .await
+      .unwrap_err();
+    assert!(
+      err.message().contains("the parameter rows take over"),
+      "{err}"
+    );
+  }
 }

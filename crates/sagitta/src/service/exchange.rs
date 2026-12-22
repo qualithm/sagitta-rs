@@ -1058,4 +1058,26 @@ mod tests {
     assert_eq!(row_count(&inner, &billing()).await, Some(2));
     assert_eq!(seen.lock().unwrap().as_slice(), &[Some("bob".to_string())]);
   }
+
+  #[tokio::test]
+  async fn test_do_exchange_refuses_rows_that_expand_past_the_limits() {
+    let store = Arc::new(crate::MemoryStore::new());
+    let service = SagittaService::builder(store).build().await;
+    for path in [vec!["exchange", "echo"], vec!["exchange", "store", "nulls"]] {
+      let descriptor = FlightDescriptor::new_path(path.iter().map(|s| (*s).to_string()).collect());
+      let messages = batch_messages(descriptor, &null_rows(1 << 50));
+      let err = service
+        .do_exchange_inner(
+          futures::stream::iter(messages),
+          &InterceptContext::default(),
+        )
+        .await
+        .expect_err("too many rows");
+      assert_eq!(err.code(), tonic::Code::InvalidArgument, "{path:?}: {err}");
+      assert!(
+        err.message().contains("once every row has its own value"),
+        "{err}"
+      );
+    }
+  }
 }

@@ -214,13 +214,15 @@ pub struct ServerConfig {
   #[serde(default = "default_canonical_types")]
   pub canonical_types: bool,
 
-  /// The most one compressed Arrow IPC message may declare it decompresses to, in bytes. Raise it
+  /// The most one compressed Arrow IPC message may declare it decompresses to, and the most the
+  /// rows of any batch a client sends may take once each holds its own value, in bytes. Raise it
   /// with a larger gRPC message limit.
   #[serde(default = "default_max_decompressed_message_bytes")]
   pub max_decompressed_message_bytes: u64,
 
-  /// The most one DoPut, DoExchange or parameter stream's messages may decode to in all, in bytes
-  /// (0 for no limit).
+  /// The most one DoPut, DoExchange or parameter stream's messages may decode to in all, and their
+  /// rows take once each holds its own value, in bytes. 0 sets no fixed limit: a stream may then
+  /// take up to [`ServerConfig::max_decompressed_message_bytes`] and 64 times the bytes sent.
   #[serde(default)]
   pub max_decoded_stream_bytes: u64,
 
