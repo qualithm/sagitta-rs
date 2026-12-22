@@ -174,7 +174,7 @@ impl SagittaService {
         let decoded = self
           .decode_flight_stream(first, stream, "flight data", Some(&data_path))
           .await?;
-        self.check_stored(&data_path, &decoded).await?;
+        let limits = self.check_stored(&data_path, &decoded).await?;
         let Decoded {
           schema, batches, ..
         } = decoded;
@@ -193,9 +193,8 @@ impl SagittaService {
           &store,
           ctx,
           &data_path,
-          schema,
-          batches,
-          bytes::Bytes::new(),
+          (schema, batches, bytes::Bytes::new()),
+          limits,
         )
         .await?;
 

@@ -20,8 +20,12 @@ targets = ["x86_64-unknown-linux-gnu"]
 [[bin]]
 name = "sagitta"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [features]
+default = ["cli"]
+# What the `sagitta` binary needs beyond the library, and the check of `logging.level`.
+cli = ["dep:clap", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
 # Exposes the insecure test-user constructors, whose passwords are public.
 test-fixtures = []
 # `sagitta::testing`, which runs the `Store` contract against a store of your own.
@@ -63,7 +67,7 @@ argon2 = "0.5.3"
 # Configuration
 toml = "0.8.23"
 serde = { version = "1.0.228", features = ["derive"] }
-clap = { version = "4.5.59", features = ["derive"] }
+clap = { version = "4.5.59", features = ["derive"], optional = true }
 
 # Error handling
 thiserror.workspace = true
@@ -93,15 +97,16 @@ socket2 = { version = "0.6.5", features = ["all"] }
 
 # Logging
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Certificate generation for tests
 rcgen = "0.14.7"
 tempfile = "3.27.0"
 criterion = { workspace = true }
-# A paused clock for timer tests
-tokio = { workspace = true, features = ["test-util"] }
+# `test-util` for a paused clock in timer tests
+tokio = { workspace = true, features = ["full", "test-util"] }
+tracing-subscriber.workspace = true
 metrics-util = { version = "0.19.1", features = ["debugging"] }
 
 # Its tests run with the crate's.

@@ -16,10 +16,10 @@ use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info, warn};
 
-use crate::error::{ERROR_DOMAIN, ErrorReason};
+use crate::error::{ERROR_DOMAIN, Error, ErrorReason};
 use crate::expanded::Measured;
 use crate::interceptor::InterceptContext;
-use crate::ipc_guard::OverLimit;
+use crate::ipc_guard::{IpcLimits, OverLimit};
 use crate::metadata::MetadataQuery;
 use crate::service::auth::require_write;
 use crate::service::{BoxedFlightStream, SagittaService, stream_read_status, to_completion};
@@ -43,7 +43,59 @@ pub(super) struct Decoded {
   received: u64,
 }
 
-/// The status for a client's data that `error` refuses while `context`. Data over a limit is told
+/// The decode limits a client's batches are stored under, and what counts toward them.
+pub(super) struct StoreLimits {
+  limits: IpcLimits,
+  expanded: u64,
+  received: u64,
+  /// The schema the batches were last counted against.
+  counted: Option<arrow_schema::SchemaRef>,
+}
+
+impl StoreLimits {
+  /// Refuse `batches` when storing them at `path`, in a dataset of `table`'s columns, would take them
+  /// over the limits.
+  fn check(
+    &self,
+    path: &DataPath,
+    batches: &[arrow_array::RecordBatch],
+    table: &arrow_schema::Schema,
+  ) -> Result<(), Error> {
+    self
+      .limits
+      .check_stored(batches, table, self.expanded, self.received)
+      .map_err(|e| {
+        let rows = batches.iter().map(|batch| batch.num_rows()).sum();
+        let context = "failed to store flight data";
+        refused(context, e, Some(path), self.received, rows)
+      })
+  }
+}
+
+tokio::task_local! {
+  /// The limits of the client's write this task runs.
+  static STORE_LIMITS: StoreLimits;
+}
+
+/// Refuse the `batches` a client's write is about to append to the dataset at `path` when storing them
+/// in `table`'s columns takes them over the decode limits. Outside a client's write this allows them.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidRequest`] naming the limit passed.
+pub(crate) fn check_append(
+  path: &DataPath,
+  batches: &[arrow_array::RecordBatch],
+  table: &arrow_schema::SchemaRef,
+) -> Result<(), Error> {
+  let check = |limits: &StoreLimits| match &limits.counted {
+    Some(counted) if counted == table => Ok(()),
+    _ => limits.check(path, batches, table),
+  };
+  STORE_LIMITS.try_with(check).unwrap_or(Ok(()))
+}
+
+/// The error for a client's data that `error` refuses while `context`. Data over a limit is told
 /// apart by its reason, and logged: a client may send it again for ever.
 fn refused(
   context: &str,
@@ -51,7 +103,7 @@ fn refused(
   path: Option<&DataPath>,
   sent_bytes: u64,
   rows: usize,
-) -> Status {
+) -> Error {
   let error = match error {
     FlightError::ExternalError(error) => match error.downcast::<OverLimit>() {
       Ok(over) => {
@@ -67,16 +119,15 @@ fn refused(
           rows,
           "client data over a decode limit refused"
         );
-        let status = Status::invalid_argument(format!("{context}: {over}"));
-        return ErrorReason::new(over.limit.reason(), ERROR_DOMAIN)
-          .with_metadata("limit_bytes", limit_bytes.to_string())
-          .attach(&status);
+        let reason = ErrorReason::new(over.limit.reason(), ERROR_DOMAIN)
+          .with_metadata("limit_bytes", limit_bytes.to_string());
+        return Error::InvalidRequest(format!("{context}: {over}")).with_reason(reason);
       }
       Err(error) => FlightError::ExternalError(error),
     },
     error => error,
   };
-  Status::invalid_argument(format!("{context}: {error}"))
+  Error::InvalidRequest(format!("{context}: {error}"))
 }
 
 impl SagittaService {
@@ -144,7 +195,7 @@ impl SagittaService {
       })?
       .map_err(|e| match e {
         FlightError::Tonic(status) => stream_read_status(&context, &status),
-        other => refused(&context, other, path, sent.load(Ordering::Relaxed), rows),
+        other => refused(&context, other, path, sent.load(Ordering::Relaxed), rows).into(),
       })?
     {
       // Before the batch is cast, copied or handed to the store.
@@ -169,8 +220,8 @@ impl SagittaService {
     })
   }
 
-  /// Refuse `decoded` when storing it in the dataset at `path` would take it over the decode limits.
-  /// Call this before the store has the batches.
+  /// Refuse `decoded` when storing it in the dataset at `path` would take it over the decode limits,
+  /// and return those limits for [`ingest_to_completion`]. Call this before the store has the batches.
   ///
   /// This reads the schema from the service's own store: a caller's may refuse it to one who can only
   /// write.
@@ -179,21 +230,23 @@ impl SagittaService {
     &self,
     path: &DataPath,
     decoded: &Decoded,
-  ) -> Result<(), Status> {
-    let table = match self.store.get_schema(path).await {
-      Ok(table) => table,
-      // A dataset the write creates has the stream's own columns.
-      Err(e) if matches!(e.kind(), crate::Error::NotFound(_)) => return Ok(()),
-      Err(e) => return Err(e.into()),
+  ) -> Result<StoreLimits, Status> {
+    let mut limits = StoreLimits {
+      limits: self.ipc_limits,
+      expanded: decoded.expanded,
+      received: decoded.received,
+      counted: None,
     };
-    self
-      .ipc_limits
-      .check_stored(&decoded.batches, &table, decoded.expanded, decoded.received)
-      .map_err(|e| {
-        let rows = decoded.batches.iter().map(|batch| batch.num_rows()).sum();
-        let context = "failed to store flight data";
-        refused(context, e, Some(path), decoded.received, rows)
-      })
+    match self.store.get_schema(path).await {
+      Ok(table) => {
+        limits.check(path, &decoded.batches, &table)?;
+        limits.counted = Some(table);
+      }
+      // A dataset the write creates has the stream's own columns.
+      Err(e) if matches!(e.kind(), Error::NotFound(_)) => {}
+      Err(e) => return Err(e.into()),
+    }
+    Ok(limits)
   }
 
   /// Inner implementation of do_put that works with any stream.
@@ -255,7 +308,7 @@ impl SagittaService {
     let decoded = self
       .decode_flight_stream(first, stream, "flight data", Some(&path))
       .await?;
-    self.check_stored(&path, &decoded).await?;
+    let limits = self.check_stored(&path, &decoded).await?;
     let Decoded {
       schema, batches, ..
     } = decoded;
@@ -278,8 +331,8 @@ impl SagittaService {
 
     // Ingest the batches, forwarding opaque request metadata and returning the
     // store's opaque response metadata to the client.
-    let response_metadata =
-      ingest_to_completion(&self.store, ctx, &path, schema, batches, request_metadata).await?;
+    let data = (schema, batches, request_metadata);
+    let response_metadata = ingest_to_completion(&self.store, ctx, &path, data, limits).await?;
 
     info!(
         path = %path,
@@ -362,21 +415,25 @@ impl SagittaService {
   }
 }
 
-/// [`Store::ingest_with_context`](crate::Store::ingest_with_context), [`to_completion`].
+/// [`Store::ingest_with_context`](crate::Store::ingest_with_context) of a schema, its batches and the
+/// request's metadata under `limits`, [`to_completion`].
 #[allow(clippy::result_large_err)]
 pub(super) async fn ingest_to_completion(
   store: &Arc<dyn Store>,
   ctx: &InterceptContext,
   path: &DataPath,
-  schema: arrow_schema::SchemaRef,
-  batches: Vec<arrow_array::RecordBatch>,
-  metadata: bytes::Bytes,
+  (schema, batches, metadata): (
+    arrow_schema::SchemaRef,
+    Vec<arrow_array::RecordBatch>,
+    bytes::Bytes,
+  ),
+  limits: StoreLimits,
 ) -> Result<bytes::Bytes, Status> {
   let (store, ctx, path) = (store.clone(), ctx.clone(), path.clone());
-  to_completion(async move {
+  to_completion(STORE_LIMITS.scope(limits, async move {
     let ingest = store.ingest_with_context(&ctx, &path, schema, batches, metadata);
     ingest.await.map_err(Status::from)
-  })
+  }))
   .await
 }
 

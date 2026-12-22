@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use serde::Deserialize;
-use tracing_subscriber::EnvFilter;
 
 use crate::ipc_guard::{DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES, IpcLimits};
 use crate::sql::{
@@ -685,7 +684,7 @@ impl Config {
   /// # Errors
   ///
   /// Returns an error if `listen_addr` is not a socket address, `logging.format` is neither
-  /// `json` nor `pretty`, `logging.level` is not a valid filter,
+  /// `json` nor `pretty`, `logging.level` is not a valid filter (checked with the `cli` feature),
   /// `server.max_decoding_message_size_bytes` is 0,
   /// `server.http2_keepalive_timeout_secs` is 0 while `server.http2_keepalive_interval_secs` is
   /// not, `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0, or a `[[users]]`
@@ -704,7 +703,8 @@ impl Config {
         self.logging.format
       );
     }
-    if let Err(e) = EnvFilter::builder().parse(&self.logging.level) {
+    #[cfg(feature = "cli")]
+    if let Err(e) = tracing_subscriber::EnvFilter::builder().parse(&self.logging.level) {
       anyhow::bail!(
         "logging.level `{}` is not a valid filter: {e}",
         self.logging.level
@@ -1147,6 +1147,7 @@ handle_idle_timeout_ms = 1500
     let cases = [
       ("listen_addr = \"localhost\"\n", "listen_addr"),
       ("[logging]\nformat = \"text\"\n", "logging.format"),
+      #[cfg(feature = "cli")]
       ("[logging]\nlevel = \"sagitta=loud\"\n", "logging.level"),
     ];
     for (toml, setting) in cases {
