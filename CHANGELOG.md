@@ -33,14 +33,20 @@ has a Migration section. Every release is on
   `compression` are no longer among them.
 - A TLS connection closed before it sends a byte, as a TCP health check does, is logged at `DEBUG` as
   `tls_connection_unused`, no longer at `WARN` as a failed handshake.
-
 - `sagitta starting` is logged once the listener is bound, with the address it is bound to rather
   than the one configured, so a server started on port 0 says which port it got.
 
 ### Migration
 
 - A crate that relied on sagitta to turn on a `tokio` or `datafusion` feature must ask for it on its
-  own dependency: `parquet` to read Parquet files with `datafusion`, for example.
+  own dependency: `parquet` to read Parquet files with `datafusion`, or `rt-multi-thread` for
+  `#[tokio::main]`, for example.
+- With `default-features = false` there is no `sagitta` binary, and `Config::validate` accepts any
+  `logging.level`: check it where you set up logging.
+- A store that overrides `Store::ingest` applies its own limits to any columns it adds to a client's
+  batches.
+- An alert or a log search that counts failed TLS handshakes no longer sees connections closed before
+  their first byte.
 
 ## 0.31.2
 

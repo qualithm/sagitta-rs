@@ -729,6 +729,9 @@ pub trait Store: Send + Sync {
   /// even without the lock. Backends that need request or response
   /// metadata override this method, and should conform the same way.
   ///
+  /// A store that overrides `Store::ingest` applies its own limits to any columns it adds to a
+  /// client's batches.
+  ///
   /// # Errors
   ///
   /// Returns [`Error::InvalidRequest`] for batches that cannot be conformed to the dataset
