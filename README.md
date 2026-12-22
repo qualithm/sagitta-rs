@@ -141,8 +141,8 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `max_connections`                       | `0`             | Max concurrent connections (0 = unlimited); under TLS, counted from accept         |
 | `[server]`   | `max_connection_age_secs`               | `300`           | Seconds before GOAWAY makes a client reconnect (0 to disable)                      |
 | `[server]`   | `canonical_types`                       | `true`          | Send view columns as plain types, for clients without view support                 |
-| `[server]`   | `max_decompressed_message_bytes`        | `268435456`     | Most one compressed Arrow IPC message may decompress to                            |
-| `[server]`   | `max_decoded_stream_bytes`              | `0`             | Most one DoPut, DoExchange or parameter stream may decode to (0 = unlimited)       |
+| `[server]`   | `max_decompressed_message_bytes`        | `268435456`     | Most one Arrow IPC message may decompress or expand to                             |
+| `[server]`   | `max_decoded_stream_bytes`              | `0`             | Most a DoPut, DoExchange or parameter stream may expand to (0 = above + 64x sent)  |
 | `[server]`   | `max_concurrent_authentications`        | CPU count       | Most handshakes checking passwords at once; the rest wait                          |
 | `[server]`   | `max_authentication_wait_ms`            | `10000`         | Longest a handshake waits for that, then `RESOURCE_EXHAUSTED` (0 = no limit)       |
 | `[server]`   | `max_concurrent_streams`                | `200`           | Most HTTP/2 streams per connection; the client holds further calls (0 = 1)         |
@@ -316,7 +316,7 @@ status details (a `google.rpc.ErrorInfo`). sagitta's own reasons have the domain
 | `UNIMPLEMENTED`                         | `UNSUPPORTED_COMMAND`, `TRANSACTIONS_UNSUPPORTED`                                             |
 | `FAILED_PRECONDITION`                   | `SCHEMA_CHANGED`                                                                              |
 | `RESOURCE_EXHAUSTED`, so wait and retry | `TOO_MANY_REQUESTS`, `TOO_MANY_STATEMENTS`, `TOO_MANY_PREPARED_STATEMENTS`, `TOO_MANY_HANDSHAKES` |
-| `RESOURCE_EXHAUSTED`, so ask for less   | `QUERY_MEMORY_LIMIT`, `STATEMENT_TOO_LARGE`, `MESSAGE_TOO_LARGE`                              |
+| `RESOURCE_EXHAUSTED`, so ask for less   | `QUERY_MEMORY_LIMIT`, `STATEMENT_TOO_LARGE`, `MESSAGE_TOO_LARGE`, `PARAMETERS_TOO_LARGE`      |
 | `DEADLINE_EXCEEDED`                     | `QUERY_TIMEOUT`                                                                               |
 
 A store or interceptor sends its own with `Error::with_reason`, which takes a reason, a domain and,
