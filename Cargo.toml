@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/sagitta"]
 
 [workspace.package]
-version = "0.31.2"
+version = "0.32.0"
 edition = "2024"
 description = "Rust framework for building analytical data services on Arrow Flight and DataFusion."
 license = "Apache-2.0"
@@ -15,10 +15,28 @@ rust-version = "1.98"
 # A version here is the oldest the crate is checked to build with: CI resolves to
 # each one weekly. Raise it when the code needs a newer one.
 [workspace.dependencies]
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = [
+    "macros",
+    "net",
+    "rt",
+    "signal",
+    "sync",
+    "time",
+] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 thiserror = "2.0.18"
 anyhow = "1.0.103"
 criterion = { version = "0.5.1", features = ["html_reports", "async_tokio"] }
-datafusion = "56.0.0"
+# Its default features without the file formats (`parquet`, `compression`), which sagitta reads none of.
+datafusion = { version = "56.0.0", default-features = false, features = [
+    "crypto_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "nested_expressions",
+    "recursive_protection",
+    "regex_expressions",
+    "sql",
+    "string_expressions",
+    "unicode_expressions",
+] }

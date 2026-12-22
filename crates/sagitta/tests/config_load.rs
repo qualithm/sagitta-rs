@@ -1,4 +1,5 @@
 //! The binary refuses a config it cannot load before it binds.
+#![cfg(feature = "cli")]
 
 use std::process::{Command, Output};
 

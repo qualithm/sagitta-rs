@@ -12,12 +12,14 @@ pub use actions::CustomAction;
 pub(crate) use actions::add_action;
 pub use auth::{DEFAULT_MAX_AUTHENTICATION_WAIT_MS, default_max_concurrent_authentications};
 pub use exchange::{ExchangeHandler, ExchangeInput, ExchangeOutput};
+pub(crate) use flight::check_append;
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_flight::encode::FlightDataEncoderBuilder;
+use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfoData};
 use arrow_ipc::writer::IpcWriteOptions;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::Stream;
@@ -30,7 +32,7 @@ use crate::config::IpcCompression;
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
-use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine};
+use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, edited_sql_info};
 use crate::session::Sessions;
 use crate::sql::{HandleLimits, SqlEngine};
 use crate::{InMemoryUserStore, UserStore};
@@ -92,6 +94,8 @@ pub struct SagittaServiceBuilder {
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
   interception_limits: crate::InterceptionLimits,
   ticket_key: Option<crate::TicketKey>,
+  sql_info: Option<SqlInfoData>,
+  xdbc_type_info: Option<XdbcTypeInfoData>,
 }
 
 impl SagittaServiceBuilder {
@@ -109,6 +113,8 @@ impl SagittaServiceBuilder {
       exchange_handlers: Vec::new(),
       interception_limits: crate::InterceptionLimits::default(),
       ticket_key: None,
+      sql_info: None,
+      xdbc_type_info: None,
     }
   }
 
@@ -200,6 +206,43 @@ impl SagittaServiceBuilder {
     self
   }
 
+  /// Change what `GetSqlInfo` reports. `edit` starts from sagitta's own answers, and each value it
+  /// appends replaces the one for that code: append
+  /// [`FlightSqlServerName`](arrow_flight::sql::SqlInfo::FlightSqlServerName) and
+  /// [`FlightSqlServerVersion`](arrow_flight::sql::SqlInfo::FlightSqlServerVersion) to name your own
+  /// server.
+  ///
+  /// This changes only what clients are told, never what the server allows. Calling it again starts over
+  /// from sagitta's answers, so make every change in one call.
+  ///
+  /// # Panics
+  ///
+  /// Panics when the values can't be put in one Arrow batch.
+  #[must_use]
+  pub fn sql_info(mut self, edit: impl FnOnce(&mut SqlInfoDataBuilder)) -> Self {
+    self.sql_info = Some(edited_sql_info(edit));
+    self
+  }
+
+  /// Report `types` from `GetXdbcTypeInfo` instead of every type sagitta's own SQL has, for a store
+  /// that takes fewer.
+  #[must_use]
+  pub fn xdbc_type_info(mut self, types: XdbcTypeInfoData) -> Self {
+    self.xdbc_type_info = Some(types);
+    self
+  }
+
+  /// The answers [`Sagitta`](crate::Sagitta) was given for both, where it was.
+  pub(crate) fn info(
+    mut self,
+    sql_info: Option<SqlInfoData>,
+    xdbc_type_info: Option<XdbcTypeInfoData>,
+  ) -> Self {
+    self.sql_info = sql_info;
+    self.xdbc_type_info = xdbc_type_info;
+    self
+  }
+
   /// Build the service.
   pub async fn build(self) -> SagittaService {
     let store = self.store;
@@ -218,7 +261,8 @@ impl SagittaServiceBuilder {
     }
     SagittaService {
       metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema)
-        .with_views(sql_engine.catalog()),
+        .with_views(sql_engine.catalog())
+        .with_info(self.sql_info, self.xdbc_type_info),
       sql_engine: Arc::new(sql_engine),
       sessions: Sessions::default(),
       store,
@@ -443,8 +487,46 @@ impl SagittaService {
   }
 }
 
+tokio::task_local! {
+  /// Closed once the call whose write this task runs has been dropped.
+  static CLIENT: tokio::sync::watch::Receiver<()>;
+}
+
+/// Completes once the client of the update this task runs has gone: it cancelled the call, timed out
+/// or disconnected.
+///
+/// The server finishes an update it has started even when nobody waits for its answer. An interceptor
+/// that would rather stop, before it commits a slow statement for example, can wait for this beside
+/// its own work in any of the hooks that intercept an update, prepared or not. While the client waits,
+/// and in a task that runs no client's update, a task the interceptor spawned included, it never
+/// completes.
+///
+/// ```
+/// # async fn find_rows() -> u64 { 0 }
+/// # async fn commit(rows: u64) {}
+/// use sagitta::{Error, SqlResult};
+///
+/// async fn delete() -> SqlResult<Option<i64>> {
+///   let rows = tokio::select! {
+///     rows = find_rows() => rows,
+///     () = sagitta::client_gone() => {
+///       return Err(Error::Cancelled("the client has gone".to_string()).into());
+///     }
+///   };
+///   commit(rows).await;
+///   Ok(Some(rows as i64))
+/// }
+/// ```
+pub async fn client_gone() {
+  match CLIENT.try_with(Clone::clone) {
+    // Nothing is ever sent, so this returns only when the call drops its half.
+    Ok(mut client) => while client.changed().await.is_ok() {},
+    Err(_) => std::future::pending().await,
+  }
+}
+
 /// Run `write` in a task of its own, so a client that cancels, times out or disconnects stops only
-/// its answer, never a write between two steps.
+/// its answer, never a write between two steps. The write can learn of it from [`client_gone`].
 ///
 /// # Errors
 ///
@@ -453,6 +535,8 @@ impl SagittaService {
 async fn to_completion<T: Send + 'static>(
   write: impl Future<Output = Result<T, Status>> + Send + 'static,
 ) -> Result<T, Status> {
+  let (_waiting, client) = tokio::sync::watch::channel(());
+  let write = CLIENT.scope(client, write);
   let written = tokio::spawn(crate::observed::carry_request(write)).await;
   written.unwrap_or_else(|e| {
     Err(crate::error::internal_status(format!(
@@ -476,6 +560,13 @@ fn stream_read_status(context: &str, error: &Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+  /// Outside a client's update there is no client to lose.
+  #[tokio::test(start_paused = true)]
+  async fn client_gone_never_completes_outside_an_update() {
+    let gone = tokio::time::timeout(std::time::Duration::from_secs(60), super::client_gone());
+    assert!(gone.await.is_err());
+  }
+
   use crate::service::testing::*;
 
   #[tokio::test]

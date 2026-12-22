@@ -1,5 +1,5 @@
-# Builds sagitta with its `testing` feature, as an embedder that checks a store does. ci.yaml builds
-# default features only, so without this nothing compiles the feature outside the unit tests.
+# Builds sagitta with the features ci.yaml leaves out: with `testing`, as an embedder that checks a
+# store does, and with none, as an embedder that does not want the binary's dependencies does.
 # Not a required check. The merge queue has no paths filter and would not wait for it, so it runs on
 # the pull request alone.
 name: Testing Feature
@@ -51,3 +51,29 @@ jobs:
       - run: cargo doc -p sagitta --no-deps --features testing --locked
         env:
           RUSTDOCFLAGS: "-Dwarnings"
+
+  no-default-features:
+    name: No Default Features
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust"
+          shared-key: "dev"
+          save-if: false
+      - run: cargo clippy -p sagitta --lib --no-default-features --locked -- -D warnings
+      - name: Check that the binary's dependencies are left out
+        run: |
+          tree=$(cargo tree -p sagitta --no-default-features --edges normal,build --prefix none --locked)
+          if grep -E '^(clap|tracing-subscriber) ' <<< "$tree"; then
+            echo "::error::the library needs a dependency meant for the binary alone"
+            exit 1
+          fi

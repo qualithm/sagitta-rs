@@ -111,6 +111,13 @@ such as `GetTables`, and custom actions. Refuse those in the store `Store::for_c
 
 The metrics to watch are [listed below](#metrics), with their labels.
 
+The default `cli` feature is for the `sagitta` binary. A crate that embeds the server can leave it
+out, and sets up its own logging:
+
+```toml
+sagitta = { version = "0.32", default-features = false }
+```
+
 ### Crates
 
 | Crate     | Purpose                                    |

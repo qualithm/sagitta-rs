@@ -6,7 +6,9 @@ use std::sync::{Arc, LazyLock};
 
 use crate::Store;
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray, UInt8Array};
-use arrow_flight::sql::metadata::{SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder};
+use arrow_flight::sql::metadata::{
+  SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoData, XdbcTypeInfoDataBuilder,
+};
 use arrow_flight::sql::{
   Command, CommandGetDbSchemas, CommandGetTables, Nullable, Searchable, SqlInfo, SqlNullOrdering,
   SqlSupportedCaseSensitivity, XdbcDataType,
@@ -162,7 +164,17 @@ impl MetadataQuery {
 const ARROW_VERSION: &str = "60.2.0";
 
 /// Static SQL info data for the server.
-static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyLock::new(|| {
+static SQL_INFO_DATA: LazyLock<SqlInfoData> = LazyLock::new(|| edited_sql_info(|_| {}));
+
+/// What GetSqlInfo reports once `edit` has replaced any of the defaults.
+pub(crate) fn edited_sql_info(edit: impl FnOnce(&mut SqlInfoDataBuilder)) -> SqlInfoData {
+  let mut info = default_sql_info();
+  edit(&mut info);
+  info.build().expect("valid sql info data")
+}
+
+/// What GetSqlInfo reports unless an embedder says otherwise.
+fn default_sql_info() -> SqlInfoDataBuilder {
   let mut builder = SqlInfoDataBuilder::new();
 
   // Server identification
@@ -205,8 +217,8 @@ static SQL_INFO_DATA: LazyLock<arrow_flight::sql::metadata::SqlInfoData> = LazyL
   builder.append(SqlInfo::SqlMaxColumnNameLength, 0i64);
   builder.append(SqlInfo::SqlMaxTableNameLength, 0i64);
 
-  builder.build().expect("valid sql info data")
-});
+  builder
+}
 
 /// A type info row every SQL type shares the shape of: nullable, searchable and not a money type.
 fn xdbc_type(type_name: &str, data_type: XdbcDataType) -> XdbcTypeInfo {
@@ -247,50 +259,49 @@ fn xdbc_quoted(type_name: &str, data_type: XdbcDataType, prefix: &str) -> XdbcTy
 
 /// Static XDBC type info data for the server. Each `type_name` is one `CREATE TABLE` takes, and
 /// makes a column of the row's `data_type`.
-static XDBC_TYPE_INFO_DATA: LazyLock<arrow_flight::sql::metadata::XdbcTypeInfoData> =
-  LazyLock::new(|| {
-    let mut builder = XdbcTypeInfoDataBuilder::new();
-    for (name, data_type, bits) in [
-      ("TINYINT", XdbcDataType::XdbcTinyint, 8),
-      ("SMALLINT", XdbcDataType::XdbcSmallint, 16),
-      ("INTEGER", XdbcDataType::XdbcInteger, 32),
-      ("BIGINT", XdbcDataType::XdbcBigint, 64),
-    ] {
-      let unsigned = format!("{name} UNSIGNED");
-      builder.append(xdbc_number(name, data_type, bits, false));
-      builder.append(xdbc_number(&unsigned, data_type, bits, true));
-    }
-    builder.append(xdbc_number("REAL", XdbcDataType::XdbcReal, 32, false));
-    builder.append(xdbc_number("DOUBLE", XdbcDataType::XdbcDouble, 64, false));
-    builder.append(XdbcTypeInfo {
-      column_size: Some(76),
-      create_params: Some(vec!["precision".into(), "scale".into()]),
-      unsigned_attribute: Some(false),
-      auto_increment: Some(false),
-      minimum_scale: Some(0),
-      maximum_scale: Some(76),
-      num_prec_radix: Some(10),
-      ..xdbc_type("DECIMAL", XdbcDataType::XdbcDecimal)
-    });
-    builder.append(XdbcTypeInfo {
-      column_size: Some(1),
-      ..xdbc_type("BOOLEAN", XdbcDataType::XdbcBit)
-    });
-    builder.append(XdbcTypeInfo {
-      case_sensitive: true,
-      ..xdbc_quoted("VARCHAR", XdbcDataType::XdbcVarchar, "'")
-    });
-    builder.append(xdbc_quoted("BYTEA", XdbcDataType::XdbcVarbinary, "X'"));
-    for (name, data_type) in [
-      ("DATE", XdbcDataType::XdbcDate),
-      ("TIME", XdbcDataType::XdbcTime),
-      ("TIMESTAMP", XdbcDataType::XdbcTimestamp),
-      ("INTERVAL", XdbcDataType::XdbcInterval),
-    ] {
-      builder.append(xdbc_quoted(name, data_type, "'"));
-    }
-    builder.build().expect("valid xdbc type info data")
+static XDBC_TYPE_INFO_DATA: LazyLock<XdbcTypeInfoData> = LazyLock::new(|| {
+  let mut builder = XdbcTypeInfoDataBuilder::new();
+  for (name, data_type, bits) in [
+    ("TINYINT", XdbcDataType::XdbcTinyint, 8),
+    ("SMALLINT", XdbcDataType::XdbcSmallint, 16),
+    ("INTEGER", XdbcDataType::XdbcInteger, 32),
+    ("BIGINT", XdbcDataType::XdbcBigint, 64),
+  ] {
+    let unsigned = format!("{name} UNSIGNED");
+    builder.append(xdbc_number(name, data_type, bits, false));
+    builder.append(xdbc_number(&unsigned, data_type, bits, true));
+  }
+  builder.append(xdbc_number("REAL", XdbcDataType::XdbcReal, 32, false));
+  builder.append(xdbc_number("DOUBLE", XdbcDataType::XdbcDouble, 64, false));
+  builder.append(XdbcTypeInfo {
+    column_size: Some(76),
+    create_params: Some(vec!["precision".into(), "scale".into()]),
+    unsigned_attribute: Some(false),
+    auto_increment: Some(false),
+    minimum_scale: Some(0),
+    maximum_scale: Some(76),
+    num_prec_radix: Some(10),
+    ..xdbc_type("DECIMAL", XdbcDataType::XdbcDecimal)
   });
+  builder.append(XdbcTypeInfo {
+    column_size: Some(1),
+    ..xdbc_type("BOOLEAN", XdbcDataType::XdbcBit)
+  });
+  builder.append(XdbcTypeInfo {
+    case_sensitive: true,
+    ..xdbc_quoted("VARCHAR", XdbcDataType::XdbcVarchar, "'")
+  });
+  builder.append(xdbc_quoted("BYTEA", XdbcDataType::XdbcVarbinary, "X'"));
+  for (name, data_type) in [
+    ("DATE", XdbcDataType::XdbcDate),
+    ("TIME", XdbcDataType::XdbcTime),
+    ("TIMESTAMP", XdbcDataType::XdbcTimestamp),
+    ("INTERVAL", XdbcDataType::XdbcInterval),
+  ] {
+    builder.append(xdbc_quoted(name, data_type, "'"));
+  }
+  builder.build().expect("valid xdbc type info data")
+});
 
 /// The table type of a stored dataset.
 const TABLE_TYPE: &str = "TABLE";
@@ -305,6 +316,9 @@ pub struct MetadataEngine {
   views: Option<Arc<StoreCatalog>>,
   catalog_name: String,
   default_schema: String,
+  /// What GetSqlInfo and GetXdbcTypeInfo report instead of the defaults.
+  sql_info: Option<Arc<SqlInfoData>>,
+  xdbc_type_info: Option<Arc<XdbcTypeInfoData>>,
 }
 
 impl MetadataEngine {
@@ -315,7 +329,21 @@ impl MetadataEngine {
       views: None,
       catalog_name: catalog_name.to_string(),
       default_schema: default_schema.to_string(),
+      sql_info: None,
+      xdbc_type_info: None,
     }
+  }
+
+  /// Report these from GetSqlInfo and GetXdbcTypeInfo; `None` keeps the defaults.
+  #[must_use]
+  pub(crate) fn with_info(
+    mut self,
+    sql_info: Option<SqlInfoData>,
+    xdbc_type_info: Option<XdbcTypeInfoData>,
+  ) -> Self {
+    self.sql_info = sql_info.map(Arc::new);
+    self.xdbc_type_info = xdbc_type_info.map(Arc::new);
+    self
   }
 
   /// List the views registered in `catalog` beside the store's tables.
@@ -337,6 +365,8 @@ impl MetadataEngine {
       store,
       catalog_name: self.catalog_name.clone(),
       default_schema: self.default_schema.clone(),
+      sql_info: self.sql_info.clone(),
+      xdbc_type_info: self.xdbc_type_info.clone(),
     }
   }
 
@@ -668,7 +698,8 @@ impl MetadataEngine {
   pub fn get_sql_info(&self, info: &[u32]) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
     debug!(info_codes = ?info, "executing get_sql_info");
 
-    let batch = SQL_INFO_DATA
+    let data = self.sql_info.as_deref().unwrap_or(&SQL_INFO_DATA);
+    let batch = data
       .record_batch(info.iter().copied())
       .map_err(|e| SqlError::Internal(format!("failed to get sql info: {e}")))?;
 
@@ -686,7 +717,11 @@ impl MetadataEngine {
   ) -> SqlResult<(SchemaRef, Vec<Arc<RecordBatch>>)> {
     debug!(data_type = ?data_type, "executing get_xdbc_type_info");
 
-    let batch = XDBC_TYPE_INFO_DATA
+    let data = self
+      .xdbc_type_info
+      .as_deref()
+      .unwrap_or(&XDBC_TYPE_INFO_DATA);
+    let batch = data
       .record_batch(data_type)
       .map_err(|e| SqlError::Internal(format!("failed to get xdbc type info: {e}")))?;
 
