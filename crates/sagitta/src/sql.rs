@@ -58,7 +58,7 @@ use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, QueryInterception, SharedInterceptor};
 use crate::provider::StoreTableProvider;
 use crate::statement_cache::{
-  Completion, InterceptionLimits, Redeemed, StatementCache, StatementCacheLimits,
+  Completion, InterceptionLimits, Redeemed, Repeat, StatementCache, StatementCacheLimits,
 };
 use crate::statement_log::{statement_fingerprint, statement_kind};
 use crate::ticket_key::TicketKey;
@@ -688,6 +688,8 @@ pub struct QueryDataStream {
   inner: SendableRecordBatchStream,
   /// Run when the stream ends without an error.
   completion: Option<Completion>,
+  /// Taken when the stream ends without an error.
+  repeat: Option<Repeat>,
 }
 
 impl QueryDataStream {
@@ -696,6 +698,23 @@ impl QueryDataStream {
     Self {
       inner: stream,
       completion: None,
+      repeat: None,
+    }
+  }
+
+  /// This stream, which leaves no `repeat` to excuse when it ends without an error.
+  fn taking(mut self, repeat: Option<Repeat>) -> Self {
+    self.repeat = repeat;
+    self
+  }
+
+  /// The stream has ended without an error.
+  fn completed(&mut self) {
+    if let Some(completion) = self.completion.take() {
+      completion.run();
+    }
+    if let Some(repeat) = self.repeat.take() {
+      repeat.take();
     }
   }
 
@@ -706,13 +725,12 @@ impl QueryDataStream {
   }
 
   /// Every batch of the stream.
-  async fn collect(self) -> SqlResult<Vec<RecordBatch>> {
-    let batches = datafusion::physical_plan::common::collect(self.inner)
-      .await
-      .map_err(sql_error)?;
-    if let Some(completion) = self.completion {
-      completion.run();
+  async fn collect(mut self) -> SqlResult<Vec<RecordBatch>> {
+    let mut batches = Vec::new();
+    while let Some(batch) = futures::StreamExt::next(&mut self.inner).await {
+      batches.push(batch.map_err(sql_error)?);
     }
+    self.completed();
     Ok(batches)
   }
 }
@@ -810,6 +828,7 @@ impl QueryDataStream {
     });
     Self::new(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
       .on_completion(self.completion)
+      .taking(self.repeat)
   }
 }
 
@@ -826,15 +845,14 @@ impl Stream for QueryDataStream {
       Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
       Poll::Ready(Some(Err(e))) => {
         self.completion = None;
+        self.repeat = None;
         // An error raised mid-stream keeps its status, as one raised before the first batch
         // does.
         let status = tonic::Status::from(sql_error(e));
         Poll::Ready(Some(Err(FlightError::Tonic(Box::new(status)))))
       }
       Poll::Ready(None) => {
-        if let Some(completion) = self.completion.take() {
-          completion.run();
-        }
+        self.completed();
         Poll::Ready(None)
       }
       Poll::Pending => Poll::Pending,
@@ -908,6 +926,7 @@ struct Advertised {
   key: String,
   /// The result schema it sent.
   schema: SchemaRef,
+  repeat: Repeat,
 }
 
 /// One set of parameter values bound to a prepared statement.
@@ -1533,6 +1552,7 @@ impl SqlEngine {
       ctx,
       query,
       advertised,
+      repeat,
       held,
     } = self
       .statements
@@ -1560,7 +1580,7 @@ impl SqlEngine {
       }
       None => {
         let again = InterceptContext {
-          reexecution: true,
+          reexecution: repeat.as_ref().is_some_and(Repeat::take),
           ..ctx.clone()
         };
         (self.intercept_query(&again, &query).await?, None)
@@ -1576,7 +1596,9 @@ impl SqlEngine {
         duration_ms = started.elapsed().as_millis(),
         "query_data_intercepted"
       );
-      let stream = QueryDataStream::new(stream).on_completion(completion);
+      let stream = QueryDataStream::new(stream)
+        .on_completion(completion)
+        .taking(repeat);
       return Ok((schema, stream));
     }
 
@@ -1596,7 +1618,7 @@ impl SqlEngine {
       "query_stream_started"
     );
 
-    Ok((schema, QueryDataStream::new(stream)))
+    Ok((schema, QueryDataStream::new(stream).taking(repeat)))
   }
 
   /// Execute a statement update command.
@@ -2895,6 +2917,7 @@ impl SqlEngine {
           Advertised {
             key: prepared.key.clone(),
             schema: schema.clone(),
+            repeat: Repeat::new(),
           },
         );
         Ok(match held {
@@ -2931,6 +2954,7 @@ impl SqlEngine {
         Advertised {
           key: prepared.key.clone(),
           schema: schema.clone(),
+          repeat: Repeat::new(),
         },
       );
       Ok(())
@@ -3009,11 +3033,18 @@ impl SqlEngine {
 
     let ctx = &self.prepared_context(handle, ctx)?;
     let mut prepared = self.prepared_query(handle, ctx)?;
-    let (asked, advertised) = prepared
+    let (repeat, advertised) = prepared
       .advertised
       .take()
-      .map(|last| (last.key == prepared.key, last.schema))
+      // A binding made since then has not been asked about.
+      .map(|last| {
+        (
+          (last.key == prepared.key).then_some(last.repeat),
+          last.schema,
+        )
+      })
       .unzip();
+    let repeat = repeat.flatten();
 
     // Stream the result the interceptor produced for this caller at
     // GetFlightInfo, if it is still held and was produced from this binding. It
@@ -3034,8 +3065,7 @@ impl SqlEngine {
       Some(held) => Some(held),
       None => {
         let again = InterceptContext {
-          // A binding made since then has not been asked about.
-          reexecution: asked == Some(true),
+          reexecution: repeat.as_ref().is_some_and(Repeat::take),
           ..ctx.clone()
         };
         self
@@ -3051,7 +3081,9 @@ impl SqlEngine {
           handle = %String::from_utf8_lossy(handle),
           "prepared_statement_data_intercepted"
       );
-      let stream = QueryDataStream::new(stream).on_completion(completion);
+      let stream = QueryDataStream::new(stream)
+        .on_completion(completion)
+        .taking(repeat);
       return Ok((schema, stream));
     }
 
@@ -3070,7 +3102,7 @@ impl SqlEngine {
         "prepared_statement_stream_started"
     );
 
-    Ok((schema, QueryDataStream::new(stream)))
+    Ok((schema, QueryDataStream::new(stream).taking(repeat)))
   }
 
   /// Execute a prepared statement update.
@@ -4665,7 +4697,7 @@ mod tests {
   }
 
   /// A `DoGet` dropped part-way starts again from the held result; once one has ended, the ticket
-  /// runs the query again and says so.
+  /// runs the query again as a read of its own.
   #[tokio::test]
   async fn test_redeemed_ticket_runs_again_only_once_streamed_whole() {
     use futures::{StreamExt, TryStreamExt};
@@ -4714,7 +4746,88 @@ mod tests {
 
       let again: Vec<_> = open(&alice).await.unwrap().try_collect().await.unwrap();
       assert_eq!(again.len(), 2);
-      assert_eq!(reexecutions(), [false, true]);
+      assert_eq!(reexecutions(), [false, false]);
+    }
+  }
+
+  /// One `GetFlightInfo` excuses one repeat, so a caller that never lets a `DoGet` end cannot keep
+  /// reading fresh rows as repeats.
+  #[tokio::test]
+  async fn test_get_flight_info_excuses_one_repeat() {
+    let mut engine = create_test_engine().await;
+    let interceptor = Arc::new(CountingInterceptor::default());
+    engine.set_interceptor(interceptor.clone());
+    let alice = as_user("alice");
+    let query = "SELECT * FROM readings".to_string();
+    let reexecutions = || interceptor.reexecutions.lock().unwrap().split_off(0);
+
+    let cmd = CommandStatementQuery {
+      query: query.clone(),
+      transaction_id: None,
+    };
+    let info = engine.execute_statement_query_with_context(&cmd, &alice);
+    let ticket = TicketStatementQuery {
+      statement_handle: info.await.unwrap().handle,
+    };
+    engine.statements.release_held(&alice.principal);
+    for _ in 0..3 {
+      let opened = engine.get_statement_query_data_stream_with_context(&ticket, &alice);
+      drop(opened.await.unwrap());
+    }
+    assert_eq!(reexecutions(), [false, true, false, false]);
+
+    let request = ActionCreatePreparedStatementRequest {
+      query,
+      transaction_id: None,
+    };
+    let created = engine.create_prepared_statement_with_context(&request, &alice);
+    let handle = created.await.unwrap().handle;
+    reexecutions();
+    for _ in 0..2 {
+      let cmd = CommandPreparedStatementQuery {
+        prepared_statement_handle: handle.clone(),
+      };
+      let info = engine.execute_prepared_statement_query_with_context(&cmd, &alice);
+      info.await.unwrap();
+      engine.statements.release_held(&alice.principal);
+      for _ in 0..3 {
+        let opened = engine.get_prepared_statement_data_stream_with_context(&handle, &alice);
+        drop(opened.await.unwrap());
+      }
+      assert_eq!(reexecutions(), [false, true, false, false]);
+    }
+  }
+
+  /// Another replica cannot know whether the issuer already sent the rows, so it calls none of its
+  /// runs a repeat, and does not use up the issuer's.
+  #[tokio::test]
+  async fn test_a_ticket_another_replica_issued_is_never_a_repeat() {
+    let (mut issuer, mut other) = replicas(Some(shared_key())).await;
+    let interceptor = Arc::new(CountingInterceptor::default());
+    issuer.set_interceptor(interceptor.clone());
+    other.set_interceptor(interceptor.clone());
+    let alice = as_user("alice");
+    let cmd = CommandStatementQuery {
+      query: SELECT_TABLE.to_string(),
+      transaction_id: None,
+    };
+    let info = issuer.execute_statement_query_with_context(&cmd, &alice);
+    let ticket = TicketStatementQuery {
+      statement_handle: info.await.unwrap().handle,
+    };
+    let reexecutions = || interceptor.reexecutions.lock().unwrap().split_off(0);
+    assert_eq!(reexecutions(), [false]);
+    for _ in 0..2 {
+      let opened = other.get_statement_query_data_stream_with_context(&ticket, &alice);
+      opened.await.unwrap().1.collect().await.unwrap();
+      assert_eq!(reexecutions(), [false]);
+    }
+
+    issuer.statements.release_held(&alice.principal);
+    for repeat in [true, false] {
+      let opened = issuer.get_statement_query_data_stream_with_context(&ticket, &alice);
+      opened.await.unwrap().1.collect().await.unwrap();
+      assert_eq!(reexecutions(), [repeat]);
     }
   }
 
@@ -4769,7 +4882,7 @@ mod tests {
       );
 
       open().await.try_collect::<Vec<_>>().await.unwrap();
-      assert_eq!(reexecutions(), [true]);
+      assert_eq!(reexecutions(), [false]);
     }
   }
 
@@ -5082,7 +5195,8 @@ mod tests {
 
     let query = prepare_as(&engine, SELECT_TABLE, &alice).await.unwrap();
     prepared_info(&engine, &query, &alice).await.unwrap();
-    // The first DoGet streams the held result; the second runs the interceptor.
+    // With no result held, each DoGet runs the interceptor.
+    engine.statements.release_held(&alice.principal);
     prepared_get(&engine, &query, &alice).await.unwrap();
     prepared_get(&engine, &query, &alice).await.unwrap();
     let update = prepare_as(&engine, "UPDATE test.\"table\" SET value = 1", &alice)
@@ -5090,7 +5204,7 @@ mod tests {
       .unwrap();
     prepared_update(&engine, &update, &alice).await.unwrap();
 
-    // Only the create asks for the schema alone, and only the second DoGet asks again.
+    // Only the create asks for the schema alone, and only the first DoGet repeats GetFlightInfo.
     let creating = InterceptContext {
       schema_only: true,
       ..alice.clone()
@@ -5100,7 +5214,10 @@ mod tests {
       ..alice.clone()
     };
     let seen = interceptor.seen.lock().unwrap().clone();
-    assert_eq!(seen, vec![creating, alice.clone(), again, alice]);
+    assert_eq!(
+      seen,
+      vec![creating, alice.clone(), again, alice.clone(), alice]
+    );
   }
 
   #[tokio::test]
@@ -5201,11 +5318,11 @@ mod tests {
     };
     assert_eq!(reexecutions(), [false; 3]);
 
-    // Asked about this binding and streamed whole, DoGet asks again.
+    // Asked about this binding and streamed whole, the next DoGet is a read of its own.
     prepared_info(&engine, &handle, &alice).await.unwrap();
     prepared_get(&engine, &handle, &alice).await.unwrap();
     prepared_get(&engine, &handle, &alice).await.unwrap();
-    assert_eq!(reexecutions(), [false, false, false, false, true]);
+    assert_eq!(reexecutions(), [false; 5]);
   }
 
   #[tokio::test]
