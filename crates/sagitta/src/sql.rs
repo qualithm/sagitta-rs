@@ -710,11 +710,12 @@ impl QueryDataStream {
 
   /// The stream has ended without an error.
   fn completed(&mut self) {
-    if let Some(completion) = self.completion.take() {
-      completion.run();
-    }
+    // Before the held result goes, or a `DoGet` that finds it gone could still take the repeat.
     if let Some(repeat) = self.repeat.take() {
       repeat.take();
+    }
+    if let Some(completion) = self.completion.take() {
+      completion.run();
     }
   }
 
