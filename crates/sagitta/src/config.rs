@@ -1061,6 +1061,73 @@ handle_idle_timeout_ms = 1500
     }
   }
 
+  /// The keys a section of the config file takes, read from what refusing an unknown one lists.
+  fn keys_of(section: &str) -> Vec<String> {
+    let error = toml::from_str::<Config>(&format!("{section}\nno_such_key = 1\n")).unwrap_err();
+    let message = error.message().to_string();
+    let (_, expected) = message
+      .split_once("expected")
+      .unwrap_or_else(|| panic!("{section}: {message}"));
+    let keys = expected.split('`').skip(1).step_by(2).map(str::to_string);
+    // Accepted from old files and ignored.
+    keys
+      .filter(|key| key != "max_transactions_per_principal")
+      .collect()
+  }
+
+  #[test]
+  fn test_readme_and_example_list_every_config_key() {
+    let readme = include_str!("../../../README.md");
+    let example = include_str!("../../../sagitta.example.toml");
+    let sections = [
+      "",
+      "[logging]",
+      "[server]",
+      "[sessions]",
+      "[tls]",
+      "[[users]]",
+    ];
+    let mut listed = 0;
+    for section in sections {
+      let row = match section {
+        "" => "_(root)_".to_string(),
+        section => format!("`{section}`"),
+      };
+      for key in keys_of(section) {
+        // A table's own keys are checked under its section.
+        let headers = [format!("[{key}]"), format!("[[{key}]]")];
+        let is_table = headers.iter().any(|header| {
+          example
+            .lines()
+            .any(|line| line.trim_start_matches(['#', ' ']) == header)
+        });
+        let in_readme = readme.lines().any(|line| {
+          let mut cells = line.split('|').skip(1).map(str::trim);
+          let (first, second) = (cells.next(), cells.next());
+          if is_table {
+            headers
+              .iter()
+              .any(|h| first == Some(format!("`{h}`").as_str()))
+          } else {
+            first == Some(row.as_str()) && second == Some(format!("`{key}`").as_str())
+          }
+        });
+        let in_example = is_table
+          || example.lines().any(|line| {
+            let line = line.trim_start_matches(['#', ' ']);
+            line.starts_with(&format!("{key} = "))
+          });
+        assert!(in_readme, "README.md does not list {section} {key}");
+        assert!(
+          in_example,
+          "sagitta.example.toml does not show {section} {key}"
+        );
+        listed += 1;
+      }
+    }
+    assert!(listed > 40, "only {listed} keys found");
+  }
+
   #[test]
   fn test_example_config_loads() {
     let example = include_str!("../../../sagitta.example.toml");
