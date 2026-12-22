@@ -17,6 +17,7 @@ use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig};
+use tokio::task::AbortHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info};
 
@@ -79,13 +80,14 @@ impl ReloadingTls {
   }
 
   /// Spawn a task that reloads changed files every `cert_reload_interval_secs`,
-  /// or nothing when that is 0. The files are read off the async workers.
-  pub(crate) fn watch(&self) {
+  /// or nothing when that is 0. The files are read off the async workers. The
+  /// task runs until it is aborted or its runtime ends.
+  pub(crate) fn watch(&self) -> Option<AbortHandle> {
     if self.tls.cert_reload_interval_secs == 0 {
-      return;
+      return None;
     }
     let this = self.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
       let interval = Duration::from_secs(this.tls.cert_reload_interval_secs);
       let mut ticker = tokio::time::interval(interval);
       ticker.tick().await;
@@ -97,6 +99,7 @@ impl ReloadingTls {
         }
       }
     });
+    Some(task.abort_handle())
   }
 
   /// Reload whichever of the identity and the client CA changed on disk. One
@@ -355,6 +358,48 @@ mod tests {
     files.write_identity("second");
     tls.reload_changed();
     assert_ne!(leaf, snapshot(&tls).1);
+  }
+
+  /// The clock is paused, so it moves only while the watcher and its reload are idle: each sleep
+  /// past a tick returns after that tick's reload has finished.
+  #[tokio::test(start_paused = true)]
+  async fn the_watcher_reloads_on_its_interval_and_keeps_the_identity_a_bad_file_replaces() {
+    let mut files = Files::new();
+    files.tls.cert_reload_interval_secs = 30;
+    let tls = ReloadingTls::load(&files.tls).unwrap();
+    let (_, first, _) = snapshot(&tls);
+    let watcher = tls.watch().unwrap();
+
+    files.write_identity("second");
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(first, snapshot(&tls).1, "reloaded before the interval");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (config, second, _) = snapshot(&tls);
+    assert_ne!(first, second);
+
+    files.write("tls.crt", "not a certificate");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let kept = snapshot(&tls);
+    assert!(Arc::ptr_eq(&config, &kept.0));
+    assert_eq!(second, kept.1);
+
+    files.write_identity("third");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let (_, third, _) = snapshot(&tls);
+    assert_ne!(second, third, "a failed reload stopped the watcher");
+
+    watcher.abort();
+    files.write_identity("fourth");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(watcher.is_finished());
+    assert_eq!(third, snapshot(&tls).1);
+  }
+
+  #[tokio::test]
+  async fn a_zero_interval_starts_no_watcher() {
+    let mut files = Files::new();
+    files.tls.cert_reload_interval_secs = 0;
+    assert!(ReloadingTls::load(&files.tls).unwrap().watch().is_none());
   }
 
   #[test]
