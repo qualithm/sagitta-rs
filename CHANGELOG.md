@@ -4,6 +4,50 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.29.0
+
+### Added
+
+- `InterceptContext::reexecution`, set when `DoGet` asks an interceptor for a query `GetFlightInfo`
+  already asked it for, so an interceptor that audits reads can record each once.
+
+### Changed
+
+- Rows an interceptor returned at `GetFlightInfo` stay held until a `DoGet` has produced the last of
+  them, so one that fails part-way can be retried within `held_ttl` without running the interceptor
+  again. They were released as soon as `DoGet` started. A small result is produced whole before it
+  is sent, so losing the connection then still runs the interceptor again.
+
+## 0.28.0
+
+### Breaking
+
+- `Dataset::total_records` and `Dataset::total_bytes` are `Option<u64>`, where they were `usize`,
+  and `Dataset::new` leaves both `None`. A store that does not know a total no longer has to report
+  0: a client gets Flight's `-1`, unknown, rather than what reads as an empty table.
+- `DELETE` without a `WHERE` and `TRUNCATE` report `-1` affected rows when the store does not know
+  its total.
+
+### Changed
+
+- `MemoryStore` keeps each dataset's totals as it is written, so listing no longer walks every
+  batch.
+- The `Store::list` docs say it must be cheap: planning a statement calls it.
+
+### Migration
+
+- Unwrap the two totals where you read them, or handle `None`. `with_total_records` and
+  `with_total_bytes` take a `u64`; call them only for totals the store knows.
+- A client that adds up affected rows skips a negative count.
+
+## 0.27.0
+
+### Added
+
+- `TicketKey`, set with `ticket_key` on either builder or `SAGITTA_TICKET_KEY` for the standalone
+  server. Replicas that share one redeem each other's statement tickets, which carry the statement
+  encrypted. Without one a ticket is redeemed only where it was issued, as before.
+
 ## 0.26.0
 
 ### Breaking

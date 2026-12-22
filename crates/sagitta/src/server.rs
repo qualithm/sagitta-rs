@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::{InMemoryUserStore, InterceptionLimits, UserStore};
+use crate::{InMemoryUserStore, InterceptionLimits, TicketKey, UserStore};
 use crate::{MemoryStore, Store};
 use arrow_flight::flight_service_server::FlightServiceServer;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -192,6 +192,7 @@ pub struct Sagitta {
   session_extension: Option<SharedSessionExtension>,
   anonymous_handshake: bool,
   interception_limits: InterceptionLimits,
+  ticket_key: Option<TicketKey>,
   runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
@@ -208,6 +209,7 @@ impl Sagitta {
       session_extension: None,
       anonymous_handshake: false,
       interception_limits: InterceptionLimits::default(),
+      ticket_key: None,
       runtime_env: None,
     }
   }
@@ -267,6 +269,13 @@ impl Sagitta {
   /// See [`InterceptionLimits`].
   pub fn interception_limits(mut self, limits: InterceptionLimits) -> Self {
     self.interception_limits = limits;
+    self
+  }
+
+  /// Let every replica built with the same `key` redeem this one's statement tickets. See
+  /// [`TicketKey`](crate::TicketKey).
+  pub fn ticket_key(mut self, key: TicketKey) -> Self {
+    self.ticket_key = Some(key);
     self
   }
 
@@ -375,6 +384,10 @@ impl Sagitta {
 
     if let Some(runtime) = self.runtime_env {
       builder = builder.runtime_env(runtime);
+    }
+
+    if let Some(key) = self.ticket_key {
+      builder = builder.ticket_key(key);
     }
 
     if let Some(interceptor) = self.interceptor {
@@ -3344,8 +3357,13 @@ mod tests {
         );
       }
       let requests = observed.of(crate::FLIGHT_RPC_REQUESTS_TOTAL);
-      let counted = requests.iter().filter(|(l, _)| l["method"] == method);
-      assert_eq!(counted.count(), 1, "{method}");
+      let counted: Vec<_> = requests
+        .iter()
+        .filter(|(l, _)| l["method"] == method)
+        .map(|(_, value)| *value)
+        .collect();
+      let once = metrics_util::debugging::DebugValue::Counter(1);
+      assert_eq!(counted, [&once], "{method}");
     }
     assert_eq!(observed.events("rpc_refused").len(), methods.len());
   }

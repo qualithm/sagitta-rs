@@ -99,6 +99,7 @@ mod statement_cache;
 mod statement_log;
 mod store;
 mod ticket;
+mod ticket_key;
 mod tls_reload;
 mod types;
 mod wire;
@@ -138,6 +139,7 @@ pub use statement_cache::{
   DEFAULT_INTERCEPTION_MAX_HELD_BYTES, InterceptionLimits,
 };
 pub use store::{Dataset, ScanRequest, Store, conform_batch, project_stream, store_for_caller};
+pub use ticket_key::TicketKey;
 /// The DER certificate type [`UserStore::user_for_certificate`] takes, re-exported so
 /// implementors need no matching `tonic` dependency.
 pub use tonic::transport::CertificateDer;
@@ -145,6 +147,11 @@ pub use types::{DataPath, FlightDescriptorExt};
 /// The Arrow, Flight and DataFusion versions sagitta's API is built on. Take them from here, so an
 /// embedder's types are the ones the traits name.
 pub use {arrow_array, arrow_flight, arrow_schema, datafusion};
+
+/// The README's examples, compiled with the doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;
 
 /// Internal implementation details.
 ///

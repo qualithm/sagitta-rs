@@ -42,7 +42,7 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 ```toml
 # Cargo.toml
 [dependencies]
-sagitta = "0.26"
+sagitta = "0.29"
 ```
 
 See the [changelog](CHANGELOG.md) for what each version changed and how to move to it.
@@ -68,7 +68,7 @@ Add `sagitta` as a dependency and use `Sagitta` to build a custom server. `InMem
 for development and tests only: it keeps plaintext passwords in memory. In production, implement
 `UserStore` against your identity provider.
 
-```rust
+```rust,no_run
 use std::sync::Arc;
 
 use sagitta::{AccessLevel, Config, InMemoryUserStore, MemoryStore, Sagitta, UserStore};
@@ -89,6 +89,26 @@ async fn main() -> anyhow::Result<()> {
         .await
 }
 ```
+
+### Embedding
+
+An embedder brings its own parts to `Sagitta::builder()`:
+
+- **`Store`** holds the data. `Store::ingest_with_context` receives the caller with each path
+  `DoPut`, and `Store::for_caller` returns the store a caller reads through
+  (see [Per-caller stores](#per-caller-stores)).
+- **`StatementInterceptor`** sees a Flight SQL statement before the engine runs it, ad hoc or
+  prepared, and may refuse it, answer it or let it through.
+- **`SessionExtension`** registers SQL functions and optimizer rules on the engine's session once,
+  when the server is built.
+- **`UserStore`**, `CustomAction` and `ExchangeHandler` cover sign-in, actions and `DoExchange`.
+
+An interceptor does not see a call that carries no SQL statement: `ListFlights`, `GetFlightInfo`,
+`GetSchema` and `DoGet` on a path, a path `DoPut`, `DoExchange`, the Flight SQL metadata commands
+such as `GetTables`, and custom actions. Refuse those in the store `Store::for_caller` returns,
+`Store::authorize_put` or the handler itself.
+
+The metrics to watch are [listed below](#metrics), with their labels.
 
 ### Crates
 
@@ -142,6 +162,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `max_concurrent_queries`                | `0`             | Most queries running at once; more wait (0 = no limit)                             |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement may sit unused (0 = never expire)                |
+| `[store_options]` | _any_                              | —               | Options handed to the storage backend, which defines the keys                      |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
 | `[tls]`      | `key_path`                              | —               | Server private key path                                                            |
 | `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS; gates the transport, identity comes from the `UserStore`  |
@@ -158,6 +179,7 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `RUST_LOG`                     | Log filter; overrides `[logging] level`                                         |
 | `SAGITTA_TEST_ADMIN_PASSWORD`  | Password of test user `admin` (full access) under `enable_test_users`           |
 | `SAGITTA_TEST_READER_PASSWORD` | Password of test user `reader` (read-only) under `enable_test_users`            |
+| `SAGITTA_TICKET_KEY`           | Secret replicas share to redeem each other's tickets (see [Replicas](#replicas)) |
 
 A test user whose variable is unset or empty is not installed, and the server warns naming the
 variable. Test users are for tests and local development only; no password is built in.
@@ -211,6 +233,28 @@ resolves names itself reads the schema from `InterceptContext::default_schema`.
 Sessions live in one process until they are closed, so send a client's calls to one replica. A
 statement whose cookie names a session the server does not have fails with `NOT_FOUND` rather than
 read another schema's tables; call `SetSessionOptions` again for a new one.
+
+### Replicas
+
+A statement ticket names a query held by the server that issued it, so another replica answers its
+`DoGet` with `NOT_FOUND`. Give every replica the same `TicketKey` and any of them can redeem it:
+
+```rust
+use sagitta::{Sagitta, TicketKey};
+
+fn server(secret: &str) -> sagitta::Result<Sagitta> {
+    Ok(Sagitta::builder().ticket_key(TicketKey::new(secret.as_bytes())?))
+}
+```
+
+The standalone server reads it from `SAGITTA_TICKET_KEY`. Make one with `openssl rand -base64 32`
+and keep it in your secret store. The ticket then carries the statement encrypted, and still only
+the principal that issued it can redeem it, for five minutes. A replica that did not issue the
+ticket asks the interceptor again, with `InterceptContext::reexecution` set. A statement over about
+64 KiB is not carried, so its ticket stays with its issuer. Changing the key refuses the other
+replicas' tickets issued before it.
+
+Prepared statements and sessions stay in one process with or without a key.
 
 ### Listing datasets
 
@@ -400,6 +444,9 @@ docker compose -f docker/docker-compose.yaml up --build -d
 docker compose -f docker/docker-compose.yaml logs -f
 docker compose -f docker/docker-compose.yaml down
 ```
+
+This builds `sagitta:dev` from source on Alpine, so its binary links musl. The published
+`ghcr.io/qualithm/sagitta-rs` image is distroless and links glibc.
 
 ## Minimum Supported Rust Version
 

@@ -5,6 +5,12 @@
 # Server listen address
 listen_addr = "0.0.0.0:50051"
 
+# Catalog name SQL queries and metadata report
+# catalog_name = "default"
+
+# Schema a query's unqualified table names are in
+# default_schema = "public"
+
 # Load the test datasets on startup; installs no users.
 # enable_test_fixtures = false
 
@@ -112,6 +118,9 @@ handle_idle_timeout_ms = 900000
 # # ca_path = "certs/ca.crt"
 # # client_auth_optional = false
 #
+# # Seconds between checks of the certificate, key and CA files for changes (0 to disable)
+# # cert_reload_interval_secs = 300
+#
 # # Milliseconds a new connection has to finish its TLS handshake before it is closed (> 0)
 # # tls_handshake_timeout_ms = 10000
 # # Most TLS handshakes in flight at once; at the cap accepting pauses until one finishes (> 0)
@@ -125,3 +134,8 @@ handle_idle_timeout_ms = 900000
 # username = "ops"
 # password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
 # access = "full_access"
+
+# Options handed to the storage backend, whose keys the backend defines. The built-in memory store
+# reads none.
+# [store_options]
+# my_backend_key = "value"
