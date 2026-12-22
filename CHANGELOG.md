@@ -33,6 +33,14 @@ has a Migration section. Every release is on
 - `TicketKey`, set with `ticket_key` on either builder or `SAGITTA_TICKET_KEY` for the standalone
   server. Replicas that share one redeem each other's statement tickets, which carry the statement
   encrypted. Without one a ticket is redeemed only where it was issued, as before.
+- `InterceptContext::reexecution`, set when `DoGet` asks an interceptor for a query `GetFlightInfo`
+  already asked it for, so an interceptor that audits reads can record each once.
+
+### Changed
+
+- Rows an interceptor returned at `GetFlightInfo` stay held until a `DoGet` has sent them to the
+  end, so one that fails part-way can be retried within `held_ttl` without running the interceptor
+  again. They were released as soon as `DoGet` started.
 
 ## 0.26.0
 

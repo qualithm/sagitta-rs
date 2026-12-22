@@ -1,7 +1,7 @@
 //! Short-lived store for client statements awaiting their `DoGet`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use arrow_schema::SchemaRef;
@@ -329,13 +329,36 @@ fn handle_id(handle: &[u8]) -> Option<u128> {
   Some(u128::from_be_bytes(bytes))
 }
 
+/// Releases a held result once its stream has ended. Dropped without
+/// [`run`](Self::run), as when the stream fails, it leaves the result held.
+pub(crate) struct Completion {
+  state: Weak<Mutex<State>>,
+  id: u128,
+  forget: bool,
+}
+
+impl Completion {
+  pub(crate) fn run(self) {
+    let Some(state) = self.state.upgrade() else {
+      return;
+    };
+    let mut state = lock(&state);
+    if self.forget {
+      state.remove(self.id);
+    } else {
+      state.release(self.id);
+    }
+    state.publish();
+  }
+}
+
 /// Holds the SQL of each statement issued at `GetFlightInfo` under an
 /// unguessable handle, so tickets and logs carry the handle, never the SQL.
 ///
 /// A statement can be redeemed until it expires, only by the principal that
 /// issued it; to any other it is unknown. An interceptor result produced at
-/// `GetFlightInfo` is held with it for the caller that produced it and handed
-/// out at most once; a result that misses (expired, released, redeemed or
+/// `GetFlightInfo` is held with it for the caller that produced it until it has
+/// been streamed to the end; a result that misses (expired, released, streamed or
 /// produced under another context) is produced again at `DoGet`.
 ///
 /// Under a [`TicketKey`] a handle from [`issue`](Self::issue) also carries the
@@ -432,7 +455,7 @@ impl StatementCache {
     };
     let issued_ctx = self.issued_context(id, ctx);
     let advertised = self.advertised(id);
-    if let Some((query, held)) = self.redeem(id, &issued_ctx, false) {
+    if let Some((query, held)) = self.redeem(id, &issued_ctx) {
       return Some(Redeemed {
         ctx: issued_ctx,
         query,
@@ -594,31 +617,14 @@ impl StatementCache {
   }
 
   /// The SQL `handle` names, and the interceptor result held for `ctx` with
-  /// it, which is taken. `None` when the handle is unknown, expired or was
-  /// issued to another principal.
-  #[cfg(test)]
-  pub(crate) fn get(
+  /// it. Built rows stay held, so a stream of them that breaks can be started
+  /// again, until their [`completion`](Self::completion) or their TTL; a
+  /// stream is taken. `None` when the handle is unknown, expired or was issued
+  /// to another principal.
+  pub(crate) fn redeem(
     &self,
     handle: &[u8],
     ctx: &InterceptContext,
-  ) -> Option<(String, Option<QueryInterception>)> {
-    self.redeem(handle, ctx, false)
-  }
-
-  /// As [`redeem_ticket`](Self::redeem_ticket) for a statement held here, and forget it.
-  pub(crate) fn remove(
-    &self,
-    handle: &[u8],
-    ctx: &InterceptContext,
-  ) -> Option<(String, Option<QueryInterception>)> {
-    self.redeem(handle, ctx, true)
-  }
-
-  fn redeem(
-    &self,
-    handle: &[u8],
-    ctx: &InterceptContext,
-    remove: bool,
   ) -> Option<(String, Option<QueryInterception>)> {
     let id = handle_id(handle)?;
     let now = Instant::now();
@@ -629,7 +635,10 @@ impl StatementCache {
     }
     let mut entry = state.entries.remove(&id)?;
     let held = match &entry.held {
-      Some(held) if &held.ctx == ctx => state.drop_held(&mut entry).map(|h| h.interception),
+      Some(held) if &held.ctx == ctx => match held.interception.replay() {
+        Some(again) => Some(again),
+        None => state.drop_held(&mut entry).map(|h| h.interception),
+      },
       Some(_) => {
         warn!(principal = ?ctx.principal, "interception_handle_caller_mismatch");
         None
@@ -643,11 +652,19 @@ impl StatementCache {
     }
     let query = entry.query.clone();
     state.entries.insert(id, entry);
-    if remove {
-      state.remove(id);
-    }
     state.publish();
     Some((query, held))
+  }
+
+  /// What to do once the result held for the statement `handle` names has been sent whole: release
+  /// it, and forget the statement too when `forget` is set.
+  pub(crate) fn completion(&self, handle: &[u8], forget: bool) -> Option<Completion> {
+    let (id, _) = handle.split_at_checked(HANDLE_LEN)?;
+    Some(Completion {
+      state: Arc::downgrade(&self.state),
+      id: handle_id(id)?,
+      forget,
+    })
   }
 
   /// The limits on what is held.
@@ -731,49 +748,59 @@ mod tests {
       assert!(!handle.windows(6).any(|w| w == b"SELECT"));
       assert!(!String::from_utf8_lossy(handle).contains("secret"));
     }
-    assert_eq!(cache.get(&first, &user("alice")).unwrap().0, sql);
+    assert_eq!(cache.redeem(&first, &user("alice")).unwrap().0, sql);
   }
 
   #[test]
   fn test_unknown_or_malformed_handle_misses() {
     let cache = StatementCache::default();
     cache.insert(&user("alice"), "SELECT 1", None).unwrap();
-    assert!(cache.get(b"SELECT 1", &user("alice")).is_none());
-    assert!(cache.get(&[0; HANDLE_LEN], &user("alice")).is_none());
+    assert!(cache.redeem(b"SELECT 1", &user("alice")).is_none());
+    assert!(cache.redeem(&[0; HANDLE_LEN], &user("alice")).is_none());
   }
 
   #[test]
-  fn test_held_result_taken_once_by_its_caller() {
+  fn test_held_result_is_its_callers_until_streamed_whole() {
     let cache = StatementCache::default();
     let handle = cache
       .insert(&user("alice"), "SELECT 1", Some(interception(3)))
       .unwrap();
 
     // Another principal does not see the statement at all.
-    assert!(cache.get(&handle, &user("mallory")).is_none());
-    assert!(cache.get(&handle, &InterceptContext::default()).is_none());
+    assert!(cache.redeem(&handle, &user("mallory")).is_none());
+    assert!(
+      cache
+        .redeem(&handle, &InterceptContext::default())
+        .is_none()
+    );
     // The same principal under another context gets the statement, not the result.
     let mut read_only = user("alice");
     read_only.read_only = true;
-    assert!(cache.get(&handle, &read_only).unwrap().1.is_none());
+    assert!(cache.redeem(&handle, &read_only).unwrap().1.is_none());
 
-    assert_eq!(rows(cache.get(&handle, &user("alice")).unwrap().1), Some(3));
-    assert!(cache.get(&handle, &user("alice")).unwrap().1.is_none());
+    let alice = user("alice");
+    // Its caller gets the result again until a stream of it ends.
+    assert_eq!(rows(cache.redeem(&handle, &alice).unwrap().1), Some(3));
+    drop(cache.completion(&handle, false));
+    assert_eq!(rows(cache.redeem(&handle, &alice).unwrap().1), Some(3));
+    cache.completion(&handle, false).unwrap().run();
+    assert!(cache.redeem(&handle, &alice).unwrap().1.is_none());
     assert_eq!(cache.held_len(), 0);
     assert_eq!(cache.len(), 1);
   }
 
   #[test]
-  fn test_remove_forgets_the_statement() {
+  fn test_completion_can_forget_the_statement() {
     let cache = StatementCache::default();
     let handle = cache
       .insert(&user("alice"), "SELECT 1", Some(interception(1)))
       .unwrap();
     assert_eq!(
-      rows(cache.remove(&handle, &user("alice")).unwrap().1),
+      rows(cache.redeem(&handle, &user("alice")).unwrap().1),
       Some(1)
     );
-    assert!(cache.get(&handle, &user("alice")).is_none());
+    cache.completion(&handle, true).unwrap().run();
+    assert!(cache.redeem(&handle, &user("alice")).is_none());
     assert_eq!(cache.len(), 0);
   }
 
@@ -806,7 +833,7 @@ mod tests {
       ..StatementCacheLimits::default()
     });
     let handle = cache.insert(&user("alice"), "SELECT 1", None).unwrap();
-    assert!(cache.get(&handle, &user("alice")).is_none());
+    assert!(cache.redeem(&handle, &user("alice")).is_none());
     assert_eq!(cache.len(), 0);
   }
 
@@ -822,7 +849,7 @@ mod tests {
     let handle = cache
       .insert(&user("alice"), "SELECT 1", Some(interception(1)))
       .unwrap();
-    let (query, held) = cache.get(&handle, &user("alice")).unwrap();
+    let (query, held) = cache.redeem(&handle, &user("alice")).unwrap();
     assert_eq!(query, "SELECT 1");
     assert!(held.is_none());
   }
@@ -838,10 +865,10 @@ mod tests {
     let second = cache.insert(&user("a"), "q2", None).unwrap();
     let third = cache.insert(&user("a"), "q3", None).unwrap();
     assert_eq!(cache.len(), 3);
-    assert!(cache.get(&first, &user("a")).is_none());
-    assert!(cache.get(&second, &user("a")).is_some());
-    assert!(cache.get(&third, &user("a")).is_some());
-    assert!(cache.get(&bob, &user("bob")).is_some());
+    assert!(cache.redeem(&first, &user("a")).is_none());
+    assert!(cache.redeem(&second, &user("a")).is_some());
+    assert!(cache.redeem(&third, &user("a")).is_some());
+    assert!(cache.redeem(&bob, &user("bob")).is_some());
   }
 
   #[test]
@@ -852,8 +879,8 @@ mod tests {
     });
     let first = cache.insert(&user("a"), "SELECT", None).unwrap();
     let second = cache.insert(&user("a"), "SELECT", None).unwrap();
-    assert!(cache.get(&first, &user("a")).is_none());
-    assert!(cache.get(&second, &user("a")).is_some());
+    assert!(cache.redeem(&first, &user("a")).is_none());
+    assert!(cache.redeem(&second, &user("a")).is_some());
   }
 
   #[test]
@@ -872,15 +899,15 @@ mod tests {
     let big = cache
       .insert(&user("a"), "big", Some(interception(100_000)))
       .unwrap();
-    assert!(cache.get(&big, &user("a")).unwrap().1.is_none());
+    assert!(cache.redeem(&big, &user("a")).unwrap().1.is_none());
 
     let first = cache.insert(&user("a"), "q1", Some(one)).unwrap();
     let second = cache
       .insert(&user("a"), "q2", Some(interception(1000)))
       .unwrap();
     assert_eq!(cache.held_len(), 1);
-    assert!(cache.get(&first, &user("a")).unwrap().1.is_none());
-    assert!(cache.get(&second, &user("a")).unwrap().1.is_some());
+    assert!(cache.redeem(&first, &user("a")).unwrap().1.is_none());
+    assert!(cache.redeem(&second, &user("a")).unwrap().1.is_some());
   }
 
   #[test]
@@ -902,10 +929,9 @@ mod tests {
       .insert(&user("a"), "q3", Some(interception(3)))
       .unwrap();
     assert_eq!(cache.held_len(), 2);
-    assert!(cache.get(&first, &user("a")).unwrap().1.is_none());
-    assert_eq!(rows(cache.get(&second, &user("a")).unwrap().1), Some(2));
-    assert_eq!(rows(cache.get(&third, &user("a")).unwrap().1), Some(3));
-    assert_eq!(cache.held_len(), 0);
+    assert!(cache.redeem(&first, &user("a")).unwrap().1.is_none());
+    assert_eq!(rows(cache.redeem(&second, &user("a")).unwrap().1), Some(2));
+    assert_eq!(rows(cache.redeem(&third, &user("a")).unwrap().1), Some(3));
   }
 
   fn held_cache(limits: InterceptionLimits) -> StatementCache {
@@ -916,7 +942,7 @@ mod tests {
   }
 
   fn is_held(cache: &StatementCache, handle: &[u8], name: &str) -> bool {
-    cache.get(handle, &user(name)).unwrap().1.is_some()
+    cache.redeem(handle, &user(name)).unwrap().1.is_some()
   }
 
   #[test]
@@ -997,7 +1023,7 @@ mod tests {
     let cache = held_cache(InterceptionLimits::default());
     let handle = cache.insert(&user("a"), "q", Some(result)).unwrap();
     assert!(cache.state.lock().unwrap().held_bytes < 4_096);
-    let held = cache.get(&handle, &user("a")).unwrap().1.unwrap();
+    let held = cache.redeem(&handle, &user("a")).unwrap().1.unwrap();
     let QueryInterception::Batches { batches: held, .. } = held else {
       unreachable!()
     };
@@ -1069,10 +1095,11 @@ mod tests {
       assert_eq!(values()["bytes"], size as f64);
       let second = insert(1000);
       assert_eq!(values()["evictions_total"], 1.0);
-      assert!(cache.get(&first, &a).unwrap().1.is_none());
-      assert!(cache.get(&second, &a).unwrap().1.is_some());
+      assert!(cache.redeem(&first, &a).unwrap().1.is_none());
+      assert!(cache.redeem(&second, &a).unwrap().1.is_some());
+      cache.completion(&second, false).unwrap().run();
       let plain = cache.insert(&a, "q", None).unwrap();
-      assert!(cache.get(&plain, &a).unwrap().1.is_none());
+      assert!(cache.redeem(&plain, &a).unwrap().1.is_none());
       let after = values();
       assert_eq!(
         after["misses_total"], 1.0,
@@ -1088,7 +1115,7 @@ mod tests {
         ..InterceptionLimits::default()
       });
       let handle = expiring.insert(&a, "q", Some(interception(1))).unwrap();
-      assert!(expiring.get(&handle, &a).unwrap().1.is_none());
+      assert!(expiring.redeem(&handle, &a).unwrap().1.is_none());
       assert_eq!(values()["expirations_total"], 1.0);
     });
   }
@@ -1105,7 +1132,8 @@ mod tests {
     assert_eq!(cache.held_len(), 1);
     assert_eq!(cache.len(), 3);
     let (name, handle) = &handles[2];
-    assert!(cache.get(handle, &user(name)).unwrap().1.is_some());
+    assert!(cache.redeem(handle, &user(name)).unwrap().1.is_some());
+    cache.completion(handle, false).unwrap().run();
     let state = cache.state.lock().unwrap();
     assert_eq!((state.held_count, state.held_bytes), (0, 0));
   }
@@ -1123,7 +1151,7 @@ mod tests {
       .insert(&user("a"), "q", Some(interception(1)))
       .unwrap();
     assert_eq!(cache.held_len(), 0);
-    assert_eq!(cache.get(&handle, &user("a")).unwrap().0, "q");
+    assert_eq!(cache.redeem(&handle, &user("a")).unwrap().0, "q");
   }
 
   #[test]
@@ -1140,8 +1168,11 @@ mod tests {
       MemoryStream::try_new(vec![], schema, None).unwrap(),
     ));
     let handle = cache.insert(&user("a"), "q", Some(stream)).unwrap();
-    let held = cache.get(&handle, &user("a")).unwrap().1;
+    let held = cache.redeem(&handle, &user("a")).unwrap().1;
     assert!(matches!(held, Some(QueryInterception::Stream(_))));
+    // It can be read only once, so it is not held any longer.
+    assert!(cache.redeem(&handle, &user("a")).unwrap().1.is_none());
+    assert_eq!(cache.held_len(), 0);
   }
 
   #[test]
@@ -1164,9 +1195,8 @@ mod tests {
   fn test_other_principal_cannot_redeem() {
     let cache = StatementCache::default();
     let handle = cache.insert(&user("alice"), "SELECT 1", None).unwrap();
-    assert!(cache.get(&handle, &user("bob")).is_none());
-    assert!(cache.remove(&handle, &user("bob")).is_none());
-    assert_eq!(cache.get(&handle, &user("alice")).unwrap().0, "SELECT 1");
+    assert!(cache.redeem(&handle, &user("bob")).is_none());
+    assert_eq!(cache.redeem(&handle, &user("alice")).unwrap().0, "SELECT 1");
   }
 
   #[test]
@@ -1178,7 +1208,7 @@ mod tests {
     let kept = cache.insert(&user("a"), "SELECT 1", None).unwrap();
     let err = cache.insert(&user("a"), "SELECT 12345", None).unwrap_err();
     assert_eq!(reason(err), "STATEMENT_TOO_LARGE");
-    assert!(cache.get(&kept, &user("a")).is_some());
+    assert!(cache.redeem(&kept, &user("a")).is_some());
   }
 
   #[test]
@@ -1191,8 +1221,8 @@ mod tests {
     let b = cache.insert(&user("b"), "q2", None).unwrap();
     let err = cache.insert(&user("c"), "q3", None).unwrap_err();
     assert_eq!(reason(err), "TOO_MANY_STATEMENTS");
-    assert!(cache.get(&a, &user("a")).is_some());
-    assert!(cache.get(&b, &user("b")).is_some());
+    assert!(cache.redeem(&a, &user("a")).is_some());
+    assert!(cache.redeem(&b, &user("b")).is_some());
 
     // Freeing a slot lets a new statement in.
     cache.discard(&a);
@@ -1208,7 +1238,7 @@ mod tests {
     let a = cache.insert(&user("a"), "SELECT", None).unwrap();
     let err = cache.insert(&user("b"), "SELECT", None).unwrap_err();
     assert_eq!(reason(err), "TOO_MANY_STATEMENTS");
-    assert!(cache.get(&a, &user("a")).is_some());
+    assert!(cache.redeem(&a, &user("a")).is_some());
     assert!(cache.insert(&user("b"), "SEL", None).is_ok());
   }
 

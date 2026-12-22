@@ -229,8 +229,9 @@ fn server(secret: &str) -> sagitta::Result<Sagitta> {
 The standalone server reads it from `SAGITTA_TICKET_KEY`. Make one with `openssl rand -base64 32`
 and keep it in your secret store. The ticket then carries the statement encrypted, and still only
 the principal that issued it can redeem it, for five minutes. A replica that did not issue the
-ticket asks the interceptor again. A statement over about 64 KiB is not carried, so its ticket stays
-with its issuer. Changing the key refuses the other replicas' tickets issued before it.
+ticket asks the interceptor again, with `InterceptContext::reexecution` set. A statement over about
+64 KiB is not carried, so its ticket stays with its issuer. Changing the key refuses the other
+replicas' tickets issued before it.
 
 Prepared statements and sessions stay in one process with or without a key.
 

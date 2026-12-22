@@ -8030,14 +8030,18 @@ mod tests {
     assert!(err.message().contains("delete refused"), "{err}");
 
     // Every prepared path saw the authenticated caller; only the create asked
-    // for the schema alone.
+    // for the schema alone, and only the second DoGet asked again.
     let creating = InterceptContext {
       schema_only: true,
       ..caller("bob")
     };
+    let again = InterceptContext {
+      reexecution: true,
+      ..caller("bob")
+    };
     assert_eq!(
       recorder.seen.lock().unwrap().clone(),
-      vec![creating, caller("bob"), caller("bob"), caller("bob")]
+      vec![creating, caller("bob"), again, caller("bob")]
     );
   }
 
