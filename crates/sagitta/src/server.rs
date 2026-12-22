@@ -348,6 +348,23 @@ impl Sagitta {
     self.drain(None, signal).await
   }
 
+  /// Build and start the server on `listener`, serving until `signal` completes.
+  ///
+  /// The configured `listen_addr` must still be valid, but is not used. Bind the listener yourself to know its port before
+  /// the server starts, as a test on port 0 does, or to serve on a socket another process handed
+  /// over. Shutdown drains as [`Self::serve_with_shutdown`] describes.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the configuration is invalid or TLS configuration fails.
+  pub async fn serve_with_listener(
+    self,
+    listener: TcpListener,
+    signal: impl Future<Output = ()> + Send,
+  ) -> anyhow::Result<()> {
+    self.drain(Some(listener), signal).await
+  }
+
   /// [`Self::run`] until `signal` completes, then let the drain run for at most the shutdown
   /// timeout.
   async fn drain(
@@ -828,6 +845,8 @@ type TlsConn = tokio_rustls::server::TlsStream<LimitedStream>;
 
 /// Why a TLS handshake did not complete.
 enum HandshakeFailure {
+  /// The peer closed the connection before it sent a byte, as a TCP health check does.
+  Unused,
   /// The handshake itself failed, e.g. a missing or invalid client certificate under mTLS.
   Failed(io::Error),
   /// The peer did not finish the handshake in time.
@@ -957,11 +976,15 @@ impl<L: Accept> TlsIncoming<L> {
     let acceptor = self.tls.acceptor();
     let timeout = self.options.handshake_timeout;
     self.handshakes.push(HandshakeTask(tokio::spawn(async move {
-      let result = match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
-        Ok(Ok(tls_stream)) => Ok(tls_stream),
-        Ok(Err(error)) => Err(HandshakeFailure::Failed(error)),
-        Err(_) => Err(HandshakeFailure::TimedOut),
+      let handshake = async {
+        if !matches!(stream.inner.peek(&mut [0]).await, Ok(1..)) {
+          return Err(HandshakeFailure::Unused);
+        }
+        let accepted = acceptor.accept(stream).await;
+        accepted.map_err(HandshakeFailure::Failed)
       };
+      let result = tokio::time::timeout(timeout, handshake).await;
+      let result = result.unwrap_or(Err(HandshakeFailure::TimedOut));
       (peer_addr, result)
     })));
   }
@@ -969,6 +992,7 @@ impl<L: Accept> TlsIncoming<L> {
   fn log_failure(&mut self, peer_addr: SocketAddr, failure: &HandshakeFailure) {
     let now = Instant::now();
     match failure {
+      HandshakeFailure::Unused => tracing::debug!(%peer_addr, "tls_connection_unused"),
       HandshakeFailure::Failed(error) => {
         if let Some(suppressed) = self.warnings.handshake_failed.admit(now) {
           tracing::warn!(%peer_addr, %error, suppressed, "tls_handshake_failed");
@@ -2816,6 +2840,50 @@ mod tests {
     listener.server.abort();
   }
 
+  /// A connection closed before it sends a byte, as a TCP health check does, warns of nothing. One
+  /// that sends something other than TLS does.
+  #[tokio::test]
+  async fn test_only_a_connection_that_sent_something_warns_of_a_failed_handshake() {
+    use tokio::io::AsyncWriteExt;
+
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+      .with_max_level(tracing::Level::DEBUG)
+      .with_writer(log.clone())
+      .with_ansi(false)
+      .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // As `record`: with one subscriber alive another test's thread can turn an event off here.
+    let _second = tracing::dispatcher::Dispatch::new(tracing_subscriber::registry());
+    let logged = |event: &'static str| {
+      let log = log.clone();
+      async move {
+        let found = async {
+          loop {
+            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            if text.contains(event) {
+              return text;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+          }
+        };
+        let found = tokio::time::timeout(Duration::from_secs(5), found).await;
+        found.unwrap_or_else(|_| panic!("{event} was not logged"))
+      }
+    };
+
+    let listener = spawn_tls_listener(|l| l, test_options(Duration::from_secs(60), 0)).await;
+    drop(TcpStream::connect(listener.addr).await.unwrap());
+    let text = logged("tls_connection_unused").await;
+    assert!(!text.contains("WARN"), "{text}");
+
+    let mut malformed = TcpStream::connect(listener.addr).await.unwrap();
+    malformed.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let text = logged("tls_handshake_failed").await;
+    assert!(text.contains("WARN"), "{text}");
+    listener.server.abort();
+  }
+
   /// A connection past `max_connections` is dropped, the pending handshake holding its permit.
   #[tokio::test]
   async fn test_connection_over_limit_is_dropped() {
@@ -3097,8 +3165,9 @@ mod tests {
     (builder, token)
   }
 
-  /// `serve_with_shutdown` returns soon after its signal completes, without waiting out the
-  /// shutdown timeout, on the plain and the connection-limited listener.
+  /// `serve_with_shutdown` and `serve_with_listener`, which serves on the listener it is given,
+  /// return soon after their signal completes, without waiting out the shutdown timeout, on the plain
+  /// and the connection-limited listener.
   #[tokio::test]
   async fn test_serve_with_shutdown_returns_after_signal() {
     for max_connections in [0, 4] {
@@ -3110,7 +3179,7 @@ mod tests {
       let server = tokio::spawn(
         Sagitta::builder()
           .config(config)
-          .drain(Some(listener), async {
+          .serve_with_listener(listener, async {
             let _ = stopped.await;
           }),
       );

@@ -12,6 +12,23 @@ has a Migration section. Every release is on
   the server's name, version and whether it is read-only. Anything left alone keeps sagitta's answer.
 - `Sagitta::xdbc_type_info` and `SagittaServiceBuilder::xdbc_type_info` replace the types
   `GetXdbcTypeInfo` lists.
+- `Sagitta::serve_with_listener` serves on a listener the caller has bound, so a test on port 0 knows
+  its port before the server starts.
+- The `cli` feature, on by default, holds what only the `sagitta` binary needs: `clap`,
+  `tracing-subscriber` and the check of `logging.level`. An embedder can leave it out with
+  `default-features = false`.
+
+### Changed
+
+- sagitta asks for only the `tokio` and `datafusion` features it uses. `datafusion`'s `parquet` and
+  `compression` are no longer among them.
+- A TLS connection closed before it sends a byte, as a TCP health check does, is logged at `DEBUG` as
+  `tls_connection_unused`, no longer at `WARN` as a failed handshake.
+
+### Migration
+
+- A crate that relied on sagitta to turn on a `tokio` or `datafusion` feature must ask for it on its
+  own dependency: `parquet` to read Parquet files with `datafusion`, for example.
 
 ## 0.31.2
 
