@@ -4,6 +4,18 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.31.2
+
+### Security
+
+- A batch sent to an existing dataset, by `DoPut` or the demo store exchange, is also counted by what
+  storing it adds: the nulls of each nullable column it leaves out, and a cast to a wider type. That
+  may not pass `server.max_decompressed_message_bytes`, and counts toward
+  `server.max_decoded_stream_bytes`. A client that writes a few columns of a wide dataset may need to
+  send fewer rows in each batch and each stream, or higher limits.
+- `DoPut` now calls `Store::get_schema` before it hands the batches to the store, and fails when that
+  fails for any reason but a missing dataset.
+
 ## 0.31.1
 
 ### Security

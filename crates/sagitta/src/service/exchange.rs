@@ -10,7 +10,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info};
 
 use crate::interceptor::InterceptContext;
-use crate::service::flight::ingest_to_completion;
+use crate::service::flight::{Decoded, ingest_to_completion};
 use crate::service::{BoxedFlightStream, SagittaService, stream_read_status};
 use crate::{DataPath, FlightDescriptorExt};
 
@@ -121,9 +121,12 @@ impl SagittaService {
         // Echo mode: decode incoming data and return it back
         info!(path = %path, "echo exchange");
 
-        let (schema, batches) = self
+        let decoded = self
           .decode_flight_stream(first, stream, "flight data")
           .await?;
+        let Decoded {
+          schema, batches, ..
+        } = decoded;
         let schema = schema
           .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
@@ -168,9 +171,13 @@ impl SagittaService {
           .await
           .map_err(Status::from)?;
 
-        let (schema, batches) = self
+        let decoded = self
           .decode_flight_stream(first, stream, "flight data")
           .await?;
+        self.check_stored(&data_path, &decoded).await?;
+        let Decoded {
+          schema, batches, ..
+        } = decoded;
         let schema = schema
           .ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
 
@@ -1079,5 +1086,61 @@ mod tests {
         "{err}"
       );
     }
+  }
+
+  /// A store exchange counts the columns a client leaves out, as a put does.
+  #[tokio::test]
+  async fn test_store_exchange_counts_left_out_columns() {
+    use arrow_schema::{DataType, Field, Schema};
+
+    let store = Arc::new(crate::MemoryStore::new());
+    let table = Schema::new(vec![
+      null_rows(1).schema().field(0).clone(),
+      Field::new("wide", DataType::FixedSizeBinary(1_000), true),
+    ]);
+    let path = DataPath::new(vec!["wide".to_string()]);
+    crate::Store::put(store.as_ref(), path, Arc::new(table), vec![])
+      .await
+      .unwrap();
+    let service = SagittaService::builder(store)
+      .build()
+      .await
+      .with_ipc_limits(crate::IpcLimits {
+        max_decompressed_message_bytes: 64 * 1024,
+        ..crate::IpcLimits::default()
+      });
+    for (rows, fits) in [(10, true), (1_000, false)] {
+      let segments = ["exchange", "store", "wide"].map(str::to_string);
+      let descriptor = FlightDescriptor::new_path(segments.to_vec());
+      let messages = futures::stream::iter(batch_messages(descriptor, &null_rows(rows)));
+      let result = service
+        .do_exchange_inner(messages, &InterceptContext::default())
+        .await;
+      assert_eq!(result.is_ok(), fits, "{rows} rows: {:?}", result.err());
+    }
+  }
+
+  /// The columns count for a caller whose own store does not show them the table.
+  #[tokio::test]
+  async fn test_store_exchange_counts_columns_the_caller_cannot_read() {
+    use arrow_schema::{DataType, Field, Schema};
+
+    let (service, inner, _, _, _) = scoped_service().await;
+    let service = service.with_ipc_limits(crate::IpcLimits {
+      max_decompressed_message_bytes: 64 * 1024,
+      ..crate::IpcLimits::default()
+    });
+    let column = null_rows(1).schema().field(0).clone();
+    let wide = Field::new("wide", DataType::FixedSizeBinary(1_000), true);
+    let table = Arc::new(Schema::new(vec![column, wide]));
+    inner.put(billing(), table, vec![]).await.unwrap();
+    let segments = ["exchange", "store", "test", "billing"].map(str::to_string);
+    let descriptor = FlightDescriptor::new_path(segments.to_vec());
+    let messages = futures::stream::iter(batch_messages(descriptor, &null_rows(1_000)));
+    let err = service
+      .do_exchange_inner(messages, &caller("bob"))
+      .await
+      .expect_err("too many rows");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
   }
 }

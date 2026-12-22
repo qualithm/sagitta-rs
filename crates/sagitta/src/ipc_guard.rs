@@ -6,9 +6,11 @@ use arrow_array::RecordBatch;
 use arrow_flight::FlightData;
 use arrow_flight::error::FlightError;
 use arrow_ipc::{MessageHeader, root_as_message};
+use arrow_schema::Schema;
 use futures::{Stream, StreamExt};
 
 use crate::expanded::{Measured, VALUE_BYTES, expanded_bytes};
+use crate::stored::stored_gain;
 
 /// tonic's default limit on one decoded request message.
 const MAX_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -83,6 +85,47 @@ impl IpcLimits {
       )));
     }
     Ok(total)
+  }
+
+  /// Checks what storing `batches` in a table of `table`'s columns adds to them against both limits,
+  /// given the bytes they `expanded` to and the bytes `received` for them.
+  ///
+  /// # Errors
+  ///
+  /// Returns a protocol error naming the limit passed.
+  pub(crate) fn check_stored(
+    &self,
+    batches: &[RecordBatch],
+    table: &Schema,
+    expanded: u64,
+    received: u64,
+  ) -> Result<(), FlightError> {
+    let cap = self.max_decompressed_message_bytes;
+    let budget = self.stream_limit(received);
+    let mut total = expanded;
+    for batch in batches {
+      let gained = stored_gain(batch, table, cap);
+      if gained == u64::MAX {
+        return Err(FlightError::ProtocolError(
+          "ipc message has a column that is too large to convert to its type in the table, or \
+           can't be: send it as that type"
+            .to_string(),
+        ));
+      }
+      total = total.saturating_add(gained);
+      let (over, what) = if gained > cap {
+        (cap, "message")
+      } else if total > budget {
+        (budget, "stream")
+      } else {
+        continue;
+      };
+      return Err(FlightError::ProtocolError(format!(
+        "ipc {what} holds over {over} bytes once its rows are stored with the table's columns: send \
+         fewer rows in each {what}"
+      )));
+    }
+    Ok(())
   }
 }
 
