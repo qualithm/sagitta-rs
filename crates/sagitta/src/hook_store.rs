@@ -29,6 +29,7 @@ pub(crate) struct HookStore {
   failures: Mutex<HashMap<&'static str, (usize, Failure)>>,
   batches: Mutex<Option<BatchStream>>,
   hidden: AtomicBool,
+  uncounted: AtomicBool,
   gates: Mutex<HashMap<&'static str, Arc<Gate>>>,
 }
 
@@ -71,6 +72,19 @@ impl HookStore {
     self.hidden.store(true, Ordering::Relaxed);
   }
 
+  /// Report every later dataset's totals as unknown.
+  pub(crate) fn forget_totals(&self) {
+    self.uncounted.store(true, Ordering::Relaxed);
+  }
+
+  fn reported(&self, mut dataset: Dataset) -> Dataset {
+    if self.uncounted.load(Ordering::Relaxed) {
+      dataset.total_records = None;
+      dataset.total_bytes = None;
+    }
+    dataset
+  }
+
   /// Hold the next call of `method` at the gate returned.
   pub(crate) fn gate(&self, method: &'static str) -> Arc<Gate> {
     let gate = Arc::new(Gate::default());
@@ -102,12 +116,13 @@ impl HookStore {
 impl Store for HookStore {
   async fn list(&self, schema_filter: Option<&str>) -> Result<Vec<Dataset>> {
     self.check("list")?;
-    self.inner.list(schema_filter).await
+    let datasets = self.inner.list(schema_filter).await?;
+    Ok(datasets.into_iter().map(|d| self.reported(d)).collect())
   }
   async fn get(&self, path: &DataPath) -> Result<Dataset> {
     self.check("get")?;
     self.pass("get").await;
-    self.inner.get(path).await
+    self.inner.get(path).await.map(|d| self.reported(d))
   }
   async fn get_schema(&self, path: &DataPath) -> Result<SchemaRef> {
     self.check("get_schema")?;

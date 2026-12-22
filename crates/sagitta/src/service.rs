@@ -1190,8 +1190,8 @@ impl SagittaService {
       .map_err(|e| crate::error::internal_status(format!("failed to encode schema: {e}")))?
       .with_descriptor(descriptor)
       .with_endpoint(endpoint)
-      .with_total_records(stored.total_records as i64)
-      .with_total_bytes(stored.total_bytes as i64);
+      .with_total_records(flight_total(stored.total_records))
+      .with_total_bytes(flight_total(stored.total_bytes));
 
     Ok(info)
   }
@@ -2002,6 +2002,11 @@ fn criteria_prefix(expression: &str) -> Vec<&str> {
 
 /// The largest statement command a FlightInfo echoes back as its descriptor.
 const MAX_ECHOED_COMMAND_BYTES: usize = 64 * 1024;
+
+/// A dataset's total as `FlightInfo` carries it: `-1` for one the store does not know.
+fn flight_total(total: Option<u64>) -> i64 {
+  total.map_or(-1, |total| i64::try_from(total).unwrap_or(i64::MAX))
+}
 
 /// Refuse a read-only caller with `PERMISSION_DENIED`.
 #[allow(clippy::result_large_err)]
@@ -3189,6 +3194,38 @@ mod tests {
 
     // Should return empty
     assert!(flights.is_empty());
+  }
+
+  #[tokio::test]
+  async fn test_unknown_totals_are_minus_one_on_the_wire() {
+    let store = Arc::new(crate::hook_store::HookStore::default());
+    let path = DataPath::from(vec!["test", "integers"]);
+    let fixture = crate::MemoryStore::with_test_fixtures();
+    let schema = fixture.get_schema(&path).await.unwrap();
+    store.inner.put(path, schema, vec![]).await.unwrap();
+    let (service, _, token) = service_with_auth(store.clone()).await;
+    let descriptor = || {
+      let path = vec!["test".to_string(), "integers".to_string()];
+      token_request(FlightDescriptor::new_path(path), &token)
+    };
+
+    // A store that knows its table is empty says so.
+    let known = service.get_flight_info(descriptor()).await.unwrap();
+    let known = known.into_inner();
+    assert_eq!((known.total_records, known.total_bytes), (0, 0));
+
+    store.forget_totals();
+    let info = service.get_flight_info(descriptor()).await.unwrap();
+    let listed = service
+      .list_flights(token_request(Criteria::default(), &token))
+      .await
+      .unwrap();
+    let mut infos: Vec<FlightInfo> = listed.into_inner().try_collect().await.unwrap();
+    assert_eq!(infos.len(), 1);
+    infos.push(info.into_inner());
+    for info in infos {
+      assert_eq!((info.total_records, info.total_bytes), (-1, -1));
+    }
   }
 
   #[tokio::test]
@@ -4991,7 +5028,7 @@ mod tests {
     assert!(store.contains(&path).await.unwrap());
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 3);
+    assert_eq!(info.total_records, Some(3));
   }
 
   #[tokio::test]
@@ -5488,7 +5525,7 @@ mod tests {
             rows += batch.num_rows();
           }
           let stored = store.get(&DataPath::new(descriptor.path)).await.unwrap();
-          assert_eq!(stored.total_records, rows, "{name}");
+          assert_eq!(stored.total_records, Some(rows as u64), "{name}");
           let schema = decoder.schema().unwrap();
           assert_eq!(stored.schema.fields(), schema.fields(), "{name}");
         }
@@ -7739,7 +7776,7 @@ mod tests {
     let store = Arc::new(crate::MemoryStore::with_test_fixtures());
     let path = DataPath::from(vec!["test", "strings"]);
     let rows = store.get(&path).await.unwrap().total_records;
-    assert!(rows > 0);
+    assert!(rows > Some(0));
     let (service, _, token) = service_with_auth(store.clone()).await;
 
     let begun = begin_transaction(&service, &token).await;
@@ -9327,7 +9364,7 @@ mod tests {
     // Verify data was written to store
     let dest_path = DataPath::from(vec!["dest", "table"]);
     assert!(store.contains(&dest_path).await.unwrap());
-    assert_eq!(store.get(&dest_path).await.unwrap().total_records, 5);
+    assert_eq!(store.get(&dest_path).await.unwrap().total_records, Some(5));
   }
 
   #[tokio::test]
@@ -9727,8 +9764,8 @@ mod tests {
     DataPath::new(vec!["test".to_string(), "billing".to_string()])
   }
 
-  async fn row_count(store: &Arc<dyn crate::Store>, path: &DataPath) -> Option<usize> {
-    store.get(path).await.ok().map(|d| d.total_records)
+  async fn row_count(store: &Arc<dyn crate::Store>, path: &DataPath) -> Option<u64> {
+    store.get(path).await.ok().and_then(|d| d.total_records)
   }
 
   #[tokio::test]
@@ -10122,10 +10159,10 @@ mod tests {
   }
 
   /// Wait for the dataset at `path` to hold `rows` rows.
-  async fn assert_becomes(store: &crate::hook_store::HookStore, path: &DataPath, rows: usize) {
+  async fn assert_becomes(store: &crate::hook_store::HookStore, path: &DataPath, rows: u64) {
     for _ in 0..200 {
       if let Ok(dataset) = store.inner.get(path).await
-        && dataset.total_records == rows
+        && dataset.total_records == Some(rows)
       {
         return;
       }

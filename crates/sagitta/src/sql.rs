@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::DataPath;
 use crate::Store;
-use crate::store::{lock_table, store_for_caller};
+use crate::store::{Dataset, ScanRequest, lock_table, store_for_caller};
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_flight::error::FlightError;
 use arrow_flight::sql::{
@@ -479,6 +479,23 @@ fn conform_batches(batches: &[RecordBatch], schema: &SchemaRef) -> SqlResult<Vec
     .collect()
 }
 
+/// The rows removing all of `dataset` affects, or Flight SQL's `-1` when its store does not know:
+/// counting them would read the whole table.
+fn affected_total(dataset: &Dataset) -> i64 {
+  dataset.total_records.map_or(-1, |total| total as i64)
+}
+
+/// The rows of the dataset at `path`, by a scan that reads no column.
+async fn count_rows(store: &Arc<dyn Store>, path: &DataPath) -> SqlResult<i64> {
+  let request = ScanRequest::new(Some(&[]), &[], None);
+  let mut stream = store.scan_stream(path, &request).await?;
+  let mut rows = 0;
+  while let Some(batch) = futures::StreamExt::next(&mut stream).await {
+    rows += batch.map_err(sql_error)?.num_rows() as i64;
+  }
+  Ok(rows)
+}
+
 /// Result of executing a SQL query via `CommandStatementQuery`.
 #[derive(Debug)]
 pub struct QueryResult {
@@ -493,7 +510,8 @@ pub struct QueryResult {
 /// Result of executing a SQL update (INSERT, UPDATE, DELETE).
 #[derive(Debug)]
 pub struct UpdateResult {
-  /// Number of records affected.
+  /// Number of records affected, or `-1` when the store does not know how many a `DELETE` or
+  /// `TRUNCATE` of the whole table removed.
   pub record_count: i64,
 }
 
@@ -1606,10 +1624,6 @@ impl SqlEngine {
             Ok((path, record_count))
           }
           WriteOp::Update => {
-            let info = store
-              .get(&path)
-              .await
-              .map_err(|e| table_error(e, path.to_string()))?;
             let schema = store
               .get_schema(&path)
               .await
@@ -1627,7 +1641,7 @@ impl SqlEngine {
             let modified_df = ctx.execute_logical_plan(plan).await.map_err(sql_error)?;
             let mut modified_batches = modified_df.collect().await.map_err(sql_error)?;
 
-            let mut affected_count: i64 = 0;
+            let mut record_count = 0;
             if has_filter {
               for batch in &mut modified_batches {
                 let match_idx = batch.num_columns() - 1;
@@ -1638,22 +1652,18 @@ impl SqlEngine {
                   .ok_or_else(|| {
                     SqlError::Internal("UPDATE match column is not boolean".to_string())
                   })?;
-                affected_count += matched.true_count() as i64;
+                record_count += matched.true_count() as i64;
                 let keep: Vec<usize> = (0..match_idx).collect();
                 *batch = batch
                   .project(&keep)
                   .map_err(|e| SqlError::Internal(e.to_string()))?;
               }
+            } else {
+              record_count = modified_batches.iter().map(|b| b.num_rows() as i64).sum();
             }
 
             let modified_batches = conform_batches(&modified_batches, &schema)?;
             store.put(path.clone(), schema, modified_batches).await?;
-
-            let record_count = if has_filter {
-              affected_count
-            } else {
-              info.total_records as i64
-            };
 
             info!(
                 path = %path,
@@ -1672,10 +1682,9 @@ impl SqlEngine {
               .get_schema(&path)
               .await
               .map_err(|e| table_error(e, path.to_string()))?;
-            let old_count = info.total_records as i64;
-
             if Self::dml_filter(input)?.is_none() {
               // DELETE without WHERE: remove all rows
+              let old_count = affected_total(&info);
               store.truncate(&path).await?;
 
               info!(
@@ -1697,6 +1706,10 @@ impl SqlEngine {
             let new_count: i64 = surviving_batches.iter().map(|b| b.num_rows() as i64).sum();
             // Survivors are exactly the non-matching rows, so the difference
             // is the number of rows that matched.
+            let old_count = match info.total_records {
+              Some(total) => total as i64,
+              None => count_rows(store, &path).await?,
+            };
             let deleted_count = old_count - new_count;
 
             let surviving_batches = conform_batches(&surviving_batches, &schema)?;
@@ -1715,7 +1728,7 @@ impl SqlEngine {
               .get(&path)
               .await
               .map_err(|e| table_error(e, path.to_string()))?;
-            let old_count = info.total_records as i64;
+            let old_count = affected_total(&info);
 
             store.truncate(&path).await?;
 
@@ -5433,6 +5446,33 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_affected_rows_when_the_store_does_not_know_its_totals() {
+    let store = Arc::new(HookStore::default());
+    store.forget_totals();
+    let engine = SqlEngine::new(store, "default", "test").await;
+    let run = async |sql: &str| {
+      let cmd = CommandStatementUpdate {
+        query: sql.to_string(),
+        transaction_id: None,
+      };
+      engine.execute_statement_update(&cmd).await.unwrap()
+    };
+    run("CREATE TABLE t (id BIGINT)").await;
+    run("INSERT INTO t VALUES (1), (2), (3), (4)").await;
+
+    assert_eq!(run("UPDATE t SET id = id + 1").await.record_count, 4);
+    assert_eq!(
+      run("UPDATE t SET id = 0 WHERE id = 2").await.record_count,
+      1
+    );
+    assert_eq!(run("DELETE FROM t WHERE id > 3").await.record_count, 2);
+    // Counting what these remove would read the whole table.
+    assert_eq!(run("DELETE FROM t").await.record_count, -1);
+    run("INSERT INTO t VALUES (1)").await;
+    assert_eq!(run("TRUNCATE TABLE t").await.record_count, -1);
+  }
+
+  #[tokio::test]
   async fn test_execute_delete_all_rows() {
     let engine = create_test_engine().await;
 
@@ -7998,7 +8038,7 @@ mod tests {
     let skipped = create("CREATE TABLE IF NOT EXISTS late AS SELECT 1 AS id").await;
     assert_eq!(skipped.unwrap().record_count, 0);
     let late = DataPath::new(vec!["late".to_string()]);
-    assert_eq!(store.inner.get(&late).await.unwrap().total_records, 0);
+    assert_eq!(store.inner.get(&late).await.unwrap().total_records, Some(0));
   }
 
   #[tokio::test]
@@ -9153,7 +9193,7 @@ mod tests {
       .get(&DataPath::new(vec!["dest_table".to_string()]))
       .await;
     assert!(info_before.is_ok());
-    assert_eq!(info_before.unwrap().total_records, 0);
+    assert_eq!(info_before.unwrap().total_records, Some(0));
 
     // INSERT...SELECT from test.integers
     let insert_query = "INSERT INTO dest_table SELECT id, value FROM test.integers WHERE id < 10";
@@ -9171,7 +9211,7 @@ mod tests {
       .get(&DataPath::new(vec!["dest_table".to_string()]))
       .await
       .unwrap();
-    assert_eq!(info_after.total_records, 10);
+    assert_eq!(info_after.total_records, Some(10));
   }
 
   #[tokio::test]
@@ -9203,7 +9243,7 @@ mod tests {
       .get(&DataPath::new(vec!["copy_table".to_string()]))
       .await
       .unwrap();
-    assert_eq!(info.total_records, 100);
+    assert_eq!(info.total_records, Some(100));
   }
 
   // ===== TRUNCATE TABLE Tests =====
@@ -9224,7 +9264,7 @@ mod tests {
     // Verify table has data
     let path = DataPath::new(vec!["truncate_test".to_string()]);
     let info_before = store.get(&path).await.unwrap();
-    assert_eq!(info_before.total_records, 50);
+    assert_eq!(info_before.total_records, Some(50));
 
     // Truncate the table
     let cmd = CommandStatementUpdate {
@@ -9238,7 +9278,7 @@ mod tests {
 
     // Verify table is now empty
     let info_after = store.get(&path).await.unwrap();
-    assert_eq!(info_after.total_records, 0);
+    assert_eq!(info_after.total_records, Some(0));
 
     // Schema should still exist
     let schema = store.get_schema(&path).await.unwrap();
@@ -9270,7 +9310,7 @@ mod tests {
     // Verify empty
     let path = DataPath::new(vec!["truncate_test2".to_string()]);
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 0);
+    assert_eq!(info.total_records, Some(0));
   }
 
   #[tokio::test]

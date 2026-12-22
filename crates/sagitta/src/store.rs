@@ -59,7 +59,8 @@ impl<'a> ScanRequest<'a> {
 ///
 /// let path = DataPath::new(vec!["sales".to_string()]);
 /// let dataset = Dataset::new(path, SchemaRef::new(Schema::empty())).with_total_records(3);
-/// assert_eq!(dataset.total_records, 3);
+/// assert_eq!(dataset.total_records, Some(3));
+/// assert_eq!(dataset.total_bytes, None);
 /// ```
 ///
 /// ```compile_fail,E0639
@@ -68,8 +69,8 @@ impl<'a> ScanRequest<'a> {
 /// let dataset = Dataset {
 ///   path: DataPath::new(vec!["sales".to_string()]),
 ///   schema: SchemaRef::new(Schema::empty()),
-///   total_records: 0,
-///   total_bytes: 0,
+///   total_records: None,
+///   total_bytes: None,
 ///   created_at: None,
 ///   updated_at: None,
 ///   tags: Default::default(),
@@ -82,10 +83,11 @@ pub struct Dataset {
   pub path: DataPath,
   /// The Arrow schema.
   pub schema: SchemaRef,
-  /// Total number of records.
-  pub total_records: usize,
-  /// Total size in bytes (approximate).
-  pub total_bytes: usize,
+  /// Total number of records, or `None` when the store does not know it cheaply. A client gets
+  /// Flight's `-1`, unknown, rather than a count it could read as an empty table.
+  pub total_records: Option<u64>,
+  /// Total size in bytes (approximate), or `None` when unknown.
+  pub total_bytes: Option<u64>,
   /// Unix timestamp (seconds) when the dataset was created, if known.
   pub created_at: Option<i64>,
   /// Unix timestamp (seconds) when the dataset was last modified, if known.
@@ -95,13 +97,13 @@ pub struct Dataset {
 }
 
 impl Dataset {
-  /// The dataset at `path`, with no records, times or tags.
+  /// The dataset at `path`, with its totals and times unknown and no tags.
   pub fn new(path: DataPath, schema: SchemaRef) -> Self {
     Self {
       path,
       schema,
-      total_records: 0,
-      total_bytes: 0,
+      total_records: None,
+      total_bytes: None,
       created_at: None,
       updated_at: None,
       tags: HashMap::new(),
@@ -110,15 +112,15 @@ impl Dataset {
 
   /// Set the number of records.
   #[must_use]
-  pub fn with_total_records(mut self, total_records: usize) -> Self {
-    self.total_records = total_records;
+  pub fn with_total_records(mut self, total_records: u64) -> Self {
+    self.total_records = Some(total_records);
     self
   }
 
   /// Set the approximate size in bytes.
   #[must_use]
-  pub fn with_total_bytes(mut self, total_bytes: usize) -> Self {
-    self.total_bytes = total_bytes;
+  pub fn with_total_bytes(mut self, total_bytes: u64) -> Self {
+    self.total_bytes = Some(total_bytes);
     self
   }
 
@@ -266,6 +268,12 @@ pub trait Store: Send + Sync {
   /// criteria here and matches the rest itself, so a store may also ignore the
   /// filter and return every dataset. Listing every schema of the SQL catalog
   /// takes `None`.
+  ///
+  /// This must be cheap: `ListFlights` and `GetTables` call it, and so does
+  /// planning a SQL statement, at `GetFlightInfo` and again at `DoGet` when
+  /// [`for_caller`](Self::for_caller) returns a store. Read no data to answer it,
+  /// and leave [`Dataset::total_records`] and [`Dataset::total_bytes`] `None`
+  /// where the store does not keep them.
   ///
   /// # Errors
   ///
