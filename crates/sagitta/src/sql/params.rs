@@ -4,13 +4,17 @@ use std::borrow::Borrow;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::array::{ArrayData, make_array};
+use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use datafusion::arrow::error::ArrowError;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, Tokenizer};
 
+use crate::expanded::{Measured, expanded_bytes};
 use crate::sql::{SqlError, SqlResult};
 
 /// A statement whose placeholders are all DataFusion's numbered `$N` form.
@@ -127,7 +131,117 @@ pub(crate) fn check_columns(
   Ok(())
 }
 
-/// Each row of `batches` as one typed value per column, in order.
+/// The most memory the values of one parameterised call may take, and of all the bindings one
+/// principal holds, in bytes.
+pub(crate) const MAX_PARAMETER_BYTES: usize = 64 * 1024 * 1024;
+
+/// What reading a row out of a nested column costs for each field below it: a struct, list or map
+/// value is an array of its own.
+const NESTED_FIELD_BYTES: usize = 256;
+
+/// The memory the rows of `batches` take as typed values.
+///
+/// # Errors
+///
+/// Returns [`SqlError::InvalidCommand`] when that is over [`MAX_PARAMETER_BYTES`].
+pub(crate) fn parameter_bytes(batches: &[impl Borrow<RecordBatch>]) -> SqlResult<usize> {
+  let over = || {
+    SqlError::InvalidCommand(format!(
+      "the parameter rows take over {MAX_PARAMETER_BYTES} bytes: send them in several calls"
+    ))
+  };
+  let mut total: usize = 0;
+  let mut measured = Measured::default();
+  for batch in batches {
+    let batch: &RecordBatch = batch.borrow();
+    let values = expanded_bytes(batch, MAX_PARAMETER_BYTES as u64, &mut measured)
+      .and_then(|bytes| usize::try_from(bytes).ok())
+      .ok_or_else(over)?;
+    let copied = batch
+      .columns()
+      .iter()
+      .filter(|column| column.data_type().is_nested())
+      .map(|column| copied_bytes(&column.to_data()))
+      .fold(0, usize::saturating_add);
+    let row = batch
+      .columns()
+      .iter()
+      .map(|column| {
+        size_of::<ScalarValue>()
+          .saturating_add(nested_fields(column.data_type()).saturating_mul(NESTED_FIELD_BYTES))
+      })
+      .fold(size_of::<Vec<ScalarValue>>(), usize::saturating_add);
+    total = total
+      .saturating_add(values)
+      .saturating_add(copied)
+      .saturating_add(batch.num_rows().saturating_mul(row));
+    if total > MAX_PARAMETER_BYTES {
+      return Err(over());
+    }
+  }
+  Ok(total)
+}
+
+/// What a buffer of its own takes beside its contents.
+const BUFFER_BYTES: usize = 96;
+
+/// The memory [`owned`] takes for `data`. A view column may hold any number of buffers, so each
+/// counts for itself too.
+fn copied_bytes(data: &ArrayData) -> usize {
+  let nulls = data.nulls().map(NullBuffer::buffer);
+  let buffers = data.buffers().iter().chain(nulls);
+  let children = data.child_data().iter().map(copied_bytes);
+  buffers
+    .map(|buffer| {
+      let contents = buffer.len().checked_next_multiple_of(64);
+      contents.unwrap_or(usize::MAX).saturating_add(BUFFER_BYTES)
+    })
+    .chain(children)
+    .fold(0, usize::saturating_add)
+}
+
+/// `data` in buffers of its own.
+///
+/// A nested value shares the buffers it is read from, and those of a message keep all the memory it
+/// was received in.
+fn owned(data: &ArrayData) -> Result<ArrayData, ArrowError> {
+  let copy = |buffer: &Buffer| Buffer::from_slice_ref(buffer.as_slice());
+  let nulls = data.nulls().map(|nulls| {
+    NullBuffer::new(BooleanBuffer::new(
+      copy(nulls.buffer()),
+      nulls.offset(),
+      nulls.len(),
+    ))
+  });
+  let children = data.child_data().iter().map(owned);
+  data
+    .clone()
+    .into_builder()
+    .buffers(data.buffers().iter().map(copy).collect())
+    .nulls(nulls)
+    .child_data(children.collect::<Result<_, _>>()?)
+    .build()
+}
+
+/// How many fields `data_type` holds, at every depth.
+fn nested_fields(data_type: &DataType) -> usize {
+  let below = |field: &Field| nested_fields(field.data_type()).saturating_add(1);
+  match data_type {
+    DataType::List(field)
+    | DataType::LargeList(field)
+    | DataType::ListView(field)
+    | DataType::LargeListView(field)
+    | DataType::FixedSizeList(field, _)
+    | DataType::Map(field, _) => below(field),
+    DataType::RunEndEncoded(ends, values) => below(ends).saturating_add(below(values)),
+    DataType::Dictionary(_, values) => nested_fields(values).saturating_add(1),
+    DataType::Struct(fields) => fields.iter().map(|f| below(f)).sum(),
+    DataType::Union(fields, _) => fields.iter().map(|(_, f)| below(f)).sum(),
+    _ => 0,
+  }
+}
+
+/// Each row of `batches` as one typed value per column, in order. Check [`parameter_bytes`] first.
 ///
 /// # Errors
 ///
@@ -138,17 +252,20 @@ pub(crate) fn parameter_rows(
   let mut rows = Vec::new();
   for batch in batches {
     let batch: &RecordBatch = batch.borrow();
+    let unreadable = |column: usize, e: &dyn std::fmt::Display| {
+      SqlError::InvalidCommand(format!("cannot read parameter {}: {e}", column + 1))
+    };
+    let mut columns = batch.columns().to_vec();
+    for (column, array) in columns.iter_mut().enumerate() {
+      if array.data_type().is_nested() {
+        *array = make_array(owned(&array.to_data()).map_err(|e| unreadable(column, &e))?);
+      }
+    }
     for row in 0..batch.num_rows() {
-      let values = batch
-        .columns()
-        .iter()
-        .enumerate()
-        .map(|(column, array)| {
-          ScalarValue::try_from_array(array, row).map_err(|e| {
-            SqlError::InvalidCommand(format!("cannot read parameter {}: {e}", column + 1))
-          })
-        })
-        .collect::<SqlResult<Vec<_>>>()?;
+      let mut values = Vec::with_capacity(columns.len());
+      for (column, array) in columns.iter().enumerate() {
+        values.push(ScalarValue::try_from_array(array, row).map_err(|e| unreadable(column, &e))?);
+      }
       rows.push(values);
     }
   }
@@ -278,5 +395,93 @@ mod tests {
     assert_eq!(schema.fields().len(), 2);
     assert_eq!(schema.field(0).name(), "$1");
     assert_eq!(schema.field(1).data_type(), &DataType::Null);
+  }
+
+  #[test]
+  fn test_parameter_bytes_count_what_each_value_holds() {
+    use crate::sql::testing::param_batch;
+    use arrow_array::{ArrayRef, BooleanArray, StringArray, StructArray};
+
+    let ids: ArrayRef = Arc::new(Int64Array::from(vec![1; 1_000]));
+    let plain = param_batch(vec![ids]);
+    let bytes = parameter_bytes(std::slice::from_ref(&plain)).unwrap();
+    assert!((88_000..=120_000).contains(&bytes), "{bytes}");
+
+    let long = "x".repeat(1_000_000);
+    let texts: ArrayRef = Arc::new(StringArray::from(vec![long.as_str(); 50]));
+    let texts = param_batch(vec![texts]);
+    assert!(parameter_bytes(std::slice::from_ref(&texts)).unwrap() > 50_000_000);
+    parameter_bytes(&[texts.clone(), texts]).expect_err("two such batches");
+
+    // Each row of a struct is an array of its own, however few bits its fields take.
+    let flag: ArrayRef = Arc::new(BooleanArray::from(vec![true; 1_000]));
+    let fields: Vec<_> = (0..500)
+      .map(|i| Arc::new(Field::new(format!("f{i}"), DataType::Boolean, true)))
+      .collect();
+    let wide: ArrayRef = Arc::new(StructArray::new(fields.into(), vec![flag; 500], None));
+    parameter_bytes(&[param_batch(vec![wide])]).expect_err("a wide struct");
+  }
+
+  /// A nested value is read into buffers of its own, so it does not keep the message it came in, and
+  /// the copies count.
+  #[test]
+  fn test_nested_values_do_not_keep_their_message() {
+    use crate::sql::testing::param_batch;
+    use arrow_array::{ArrayRef, DictionaryArray, StringArray, StructArray, types::Int8Type};
+    use datafusion::arrow::buffer::ScalarBuffer;
+
+    let message = Buffer::from(vec![7_i64; 1_000_000]);
+    let from = |rows: usize| {
+      let ids = ScalarBuffer::new(message.clone(), 0, rows);
+      let ids: ArrayRef = Arc::new(Int64Array::new(ids, Some(vec![true; rows].into())));
+      let keys = arrow_array::Int8Array::from(vec![0; rows]);
+      let names = Arc::new(StringArray::from(vec!["ann"]));
+      let names: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::new(keys, names));
+      let fields = [("id", &ids), ("name", &names)];
+      let fields = fields.map(|(name, column)| Field::new(name, column.data_type().clone(), true));
+      let column: ArrayRef = Arc::new(StructArray::new(
+        fields.to_vec().into(),
+        vec![ids, names],
+        None,
+      ));
+      param_batch(vec![column])
+    };
+
+    let batch = from(3);
+    let expected = ScalarValue::try_from_array(batch.column(0), 2).unwrap();
+    assert!(message.strong_count() > 1);
+    let rows = parameter_rows(std::slice::from_ref(&batch)).unwrap();
+    assert_eq!(rows[2][0], expected);
+    drop((batch, expected));
+    assert_eq!(message.strong_count(), 1, "the values keep the message");
+    drop(rows);
+
+    let one = parameter_bytes(&[from(1)]).unwrap();
+    assert!(one < 4_096, "{one}");
+  }
+
+  /// Each buffer of a nested view column counts, however short.
+  #[test]
+  fn test_parameter_bytes_count_each_buffer() {
+    use crate::sql::testing::param_batch;
+    use arrow_array::{ArrayRef, StringViewArray, StructArray};
+
+    let views = |buffers: usize| {
+      let text = Buffer::from(b"x".as_slice());
+      let texts = StringViewArray::new(
+        vec![0_u128].into(),
+        std::iter::repeat_n(text, buffers).collect::<Vec<_>>(),
+        None,
+      );
+      let field = Arc::new(Field::new("s", DataType::Utf8View, true));
+      let column: ArrayRef = Arc::new(StructArray::new(
+        vec![field].into(),
+        vec![Arc::new(texts)],
+        None,
+      ));
+      param_batch(vec![column])
+    };
+    parameter_bytes(&[views(10)]).unwrap();
+    parameter_bytes(&[views(500_000)]).expect_err("half a million buffers");
   }
 }

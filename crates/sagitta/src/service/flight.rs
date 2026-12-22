@@ -1,7 +1,9 @@
 //! The Flight RPCs, over datasets named by path.
 
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_flight::{
   Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
@@ -14,6 +16,7 @@ use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, info};
 
+use crate::expanded::Measured;
 use crate::interceptor::InterceptContext;
 use crate::metadata::MetadataQuery;
 use crate::service::auth::require_write;
@@ -74,12 +77,19 @@ impl SagittaService {
     let combined = futures::stream::once(async { Ok(first) })
       .chain(rest)
       .map(|r| r.map_err(|e| FlightError::Tonic(Box::new(e))));
+    let sent = Arc::new(AtomicU64::new(0));
+    let received = sent.clone();
+    let combined = combined.inspect_ok(move |data| {
+      received.fetch_add(crate::ipc_guard::sent_bytes(data), Ordering::Relaxed);
+    });
     let combined = crate::ipc_guard::guard_decompressed_size(combined, self.ipc_limits);
     let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
     let mut batches = Vec::new();
+    let mut expanded: u64 = 0;
+    let mut measured = Measured::default();
     // arrow-ipc panics on some malformed messages instead of returning an error, so a panic
     // while decoding is refused like any other malformed stream (qualithm/pm#3352).
-    while let Some(batch) = std::panic::AssertUnwindSafe(decoder.as_mut().try_next())
+    while let Some(batch) = AssertUnwindSafe(decoder.as_mut().try_next())
       .catch_unwind()
       .await
       .map_err(|_| {
@@ -92,6 +102,17 @@ impl SagittaService {
         other => Status::invalid_argument(format!("failed to decode {what}: {other}")),
       })?
     {
+      // Before the batch is cast, copied or handed to the store.
+      let sent = sent.load(Ordering::Relaxed);
+      expanded = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        self
+          .ipc_limits
+          .check_expanded(&batch, expanded, sent, &mut measured)
+      }))
+      .map_err(|_| {
+        Status::invalid_argument(format!("failed to decode {what}: malformed ipc message"))
+      })?
+      .map_err(|e| Status::invalid_argument(format!("failed to decode {what}: {e}")))?;
       batches.push(batch);
     }
     Ok((decoder.schema().cloned(), batches))
@@ -2346,5 +2367,121 @@ mod tests {
       seen.iter().filter(|p| p.as_deref() == Some("bob")).count(),
       5
     );
+  }
+
+  /// Rows that cost far more than their message are refused before the store casts them, and an
+  /// ordinary all-null column is stored.
+  #[tokio::test]
+  async fn test_do_put_refuses_rows_that_expand_past_the_limits() {
+    use arrow_schema::{DataType, Field, Schema};
+
+    let store = Arc::new(crate::MemoryStore::new());
+    let path = DataPath::new(vec!["nulls".to_string()]);
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Utf8View, true)]));
+    crate::Store::put(store.as_ref(), path.clone(), schema, vec![])
+      .await
+      .unwrap();
+    let service = Arc::new(SagittaService::builder(store.clone()).build().await);
+    let put = |rows: usize| {
+      let descriptor = FlightDescriptor::new_path(vec!["nulls".to_string()]);
+      let messages = batch_messages(descriptor, &null_rows(rows));
+      let service = service.clone();
+      async move {
+        service
+          .do_put_inner(
+            futures::stream::iter(messages),
+            &InterceptContext::default(),
+          )
+          .await
+      }
+    };
+
+    for rows in [1 << 25, 1 << 50] {
+      let err = put(rows).await.expect_err("too many rows");
+      assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+      assert!(
+        err
+          .message()
+          .contains("ipc message holds over 268435456 bytes once every row has its own value"),
+        "{err}"
+      );
+    }
+    put(100_000).await.expect("an ordinary null column");
+  }
+
+  /// A thousand rows sharing one long value are refused by what they expand to, and a hundred are
+  /// stored.
+  #[tokio::test]
+  async fn test_do_put_counts_a_shared_value_for_each_row() {
+    use arrow_array::types::Int8Type;
+    use arrow_array::{ArrayRef, DictionaryArray, Int8Array, StringArray};
+    use arrow_schema::{Field, Schema};
+
+    let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+      .build()
+      .await;
+    for (rows, fits) in [(100, true), (1_000, false)] {
+      let values: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(1 << 20)]));
+      let column = DictionaryArray::<Int8Type>::new(Int8Array::from(vec![0; rows]), values);
+      let schema = Schema::new(vec![Field::new(
+        "x",
+        arrow_array::Array::data_type(&column).clone(),
+        true,
+      )]);
+      let batch =
+        arrow_array::RecordBatch::try_new(Arc::new(schema), vec![Arc::new(column)]).unwrap();
+      let descriptor = FlightDescriptor::new_path(vec!["shared".to_string()]);
+      let messages: Vec<_> = arrow_flight::encode::FlightDataEncoderBuilder::new()
+        .with_dictionary_handling(arrow_flight::encode::DictionaryHandling::Resend)
+        .with_flight_descriptor(Some(descriptor))
+        .build(futures::stream::iter([Ok(batch)]))
+        .map_err(|e| Status::internal(e.to_string()))
+        .collect()
+        .await;
+      let messages = futures::stream::iter(messages);
+      let result = service
+        .do_put_inner(messages, &InterceptContext::default())
+        .await;
+      assert_eq!(result.is_ok(), fits, "{rows} rows: {result:?}");
+    }
+  }
+
+  /// The rows of every batch in a stream count together, whether or not a limit is set for it.
+  #[tokio::test]
+  async fn test_expanded_rows_count_across_a_stream() {
+    let put = |budget: u64, batches: usize| async move {
+      let limits = crate::IpcLimits {
+        max_decoded_stream_bytes: budget,
+        ..crate::IpcLimits::default()
+      };
+      let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+        .build()
+        .await
+        .with_ipc_limits(limits);
+      let descriptor = FlightDescriptor::new_path(vec!["nulls".to_string()]);
+      // Each batch takes 160 MB: under the limit for one message.
+      let mut messages = batch_messages(descriptor, &null_rows(10_000_000));
+      let batch = messages[1].as_ref().unwrap().clone();
+      messages.extend((1..batches).map(|_| Ok(batch.clone())));
+      service
+        .do_put_inner(
+          futures::stream::iter(messages),
+          &InterceptContext::default(),
+        )
+        .await
+    };
+    put(0, 1).await.expect("one batch");
+    put(400_000_000, 2)
+      .await
+      .expect("two batches in the budget");
+    for (budget, batches) in [(0, 2), (400_000_000, 3)] {
+      let err = put(budget, batches)
+        .await
+        .expect_err("over the stream's limit");
+      assert!(
+        err.message().contains("ipc stream holds over"),
+        "{budget}: {err}"
+      );
+    }
   }
 }

@@ -116,6 +116,8 @@ struct Binding {
   handle: Bytes,
   /// The bound rows, one value per parameter each.
   rows: Vec<Vec<ScalarValue>>,
+  /// The memory `rows` takes.
+  bytes: usize,
 }
 
 /// The bindings a prepared statement holds, oldest first.
@@ -124,20 +126,28 @@ struct Bindings {
   latest: Option<Arc<Binding>>,
   by_handle: HashMap<Bytes, Arc<Binding>>,
   order: VecDeque<Bytes>,
+  /// The memory every binding held takes.
+  bytes: usize,
 }
 
 impl Bindings {
   /// Keep `binding` as the latest, dropping the oldest past
-  /// [`MAX_BINDINGS_PER_STATEMENT`]. Returns the dropped binding's handle.
-  fn insert(&mut self, binding: Arc<Binding>) -> Option<Bytes> {
-    let dropped = if self.order.len() >= MAX_BINDINGS_PER_STATEMENT {
-      self.order.pop_front()
-    } else {
-      None
-    };
-    if let Some(handle) = &dropped {
-      self.by_handle.remove(handle);
+  /// [`MAX_BINDINGS_PER_STATEMENT`], or past `room` bytes for this statement's bindings in all.
+  /// Returns the handles of those dropped.
+  fn insert(&mut self, binding: Arc<Binding>, room: usize) -> Vec<Bytes> {
+    let mut dropped = Vec::new();
+    while self.order.len() >= MAX_BINDINGS_PER_STATEMENT
+      || self.bytes.saturating_add(binding.bytes) > room
+    {
+      let Some(handle) = self.order.pop_front() else {
+        break;
+      };
+      if let Some(binding) = self.by_handle.remove(&handle) {
+        self.bytes = self.bytes.saturating_sub(binding.bytes);
+      }
+      dropped.push(handle);
     }
+    self.bytes = self.bytes.saturating_add(binding.bytes);
     self.order.push_back(binding.handle.clone());
     self
       .by_handle
@@ -297,8 +307,37 @@ impl SqlEngine {
     ctx: &InterceptContext,
     f: impl FnOnce(&mut PreparedStatement) -> SqlResult<T>,
   ) -> SqlResult<T> {
-    let now = Instant::now();
     let mut statements = self.handles.prepared_statements.write().unwrap();
+    f(self.live_statement(&mut statements, handle, ctx)?)
+  }
+
+  /// [`Self::with_prepared_statement`], also giving `f` the memory that the bindings of the
+  /// caller's other statements take.
+  fn with_bindings_beside<T>(
+    &self,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+    f: impl FnOnce(&mut PreparedStatement, usize) -> SqlResult<T>,
+  ) -> SqlResult<T> {
+    let mut statements = self.handles.prepared_statements.write().unwrap();
+    let statement = statement_handle(handle);
+    let others = statements
+      .iter()
+      .filter(|(other, s)| **other != statement && s.owner == ctx.principal)
+      .fold(0, |total: usize, (_, s)| {
+        total.saturating_add(s.bindings.bytes)
+      });
+    f(self.live_statement(&mut statements, handle, ctx)?, others)
+  }
+
+  /// The statement [`Self::with_prepared_statement`] runs on, marked used.
+  fn live_statement<'s>(
+    &self,
+    statements: &'s mut HashMap<Bytes, PreparedStatement>,
+    handle: &Bytes,
+    ctx: &InterceptContext,
+  ) -> SqlResult<&'s mut PreparedStatement> {
+    let now = Instant::now();
     let stmt = statements
       .get_mut(&statement_handle(handle))
       .filter(|s| s.owner == ctx.principal && !self.handles.limits().is_idle(s.last_used, now))
@@ -306,7 +345,7 @@ impl SqlEngine {
         SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
       })?;
     stmt.last_used = now;
-    f(stmt)
+    Ok(stmt)
   }
 
   /// `ctx` with the default schema the caller's prepared statement `handle` was created under, so
@@ -558,8 +597,10 @@ impl SqlEngine {
   ///
   /// Returns [`SqlError::PreparedStatementNotFound`] when the caller holds no
   /// statement with that handle, and [`SqlError::InvalidCommand`] when a batch
-  /// does not have one column per parameter, a value cannot be read, or a
-  /// query is given more than one row.
+  /// does not have one column per parameter, a value cannot be read, a query
+  /// is given more than one row, or the rows take over 64 MiB. Returns
+  /// a [`SqlError::Store`] error with the reason `PARAMETERS_TOO_LARGE` when
+  /// they would take the bindings the caller's other statements hold over that.
   pub fn bind_parameters_with_context(
     &self,
     handle: &Bytes,
@@ -572,28 +613,48 @@ impl SqlEngine {
         "prepared_statement_bind_started"
     );
 
-    let rows = params::parameter_rows(&parameters)?;
-    let total_rows = rows.len();
-    let (binding, dropped) = self.with_prepared_statement(handle, ctx, |stmt| {
+    let total_rows = parameters.iter().fold(0, |rows: usize, batch| {
+      rows.saturating_add(batch.num_rows())
+    });
+    // Checked before the rows are read out, which costs far more than the batches that hold them.
+    self.with_prepared_statement(handle, ctx, |stmt| {
       params::check_columns(&parameters, stmt.parameter_count)?;
-      if stmt.is_query && rows.len() > 1 {
+      if stmt.is_query && total_rows > 1 {
         return Err(SqlError::InvalidCommand(format!(
-          "a prepared query takes one parameter row, got {}",
-          rows.len()
+          "a prepared query takes one parameter row, got {total_rows}"
         )));
       }
-      let binding = binding_handle(&statement_handle(handle));
-      let dropped = stmt.bindings.insert(Arc::new(Binding {
-        handle: binding.clone(),
-        rows,
-      }));
-      let dropped = dropped.and_then(|dropped| {
-        stmt.advertised.remove(&dropped);
-        stmt.held.remove(&dropped)
-      });
+      Ok(())
+    })?;
+    let bytes = params::parameter_bytes(&parameters)?;
+    let rows = params::parameter_rows(&parameters)?;
+    let statement = statement_handle(handle);
+    let (binding, dropped) = self.with_bindings_beside(handle, ctx, |stmt, others| {
+      let room = params::MAX_PARAMETER_BYTES.saturating_sub(others);
+      if bytes > room {
+        let message = "the parameters bound to your prepared statements take too much memory: close \
+                       the statements you no longer use";
+        return Err(limit_error("PARAMETERS_TOO_LARGE", message).into());
+      }
+      let binding = binding_handle(&statement);
+      let dropped = stmt.bindings.insert(
+        Arc::new(Binding {
+          handle: binding.clone(),
+          rows,
+          bytes,
+        }),
+        room,
+      );
+      let dropped: Vec<Bytes> = dropped
+        .into_iter()
+        .filter_map(|dropped| {
+          stmt.advertised.remove(&dropped);
+          stmt.held.remove(&dropped)
+        })
+        .collect();
       Ok((binding, dropped))
     })?;
-    if let Some(dropped) = dropped {
+    for dropped in dropped {
       self.statements.discard(&dropped);
     }
 
@@ -922,6 +983,7 @@ impl SqlEngine {
 
     let rows = if !parameters.is_empty() {
       params::check_columns(parameters, parameter_count)?;
+      params::parameter_bytes(parameters)?;
       params::parameter_rows(parameters)?
     } else if let Some(binding) = binding {
       binding.rows.clone()
@@ -2850,5 +2912,68 @@ mod tests {
     // A prepared query takes one row.
     let err = bind(&engine, &handle, param_batch(vec![ints(&[1, 2])])).unwrap_err();
     assert!(err.to_string().contains("one parameter row"), "{err}");
+  }
+
+  /// One caller's bindings share a limit: a statement's oldest go first, and past that a bind is
+  /// refused until the caller closes a statement.
+  #[tokio::test]
+  async fn test_a_callers_bindings_share_a_memory_limit() {
+    let store = Arc::new(crate::MemoryStore::with_test_fixtures());
+    let engine = SqlEngine::new(store, "default", "public").await;
+    let caller = |name: &str| InterceptContext {
+      principal: Some(name.to_string()),
+      ..InterceptContext::default()
+    };
+    let prepare = async |ctx: &InterceptContext| {
+      let request = ActionCreatePreparedStatementRequest {
+        query: "DELETE FROM test.integers WHERE id = ?".to_string(),
+        transaction_id: None,
+      };
+      let created = engine.create_prepared_statement_with_context(&request, ctx);
+      created.await.unwrap().handle
+    };
+    // 300,000 rows take about 29 MB: two such bindings fit.
+    let rows = |rows: i64| {
+      let ids: arrow_array::ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+      vec![Arc::new(param_batch(vec![ids]))]
+    };
+    let bind = |handle: &Bytes, ctx: &InterceptContext| {
+      engine.bind_parameters_with_context(handle, rows(300_000), ctx)
+    };
+
+    let ann = caller("ann");
+    let first = prepare(&ann).await;
+    let oldest = bind(&first, &ann).unwrap();
+    let newer = bind(&first, &ann).unwrap();
+    let newest = bind(&first, &ann).unwrap();
+    let held = |handle: &Bytes| {
+      engine
+        .with_prepared_statement(handle, &ann, |stmt| stmt.binding_for(handle))
+        .is_ok()
+    };
+    assert_eq!(
+      [held(&oldest), held(&newer), held(&newest)],
+      [false, true, true]
+    );
+
+    let second = prepare(&ann).await;
+    let err = bind(&second, &ann).unwrap_err();
+    let status = tonic::Status::from(err);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
+    assert!(
+      String::from_utf8_lossy(status.details()).contains("PARAMETERS_TOO_LARGE"),
+      "{status:?}"
+    );
+    let bob = caller("bob");
+    let theirs = prepare(&bob).await;
+    bind(&theirs, &bob).expect("another caller's bindings are apart");
+
+    let close = arrow_flight::sql::ActionClosePreparedStatementRequest {
+      prepared_statement_handle: first,
+    };
+    engine
+      .close_prepared_statement_with_context(&close, &ann)
+      .unwrap();
+    bind(&second, &ann).expect("room again");
   }
 }

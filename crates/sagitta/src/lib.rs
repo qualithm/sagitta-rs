@@ -81,6 +81,7 @@ mod auth;
 mod catalog;
 mod config;
 mod error;
+mod expanded;
 mod extension;
 #[cfg(test)]
 mod hook_store;
