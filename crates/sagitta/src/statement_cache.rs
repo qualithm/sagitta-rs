@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
@@ -12,6 +12,7 @@ use tracing::{debug, warn};
 use crate::error::limit_error;
 use crate::interceptor::{InterceptContext, QueryInterception};
 use crate::sql::SqlResult;
+use crate::ticket_key::{IssuedStatement, TicketKey};
 
 /// Bytes in a statement handle: 128 bits from a CSPRNG.
 const HANDLE_LEN: usize = 16;
@@ -136,6 +137,17 @@ struct Entry {
   advertised: Option<SchemaRef>,
   held: Option<Held>,
   inserted: Instant,
+}
+
+/// A statement as its ticket redeems it.
+pub(crate) struct Redeemed {
+  /// The redeeming caller, with the default schema the statement was issued under.
+  pub ctx: InterceptContext,
+  pub query: String,
+  /// The result schema `GetFlightInfo` advertised.
+  pub advertised: Option<SchemaRef>,
+  /// The interceptor result held for the caller.
+  pub held: Option<QueryInterception>,
 }
 
 /// What one principal holds.
@@ -325,9 +337,13 @@ fn handle_id(handle: &[u8]) -> Option<u128> {
 /// `GetFlightInfo` is held with it for the caller that produced it and handed
 /// out at most once; a result that misses (expired, released, redeemed or
 /// produced under another context) is produced again at `DoGet`.
+///
+/// Under a [`TicketKey`] a handle from [`issue`](Self::issue) also carries the
+/// statement sealed, so a cache with the same key redeems one it does not hold.
 pub(crate) struct StatementCache {
   state: Arc<Mutex<State>>,
   limits: StatementCacheLimits,
+  key: Option<TicketKey>,
   sweeper: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -354,7 +370,88 @@ impl StatementCache {
       sweeper: spawn_sweeper(&state, limits),
       state,
       limits,
+      key: None,
     }
+  }
+
+  /// Seal issued statements under `key`, and redeem those sealed under it elsewhere.
+  pub(crate) fn with_ticket_key(mut self, key: Option<TicketKey>) -> Self {
+    self.key = key;
+    self
+  }
+
+  /// The key statements are sealed under, if any.
+  pub(crate) fn ticket_key(&self) -> Option<TicketKey> {
+    self.key.clone()
+  }
+
+  /// Hold `query` as [`insert`](Self::insert) does, advertised with `schema`, and
+  /// return the handle for its ticket.
+  ///
+  /// # Errors
+  ///
+  /// As [`insert`](Self::insert).
+  pub(crate) fn issue(
+    &self,
+    ctx: &InterceptContext,
+    query: &str,
+    interception: Option<QueryInterception>,
+    schema: SchemaRef,
+  ) -> SqlResult<Bytes> {
+    let id = self.insert(ctx, query, interception)?;
+    self.advertise(&id, schema.clone());
+    let Some(key) = &self.key else {
+      return Ok(id);
+    };
+    let sealed = key.seal(
+      &id,
+      &IssuedStatement {
+        owner: ctx.principal.clone(),
+        query: query.to_string(),
+        default_schema: ctx.default_schema.clone(),
+        schema,
+        issued_at: SystemTime::now(),
+      },
+    );
+    Ok(match sealed {
+      Some(sealed) => [&*id, &sealed].concat().into(),
+      None => id,
+    })
+  }
+
+  /// The statement an [`issue`](Self::issue)d `handle` names, for the caller in
+  /// `ctx`: the one held here, with any interceptor result held for the caller,
+  /// or else the one sealed in the handle. `None` when the handle was not issued
+  /// under this cache's key, has expired or was issued to another principal.
+  pub(crate) fn redeem_ticket(&self, handle: &[u8], ctx: &InterceptContext) -> Option<Redeemed> {
+    let (id, sealed) = handle.split_at_checked(HANDLE_LEN)?;
+    let sealed = match (sealed, &self.key) {
+      ([], _) => None,
+      (sealed, Some(key)) => Some(key.open(id, sealed)?),
+      (_, None) => return None,
+    };
+    let issued_ctx = self.issued_context(id, ctx);
+    let advertised = self.advertised(id);
+    if let Some((query, held)) = self.redeem(id, &issued_ctx, false) {
+      return Some(Redeemed {
+        ctx: issued_ctx,
+        query,
+        advertised,
+        held,
+      });
+    }
+    let issued = sealed?;
+    if issued.owner != ctx.principal || issued.is_expired(self.limits.ttl) {
+      return None;
+    }
+    let mut ctx = ctx.clone();
+    ctx.default_schema = issued.default_schema;
+    Some(Redeemed {
+      ctx,
+      query: issued.query,
+      advertised: Some(issued.schema),
+      held: None,
+    })
   }
 
   /// Hold `query` (and the interceptor result `ctx` produced for it, if any)
@@ -450,7 +547,7 @@ impl StatementCache {
   }
 
   /// Record the result schema advertised for the statement `handle` names.
-  pub(crate) fn advertise(&self, handle: &[u8], schema: SchemaRef) {
+  fn advertise(&self, handle: &[u8], schema: SchemaRef) {
     let mut state = lock(&self.state);
     if let Some(id) = handle_id(handle)
       && let Some(entry) = state.entries.get_mut(&id)
@@ -460,7 +557,7 @@ impl StatementCache {
   }
 
   /// The result schema advertised for the statement `handle` names.
-  pub(crate) fn advertised(&self, handle: &[u8]) -> Option<SchemaRef> {
+  fn advertised(&self, handle: &[u8]) -> Option<SchemaRef> {
     let state = lock(&self.state);
     let entry = state.entries.get(&handle_id(handle)?)?;
     entry.advertised.clone()
@@ -468,7 +565,7 @@ impl StatementCache {
 
   /// `ctx` with the default schema the statement `handle` names was issued under, so it reads the
   /// tables it was planned over whatever session redeems it.
-  pub(crate) fn issued_context(&self, handle: &[u8], ctx: &InterceptContext) -> InterceptContext {
+  fn issued_context(&self, handle: &[u8], ctx: &InterceptContext) -> InterceptContext {
     let mut ctx = ctx.clone();
     let state = lock(&self.state);
     if let Some(entry) = handle_id(handle).and_then(|id| state.entries.get(&id)) {
@@ -499,6 +596,7 @@ impl StatementCache {
   /// The SQL `handle` names, and the interceptor result held for `ctx` with
   /// it, which is taken. `None` when the handle is unknown, expired or was
   /// issued to another principal.
+  #[cfg(test)]
   pub(crate) fn get(
     &self,
     handle: &[u8],
@@ -507,7 +605,7 @@ impl StatementCache {
     self.redeem(handle, ctx, false)
   }
 
-  /// As [`get`](Self::get), and forget the statement.
+  /// As [`redeem_ticket`](Self::redeem_ticket) for a statement held here, and forget it.
   pub(crate) fn remove(
     &self,
     handle: &[u8],
@@ -550,6 +648,11 @@ impl StatementCache {
     }
     state.publish();
     Some((query, held))
+  }
+
+  /// The limits on what is held.
+  pub(crate) fn limits(&self) -> StatementCacheLimits {
+    self.limits
   }
 
   /// The limits on held interceptor results.
@@ -672,6 +775,28 @@ mod tests {
     );
     assert!(cache.get(&handle, &user("alice")).is_none());
     assert_eq!(cache.len(), 0);
+  }
+
+  #[test]
+  fn test_a_sealed_statement_expires() {
+    let key = crate::TicketKey::new(&[3; 32]).unwrap();
+    let schema = interception(1).schema();
+    let issuer = StatementCache::default().with_ticket_key(Some(key.clone()));
+    let handle = issuer
+      .issue(&user("alice"), "SELECT 1", None, schema)
+      .unwrap();
+    let redeemed = |ttl| {
+      let limits = StatementCacheLimits {
+        ttl,
+        ..StatementCacheLimits::default()
+      };
+      StatementCache::new(limits)
+        .with_ticket_key(Some(key.clone()))
+        .redeem_ticket(&handle, &user("alice"))
+        .map(|r| r.query)
+    };
+    assert_eq!(redeemed(DEFAULT_TTL).as_deref(), Some("SELECT 1"));
+    assert_eq!(redeemed(Duration::ZERO), None);
   }
 
   #[test]

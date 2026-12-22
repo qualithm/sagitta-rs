@@ -4,6 +4,14 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.27.0
+
+### Added
+
+- `TicketKey`, set with `ticket_key` on either builder or `SAGITTA_TICKET_KEY` for the standalone
+  server. Replicas that share one redeem each other's statement tickets, which carry the statement
+  encrypted. Without one a ticket is redeemed only where it was issued, as before.
+
 ## 0.26.0
 
 ### Breaking
