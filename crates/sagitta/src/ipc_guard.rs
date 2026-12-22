@@ -6,9 +6,11 @@ use arrow_array::RecordBatch;
 use arrow_flight::FlightData;
 use arrow_flight::error::FlightError;
 use arrow_ipc::{MessageHeader, root_as_message};
+use arrow_schema::Schema;
 use futures::{Stream, StreamExt};
 
 use crate::expanded::{Measured, VALUE_BYTES, expanded_bytes};
+use crate::stored::stored_gain;
 
 /// tonic's default limit on one decoded request message.
 const MAX_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -34,6 +36,50 @@ impl Default for IpcLimits {
       max_decompressed_message_bytes: DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES,
       max_decoded_stream_bytes: 0,
     }
+  }
+}
+
+/// Which of the [`IpcLimits`] a client's data went over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Limit {
+  Message,
+  Stream,
+}
+
+impl Limit {
+  pub(crate) fn name(self) -> &'static str {
+    match self {
+      Self::Message => "message",
+      Self::Stream => "stream",
+    }
+  }
+
+  /// The [`ErrorReason::reason`](crate::ErrorReason::reason) that names it to the client.
+  pub(crate) fn reason(self) -> &'static str {
+    match self {
+      Self::Message => "MESSAGE_TOO_LARGE",
+      Self::Stream => "STREAM_TOO_LARGE",
+    }
+  }
+}
+
+/// Why a client's data is refused when it goes over a limit, unlike data that is malformed.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct OverLimit {
+  pub(crate) limit: Limit,
+  /// The limit's value.
+  pub(crate) bytes: u64,
+  message: String,
+}
+
+impl OverLimit {
+  fn error(limit: Limit, bytes: u64, message: String) -> FlightError {
+    FlightError::ExternalError(Box::new(Self {
+      limit,
+      bytes,
+      message,
+    }))
   }
 }
 
@@ -78,11 +124,54 @@ impl IpcLimits {
     let total = before.saturating_add(bytes);
     let budget = self.stream_limit(sent);
     if total > budget {
-      return Err(FlightError::ProtocolError(format!(
-        "ipc stream holds over {budget} bytes once every row has its own value"
-      )));
+      let message =
+        format!("ipc stream holds over {budget} bytes once every row has its own value");
+      return Err(OverLimit::error(Limit::Stream, budget, message));
     }
     Ok(total)
+  }
+
+  /// Checks what storing `batches` in a table of `table`'s columns adds to them against both limits,
+  /// given the bytes they `expanded` to and the bytes `received` for them.
+  ///
+  /// # Errors
+  ///
+  /// Returns a protocol error naming the limit passed.
+  pub(crate) fn check_stored(
+    &self,
+    batches: &[RecordBatch],
+    table: &Schema,
+    expanded: u64,
+    received: u64,
+  ) -> Result<(), FlightError> {
+    let cap = self.max_decompressed_message_bytes;
+    let budget = self.stream_limit(received);
+    let mut total = expanded;
+    for batch in batches {
+      let gained = stored_gain(batch, table, cap);
+      if gained == u64::MAX {
+        return Err(FlightError::ProtocolError(
+          "ipc message has a column that is too large to convert to its type in the table, or \
+           can't be: send it as that type"
+            .to_string(),
+        ));
+      }
+      total = total.saturating_add(gained);
+      let (over, limit) = if gained > cap {
+        (cap, Limit::Message)
+      } else if total > budget {
+        (budget, Limit::Stream)
+      } else {
+        continue;
+      };
+      let what = limit.name();
+      let message = format!(
+        "ipc {what} holds over {over} bytes once its rows are stored with the table's columns: send \
+         fewer rows in each {what}"
+      );
+      return Err(OverLimit::error(limit, over, message));
+    }
+    Ok(())
   }
 }
 
@@ -153,9 +242,8 @@ pub(crate) fn check_decompressed_size(data: &FlightData, cap: u64) -> Result<u64
     })?;
     declared = declared.saturating_add(length);
     if declared > cap {
-      return Err(FlightError::ProtocolError(format!(
-        "compressed ipc message declares over {cap} decompressed bytes"
-      )));
+      let message = format!("compressed ipc message declares over {cap} decompressed bytes");
+      return Err(OverLimit::error(Limit::Message, cap, message));
     }
   }
   Ok(declared.saturating_add(stored))
@@ -195,9 +283,8 @@ fn check_declared_rows(data: &FlightData, cap: u64) -> Result<(), FlightError> {
 }
 
 fn over_cap(cap: u64) -> FlightError {
-  FlightError::ProtocolError(format!(
-    "ipc message holds over {cap} bytes once every row has its own value"
-  ))
+  let message = format!("ipc message holds over {cap} bytes once every row has its own value");
+  OverLimit::error(Limit::Message, cap, message)
 }
 
 /// The dictionaries a stream has sent, by what each has decoded to.
@@ -233,9 +320,8 @@ impl Dictionaries {
     }
     *held = held.saturating_add(decoded);
     if *held > cap {
-      return Err(FlightError::ProtocolError(format!(
-        "ipc dictionary holds over {cap} bytes"
-      )));
+      let message = format!("ipc dictionary holds over {cap} bytes");
+      return Err(OverLimit::error(Limit::Message, cap, message));
     }
     Ok(*held)
   }
@@ -262,9 +348,8 @@ where
     total = total.saturating_add(written);
     let budget = limits.stream_limit(sent);
     if total > budget {
-      return Err(FlightError::ProtocolError(format!(
-        "ipc stream decodes to over {budget} bytes"
-      )));
+      let message = format!("ipc stream decodes to over {budget} bytes");
+      return Err(OverLimit::error(Limit::Stream, budget, message));
     }
     Ok(data)
   })
@@ -476,11 +561,13 @@ mod tests {
     let message = with_prefix(data, offset, 1 << 20);
     let results = guard(vec![message; 5], budget(4 << 20)).await;
     assert!(results[..4].iter().all(Result::is_ok));
-    let Err(FlightError::ProtocolError(error)) = &results[4] else {
+    let Err(FlightError::ExternalError(error)) = &results[4] else {
       panic!("the fifth message passed: {:?}", results[4]);
     };
     assert!(
-      error.contains("ipc stream decodes to over 4194304 bytes"),
+      error
+        .to_string()
+        .contains("ipc stream decodes to over 4194304 bytes"),
       "{error}"
     );
   }
@@ -526,7 +613,7 @@ mod tests {
       guard_decompressed_size(futures::stream::iter([Ok(crafted)]), IpcLimits::default())
         .collect()
         .await;
-    assert!(matches!(results[0], Err(FlightError::ProtocolError(_))));
+    assert!(matches!(results[0], Err(FlightError::ExternalError(_))));
   }
 
   /// With no stream limit set, a stream still can't take far more than what was sent.

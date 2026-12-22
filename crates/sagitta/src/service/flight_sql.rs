@@ -186,10 +186,10 @@ impl SagittaService {
         }
       }
     };
-    let (_, batches) = self
-      .decode_flight_stream(first, rest, "parameter data")
+    let decoded = self
+      .decode_flight_stream(first, rest, "parameter data", None)
       .await?;
-    Ok(batches)
+    Ok(decoded.batches)
   }
 
   /// Handle Flight SQL commands via CMD descriptor.
