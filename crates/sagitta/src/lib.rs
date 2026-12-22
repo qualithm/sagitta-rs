@@ -103,6 +103,8 @@ mod ticket_key;
 mod tls_reload;
 mod types;
 mod wire;
+#[cfg(test)]
+mod yielding_store;
 
 pub use auth::{
   AccessLevel, AuthToken, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS_PER_USER, InMemoryUserStore,
