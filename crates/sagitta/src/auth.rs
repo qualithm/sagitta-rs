@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -280,8 +281,11 @@ pub struct InMemoryUserStore {
   /// Most live tokens one user may hold.
   max_tokens_per_user: usize,
   /// Reads the time tokens are minted and expire by; tests replace it.
-  clock: Box<dyn Fn() -> Instant + Send + Sync>,
+  clock: Box<Clock>,
 }
+
+/// Reads the time. Unwind-safe, so a store holding one still is.
+type Clock = dyn Fn() -> Instant + Send + Sync + UnwindSafe + RefUnwindSafe;
 
 /// How a user's password is checked.
 enum Credential {
@@ -437,7 +441,10 @@ impl InMemoryUserStore {
 
   /// Read the time from `clock` instead of the system's monotonic clock.
   #[cfg(test)]
-  fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+  fn with_clock(
+    mut self,
+    clock: impl Fn() -> Instant + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+  ) -> Self {
     self.clock = Box::new(clock);
     self
   }
@@ -698,6 +705,12 @@ mod tests {
     let store =
       InMemoryUserStore::with_token_ttl(token_ttl_secs).with_clock(move || *clock.lock().unwrap());
     (store, move |by| *now.lock().unwrap() += by)
+  }
+
+  #[test]
+  fn test_the_store_is_unwind_safe() {
+    fn check<T: UnwindSafe + RefUnwindSafe + Send + Sync>() {}
+    check::<InMemoryUserStore>();
   }
 
   #[test]
