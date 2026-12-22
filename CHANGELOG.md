@@ -4,6 +4,28 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.28.0
+
+### Breaking
+
+- `Dataset::total_records` and `Dataset::total_bytes` are `Option<u64>`, where they were `usize`,
+  and `Dataset::new` leaves both `None`. A store that does not know a total no longer has to report
+  0: a client gets Flight's `-1`, unknown, rather than what reads as an empty table.
+- `DELETE` without a `WHERE` and `TRUNCATE` report `-1` affected rows when the store does not know
+  its total.
+
+### Changed
+
+- `MemoryStore` keeps each dataset's totals as it is written, so listing no longer walks every
+  batch.
+- The `Store::list` docs say it must be cheap: planning a statement calls it.
+
+### Migration
+
+- Unwrap the two totals where you read them, or handle `None`. `with_total_records` and
+  `with_total_bytes` take a `u64`; call them only for totals the store knows.
+- A client that adds up affected rows skips a negative count.
+
 ## 0.27.0
 
 ### Added

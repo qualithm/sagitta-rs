@@ -30,7 +30,7 @@ impl Counters {
   }
 
   fn dataset(&self) -> Dataset {
-    Dataset::new(Self::path(), Self::schema()).with_total_records(self.rows as usize)
+    Dataset::new(Self::path(), Self::schema()).with_total_records(self.rows as u64)
   }
 
   fn check(path: &DataPath) -> Result<()> {
@@ -156,7 +156,7 @@ mod tests {
   async fn a_scan_reads_every_row_once() {
     let store = Counters { rows: 2_500 };
     let dataset = store.list(None).await.unwrap().remove(0);
-    assert_eq!(dataset.total_records, 2_500);
+    assert_eq!(dataset.total_records, Some(2_500));
     let request = ScanRequest::default();
     let stream = store.scan_stream(&dataset.path, &request).await.unwrap();
     let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();

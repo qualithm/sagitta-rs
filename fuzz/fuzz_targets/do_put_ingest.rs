@@ -88,7 +88,7 @@ async fn assert_stored(data: &[u8], store: &MemoryStore) {
   }
   let stored = store.get(&DataPath::new(path)).await;
   let stored = stored.expect("an accepted put is stored");
-  assert_eq!(stored.total_records, rows);
+  assert_eq!(stored.total_records, Some(rows as u64));
   let schema = decoder.schema().expect("an accepted put has a schema");
   assert_eq!(stored.schema.fields(), schema.fields());
 }
