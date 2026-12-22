@@ -471,15 +471,15 @@ impl Sagitta {
       // no restart. Established connections keep what they negotiated.
       let reloading = crate::tls_reload::ReloadingTls::load(tls_config)?;
       reloading.watch();
+      let listener = bind(listener, addr).await?;
       info!(
-          address = %addr,
+          address = %listener.local_addr()?,
           tls = true,
           mtls = tls_config.ca_path.is_some(),
           "sagitta starting"
       );
 
       let router = server.add_service(flight_service(service, &config.server));
-      let listener = bind(listener, addr).await?;
       let incoming = TlsIncoming::new(
         listener,
         reloading,
@@ -491,13 +491,13 @@ impl Sagitta {
       return Ok(());
     }
 
-    info!(address = %addr, tls = false, "sagitta starting");
+    let listener = bind(listener, addr).await?;
+    info!(address = %listener.local_addr()?, tls = false, "sagitta starting");
     let router = server.add_service(flight_service(service, &config.server));
 
     if max_connections > 0 {
       info!(max_connections, "connection limit active");
     }
-    let listener = bind(listener, addr).await?;
     let incoming = LimitedIncoming::new(
       listener,
       max_connections,
@@ -2846,10 +2846,24 @@ mod tests {
   async fn test_only_a_connection_that_sent_something_warns_of_a_failed_handshake() {
     use tokio::io::AsyncWriteExt;
 
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+      fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
       .with_max_level(tracing::Level::DEBUG)
-      .with_writer(log.clone())
+      .with_writer(move || writer.clone())
       .with_ansi(false)
       .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -2860,7 +2874,7 @@ mod tests {
       async move {
         let found = async {
           loop {
-            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
             if text.contains(event) {
               return text;
             }
@@ -3165,6 +3179,69 @@ mod tests {
     (builder, token)
   }
 
+  /// An interceptor learns that an update's client disconnected, and hears nothing while it waits.
+  #[tokio::test]
+  async fn an_interceptor_learns_that_its_client_has_gone() {
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+
+    use crate::{QueryInterception, SqlResult, StatementInterceptor};
+
+    struct Waits {
+      started: tokio::sync::Notify,
+      gone: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl StatementInterceptor for Waits {
+      async fn intercept_update(&self, _sql: &str) -> SqlResult<Option<i64>> {
+        self.started.notify_one();
+        crate::client_gone().await;
+        self.gone.notify_one();
+        Ok(Some(0))
+      }
+
+      async fn intercept_query(&self, _sql: &str) -> SqlResult<Option<QueryInterception>> {
+        Ok(None)
+      }
+    }
+
+    let waits = Arc::new(Waits {
+      started: tokio::sync::Notify::new(),
+      gone: tokio::sync::Notify::new(),
+    });
+    let password = crate::auth::random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+      Sagitta::builder()
+        .user_store(Arc::new(users))
+        .interceptor(waits.clone())
+        .serve_with_listener(listener, std::future::pending()),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel);
+    client.handshake("admin", &password).await.unwrap();
+
+    let update = tokio::spawn(async move {
+      let sql = "DELETE FROM t".to_string();
+      client.execute_update(sql, None).await.map(|_| ())
+    });
+    waits.started.notified().await;
+    let early = tokio::time::timeout(Duration::from_millis(200), waits.gone.notified()).await;
+    assert!(early.is_err(), "the client was still waiting");
+
+    update.abort();
+    tokio::time::timeout(Duration::from_secs(10), waits.gone.notified())
+      .await
+      .expect("the interceptor never learned that its client had gone");
+  }
+
   /// `serve_with_shutdown` and `serve_with_listener`, which serves on the listener it is given,
   /// return soon after their signal completes, without waiting out the shutdown timeout, on the plain
   /// and the connection-limited listener.
@@ -3176,13 +3253,12 @@ mod tests {
       let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
       let addr = listener.local_addr().unwrap();
       let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-      let server = tokio::spawn(
-        Sagitta::builder()
-          .config(config)
-          .serve_with_listener(listener, async {
-            let _ = stopped.await;
-          }),
-      );
+      let server = tokio::spawn(Sagitta::builder().config(config).serve_with_listener(
+        listener,
+        async {
+          let _ = stopped.await;
+        },
+      ));
       let mut client = flight_client(addr).await;
       healthcheck(&mut client).await;
       stop.send(()).unwrap();
@@ -3348,6 +3424,9 @@ mod tests {
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("WARN"), "{logs}");
     assert!(logs.contains("test_users_installed"), "{logs}");
+    // The port it bound, not the 0 it was asked for.
+    assert!(logs.contains("address=127.0.0.1:"), "{logs}");
+    assert!(!logs.contains("address=127.0.0.1:0 "), "{logs}");
     assert!(logs.contains("admin,reader"), "{logs}");
   }
 

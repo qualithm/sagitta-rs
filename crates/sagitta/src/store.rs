@@ -223,7 +223,8 @@ impl DatasetVersion {
 ///
 /// A write the server starts runs to its end: a client that cancels, times out
 /// or disconnects loses only the answer. So no method that writes is dropped
-/// midway unless the process stops.
+/// midway unless the process stops. An interceptor that would rather stop its own
+/// update then waits for [`client_gone`](crate::client_gone).
 ///
 /// ## Names
 ///

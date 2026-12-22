@@ -20,6 +20,9 @@ has a Migration section. Every release is on
   `GetXdbcTypeInfo` lists.
 - `Sagitta::serve_with_listener` serves on a listener the caller has bound, so a test on port 0 knows
   its port before the server starts.
+- `client_gone` completes once the client of the update a `StatementInterceptor` is running has
+  cancelled, timed out or disconnected. The server still runs every update it starts to its end; an
+  interceptor that would rather stop can now tell.
 - The `cli` feature, on by default, holds what only the `sagitta` binary needs: `clap`,
   `tracing-subscriber` and the check of `logging.level`. An embedder can leave it out with
   `default-features = false`.
@@ -30,6 +33,9 @@ has a Migration section. Every release is on
   `compression` are no longer among them.
 - A TLS connection closed before it sends a byte, as a TCP health check does, is logged at `DEBUG` as
   `tls_connection_unused`, no longer at `WARN` as a failed handshake.
+
+- `sagitta starting` is logged once the listener is bound, with the address it is bound to rather
+  than the one configured, so a server started on port 0 says which port it got.
 
 ### Migration
 

@@ -212,7 +212,8 @@ impl SagittaServiceBuilder {
   /// [`FlightSqlServerVersion`](arrow_flight::sql::SqlInfo::FlightSqlServerVersion) to name your own
   /// server.
   ///
-  /// This changes only what clients are told, never what the server allows.
+  /// This changes only what clients are told, never what the server allows. Calling it again starts over
+  /// from sagitta's answers, so make every change in one call.
   ///
   /// # Panics
   ///
@@ -486,8 +487,46 @@ impl SagittaService {
   }
 }
 
+tokio::task_local! {
+  /// Closed once the call whose write this task runs has been dropped.
+  static CLIENT: tokio::sync::watch::Receiver<()>;
+}
+
+/// Completes once the client of the update this task runs has gone: it cancelled the call, timed out
+/// or disconnected.
+///
+/// The server finishes an update it has started even when nobody waits for its answer. An interceptor
+/// that would rather stop, before it commits a slow statement for example, can wait for this beside
+/// its own work in any of the hooks that intercept an update, prepared or not. While the client waits,
+/// and in a task that runs no client's update, a task the interceptor spawned included, it never
+/// completes.
+///
+/// ```
+/// # async fn find_rows() -> u64 { 0 }
+/// # async fn commit(rows: u64) {}
+/// use sagitta::{Error, SqlResult};
+///
+/// async fn delete() -> SqlResult<Option<i64>> {
+///   let rows = tokio::select! {
+///     rows = find_rows() => rows,
+///     () = sagitta::client_gone() => {
+///       return Err(Error::Cancelled("the client has gone".to_string()).into());
+///     }
+///   };
+///   commit(rows).await;
+///   Ok(Some(rows as i64))
+/// }
+/// ```
+pub async fn client_gone() {
+  match CLIENT.try_with(Clone::clone) {
+    // Nothing is ever sent, so this returns only when the call drops its half.
+    Ok(mut client) => while client.changed().await.is_ok() {},
+    Err(_) => std::future::pending().await,
+  }
+}
+
 /// Run `write` in a task of its own, so a client that cancels, times out or disconnects stops only
-/// its answer, never a write between two steps.
+/// its answer, never a write between two steps. The write can learn of it from [`client_gone`].
 ///
 /// # Errors
 ///
@@ -496,6 +535,8 @@ impl SagittaService {
 async fn to_completion<T: Send + 'static>(
   write: impl Future<Output = Result<T, Status>> + Send + 'static,
 ) -> Result<T, Status> {
+  let (_waiting, client) = tokio::sync::watch::channel(());
+  let write = CLIENT.scope(client, write);
   let written = tokio::spawn(crate::observed::carry_request(write)).await;
   written.unwrap_or_else(|e| {
     Err(crate::error::internal_status(format!(
@@ -519,6 +560,13 @@ fn stream_read_status(context: &str, error: &Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+  /// Outside a client's update there is no client to lose.
+  #[tokio::test(start_paused = true)]
+  async fn client_gone_never_completes_outside_an_update() {
+    let gone = tokio::time::timeout(std::time::Duration::from_secs(60), super::client_gone());
+    assert!(gone.await.is_err());
+  }
+
   use crate::service::testing::*;
 
   #[tokio::test]
