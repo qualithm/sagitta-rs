@@ -4,6 +4,15 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.32.0
+
+### Added
+
+- `Sagitta::sql_info` and `SagittaServiceBuilder::sql_info` change what `GetSqlInfo` reports, such as
+  the server's name, version and whether it is read-only. Anything left alone keeps sagitta's answer.
+- `Sagitta::xdbc_type_info` and `SagittaServiceBuilder::xdbc_type_info` replace the types
+  `GetXdbcTypeInfo` lists.
+
 ## 0.31.2
 
 ### Security

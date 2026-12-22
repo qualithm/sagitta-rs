@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::{InMemoryUserStore, InterceptionLimits, TicketKey, UserStore};
 use crate::{MemoryStore, Store};
 use arrow_flight::flight_service_server::FlightServiceServer;
+use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfoData};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -26,6 +27,7 @@ use tracing::{info, warn};
 use crate::config::{Config, GrpcCompression, ServerConfig, TlsConfig};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::SharedInterceptor;
+use crate::metadata::edited_sql_info;
 use crate::observed::Observed;
 use crate::service::{CustomAction, SagittaService};
 
@@ -194,6 +196,8 @@ pub struct Sagitta {
   interception_limits: InterceptionLimits,
   ticket_key: Option<TicketKey>,
   runtime_env: Option<Arc<RuntimeEnv>>,
+  sql_info: Option<SqlInfoData>,
+  xdbc_type_info: Option<XdbcTypeInfoData>,
 }
 
 impl Sagitta {
@@ -211,6 +215,8 @@ impl Sagitta {
       interception_limits: InterceptionLimits::default(),
       ticket_key: None,
       runtime_env: None,
+      sql_info: None,
+      xdbc_type_info: None,
     }
   }
 
@@ -284,6 +290,24 @@ impl Sagitta {
   /// [`SagittaServiceBuilder::runtime_env`](crate::SagittaServiceBuilder::runtime_env).
   pub fn runtime_env(mut self, runtime: Arc<RuntimeEnv>) -> Self {
     self.runtime_env = Some(runtime);
+    self
+  }
+
+  /// Change what `GetSqlInfo` reports, such as the server's name and version. See
+  /// [`SagittaServiceBuilder::sql_info`](crate::SagittaServiceBuilder::sql_info).
+  ///
+  /// # Panics
+  ///
+  /// Panics when the values can't be put in one Arrow batch.
+  pub fn sql_info(mut self, edit: impl FnOnce(&mut SqlInfoDataBuilder)) -> Self {
+    self.sql_info = Some(edited_sql_info(edit));
+    self
+  }
+
+  /// Report `types` from `GetXdbcTypeInfo` instead of every type sagitta's own SQL has. See
+  /// [`SagittaServiceBuilder::xdbc_type_info`](crate::SagittaServiceBuilder::xdbc_type_info).
+  pub fn xdbc_type_info(mut self, types: XdbcTypeInfoData) -> Self {
+    self.xdbc_type_info = Some(types);
     self
   }
 
@@ -380,7 +404,8 @@ impl Sagitta {
       .user_store(user_store)
       .catalog_name(config.catalog_name.as_str())
       .default_schema(config.default_schema.as_str())
-      .query_limits(config.server.query_limits());
+      .query_limits(config.server.query_limits())
+      .info(self.sql_info, self.xdbc_type_info);
 
     if let Some(runtime) = self.runtime_env {
       builder = builder.runtime_env(runtime);
@@ -2159,6 +2184,117 @@ mod tests {
       client_key_pem,
       issuer,
     }
+  }
+
+  /// The rows of what the metadata query `info` describes, as `client` reads them.
+  async fn metadata_rows(
+    client: &mut arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>,
+    info: arrow_flight::FlightInfo,
+  ) -> arrow_array::RecordBatch {
+    use futures::TryStreamExt;
+
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<_> = client
+      .do_get(ticket)
+      .await
+      .unwrap()
+      .try_collect()
+      .await
+      .unwrap();
+    assert_eq!(batches.len(), 1);
+    batches[0].clone()
+  }
+
+  /// An embedder names its own server and types, and the answers it leaves alone stay sagitta's.
+  #[tokio::test]
+  async fn an_embedder_describes_its_own_server() {
+    use arrow_array::cast::AsArray;
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use arrow_flight::sql::metadata::{XdbcTypeInfo, XdbcTypeInfoDataBuilder};
+    use arrow_flight::sql::{CommandGetXdbcTypeInfo, SqlInfo, XdbcDataType};
+
+    let mut types = XdbcTypeInfoDataBuilder::new();
+    types.append(XdbcTypeInfo {
+      type_name: "BIGINT".into(),
+      sql_data_type: XdbcDataType::XdbcBigint,
+      ..XdbcTypeInfo::default()
+    });
+    let password = crate::auth::random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+      Sagitta::builder()
+        .user_store(Arc::new(users))
+        .sql_info(|info| {
+          info.append(SqlInfo::FlightSqlServerName, "warehouse");
+          info.append(SqlInfo::FlightSqlServerVersion, "7.1.0");
+          info.append(SqlInfo::FlightSqlServerReadOnly, true);
+        })
+        .xdbc_type_info(types.build().unwrap())
+        .run(Some(listener), std::future::pending()),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel);
+    client.handshake("admin", &password).await.unwrap();
+
+    let asked = vec![
+      SqlInfo::FlightSqlServerName,
+      SqlInfo::FlightSqlServerVersion,
+      SqlInfo::FlightSqlServerReadOnly,
+      SqlInfo::SqlTransactionsSupported,
+      SqlInfo::FlightSqlServerTransaction,
+    ];
+    let info = client.get_sql_info(asked).await.unwrap();
+    let rows = metadata_rows(&mut client, info).await;
+    let values = rows.column(1).as_union();
+    let codes = rows
+      .column(0)
+      .as_primitive::<arrow_array::types::UInt32Type>();
+    let value = |info: SqlInfo| {
+      let row = codes.values().iter().position(|code| *code == info as u32);
+      values.value(row.expect("a value for the code"))
+    };
+    assert_eq!(
+      value(SqlInfo::FlightSqlServerName)
+        .as_string::<i32>()
+        .value(0),
+      "warehouse"
+    );
+    assert_eq!(
+      value(SqlInfo::FlightSqlServerVersion)
+        .as_string::<i32>()
+        .value(0),
+      "7.1.0"
+    );
+    assert!(
+      value(SqlInfo::FlightSqlServerReadOnly)
+        .as_boolean()
+        .value(0)
+    );
+    assert!(
+      !value(SqlInfo::SqlTransactionsSupported)
+        .as_boolean()
+        .value(0)
+    );
+    let transaction = value(SqlInfo::FlightSqlServerTransaction);
+    assert_eq!(
+      transaction
+        .as_primitive::<arrow_array::types::Int32Type>()
+        .value(0),
+      0
+    );
+
+    let every_type = CommandGetXdbcTypeInfo { data_type: None };
+    let info = client.get_xdbc_type_info(every_type).await.unwrap();
+    let rows = metadata_rows(&mut client, info).await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_string::<i32>().value(0), "BIGINT");
   }
 
   /// Run `config` on an ephemeral port until the test ends.

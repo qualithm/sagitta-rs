@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_flight::encode::FlightDataEncoderBuilder;
+use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfoData};
 use arrow_ipc::writer::IpcWriteOptions;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::Stream;
@@ -30,7 +31,7 @@ use crate::config::IpcCompression;
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::{InterceptContext, SharedInterceptor};
 use crate::ipc_guard::IpcLimits;
-use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine};
+use crate::metadata::{DEFAULT_CATALOG, DEFAULT_SCHEMA, MetadataEngine, edited_sql_info};
 use crate::session::Sessions;
 use crate::sql::{HandleLimits, SqlEngine};
 use crate::{InMemoryUserStore, UserStore};
@@ -92,6 +93,8 @@ pub struct SagittaServiceBuilder {
   exchange_handlers: Vec<Arc<dyn ExchangeHandler>>,
   interception_limits: crate::InterceptionLimits,
   ticket_key: Option<crate::TicketKey>,
+  sql_info: Option<SqlInfoData>,
+  xdbc_type_info: Option<XdbcTypeInfoData>,
 }
 
 impl SagittaServiceBuilder {
@@ -109,6 +112,8 @@ impl SagittaServiceBuilder {
       exchange_handlers: Vec::new(),
       interception_limits: crate::InterceptionLimits::default(),
       ticket_key: None,
+      sql_info: None,
+      xdbc_type_info: None,
     }
   }
 
@@ -200,6 +205,42 @@ impl SagittaServiceBuilder {
     self
   }
 
+  /// Change what `GetSqlInfo` reports. `edit` starts from sagitta's own answers, and each value it
+  /// appends replaces the one for that code: append
+  /// [`FlightSqlServerName`](arrow_flight::sql::SqlInfo::FlightSqlServerName) and
+  /// [`FlightSqlServerVersion`](arrow_flight::sql::SqlInfo::FlightSqlServerVersion) to name your own
+  /// server.
+  ///
+  /// This changes only what clients are told, never what the server allows.
+  ///
+  /// # Panics
+  ///
+  /// Panics when the values can't be put in one Arrow batch.
+  #[must_use]
+  pub fn sql_info(mut self, edit: impl FnOnce(&mut SqlInfoDataBuilder)) -> Self {
+    self.sql_info = Some(edited_sql_info(edit));
+    self
+  }
+
+  /// Report `types` from `GetXdbcTypeInfo` instead of every type sagitta's own SQL has, for a store
+  /// that takes fewer.
+  #[must_use]
+  pub fn xdbc_type_info(mut self, types: XdbcTypeInfoData) -> Self {
+    self.xdbc_type_info = Some(types);
+    self
+  }
+
+  /// The answers [`Sagitta`](crate::Sagitta) was given for both, where it was.
+  pub(crate) fn info(
+    mut self,
+    sql_info: Option<SqlInfoData>,
+    xdbc_type_info: Option<XdbcTypeInfoData>,
+  ) -> Self {
+    self.sql_info = sql_info;
+    self.xdbc_type_info = xdbc_type_info;
+    self
+  }
+
   /// Build the service.
   pub async fn build(self) -> SagittaService {
     let store = self.store;
@@ -218,7 +259,8 @@ impl SagittaServiceBuilder {
     }
     SagittaService {
       metadata_engine: MetadataEngine::new(store.clone(), &self.catalog_name, &self.default_schema)
-        .with_views(sql_engine.catalog()),
+        .with_views(sql_engine.catalog())
+        .with_info(self.sql_info, self.xdbc_type_info),
       sql_engine: Arc::new(sql_engine),
       sessions: Sessions::default(),
       store,
