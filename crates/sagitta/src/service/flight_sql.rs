@@ -187,7 +187,7 @@ impl SagittaService {
       }
     };
     let decoded = self
-      .decode_flight_stream(first, rest, "parameter data")
+      .decode_flight_stream(first, rest, "parameter data", None)
       .await?;
     Ok(decoded.batches)
   }

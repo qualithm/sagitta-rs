@@ -317,7 +317,13 @@ status details (a `google.rpc.ErrorInfo`). sagitta's own reasons have the domain
 | `FAILED_PRECONDITION`                   | `SCHEMA_CHANGED`                                                                              |
 | `RESOURCE_EXHAUSTED`, so wait and retry | `TOO_MANY_REQUESTS`, `TOO_MANY_STATEMENTS`, `TOO_MANY_PREPARED_STATEMENTS`, `TOO_MANY_HANDSHAKES` |
 | `RESOURCE_EXHAUSTED`, so ask for less   | `QUERY_MEMORY_LIMIT`, `STATEMENT_TOO_LARGE`, `MESSAGE_TOO_LARGE`, `PARAMETERS_TOO_LARGE`      |
+| `INVALID_ARGUMENT`, so send less        | `MESSAGE_TOO_LARGE`, `STREAM_TOO_LARGE`                                                       |
 | `DEADLINE_EXCEEDED`                     | `QUERY_TIMEOUT`                                                                               |
+
+A write refused as too large says how large it may be in `limit_bytes`, counted once decoded. With
+no `max_decoded_stream_bytes` set, a stream's limit grows with the bytes sent, so split a write in
+halves rather than by that number. Stop at one row: a row or a dictionary over the limit is refused
+however the write is split.
 
 A store or interceptor sends its own with `Error::with_reason`, which takes a reason, a domain and,
 for an error worth retrying, how long to wait:

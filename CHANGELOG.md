@@ -16,6 +16,15 @@ has a Migration section. Every release is on
 - `DoPut` now calls `Store::get_schema` before it hands the batches to the store, and fails when that
   fails for any reason but a missing dataset.
 
+### Changed
+
+- A `DoPut`, `DoExchange` or parameter stream refused by a decode limit says so with the reason
+  `MESSAGE_TOO_LARGE` or `STREAM_TOO_LARGE`, and the limit as `limit_bytes`. The status is still
+  `INVALID_ARGUMENT`, and the message no longer starts with "Protocol error". Send fewer rows in each
+  batch for the first, or in each stream for the second.
+- Each of these refusals is logged at `WARN`, with the dataset path, the limit, the bytes sent and the
+  rows decoded.
+
 ## 0.31.1
 
 ### Security

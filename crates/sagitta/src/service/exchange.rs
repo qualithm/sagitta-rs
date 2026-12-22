@@ -122,7 +122,7 @@ impl SagittaService {
         info!(path = %path, "echo exchange");
 
         let decoded = self
-          .decode_flight_stream(first, stream, "flight data")
+          .decode_flight_stream(first, stream, "flight data", Some(&path))
           .await?;
         let Decoded {
           schema, batches, ..
@@ -172,7 +172,7 @@ impl SagittaService {
           .map_err(Status::from)?;
 
         let decoded = self
-          .decode_flight_stream(first, stream, "flight data")
+          .decode_flight_stream(first, stream, "flight data", Some(&data_path))
           .await?;
         self.check_stored(&data_path, &decoded).await?;
         let Decoded {
