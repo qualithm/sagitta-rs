@@ -14,10 +14,12 @@ use arrow_flight::{
 use arrow_ipc::writer::IpcWriteOptions;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
+use crate::error::{ERROR_DOMAIN, ErrorReason};
 use crate::expanded::Measured;
 use crate::interceptor::InterceptContext;
+use crate::ipc_guard::OverLimit;
 use crate::metadata::MetadataQuery;
 use crate::service::auth::require_write;
 use crate::service::{BoxedFlightStream, SagittaService, stream_read_status, to_completion};
@@ -29,6 +31,53 @@ use crate::{Dataset, Store};
 /// Record batches on their way to the FlightData encoder.
 type BoxedRecordBatchStream =
   Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch, FlightError>> + Send + 'static>>;
+
+/// What a client's Flight data stream decoded to.
+pub(super) struct Decoded {
+  /// The schema, if one arrived.
+  pub(super) schema: Option<arrow_schema::SchemaRef>,
+  pub(super) batches: Vec<arrow_array::RecordBatch>,
+  /// The bytes the batches take once each row holds its own value.
+  expanded: u64,
+  /// The bytes the client sent.
+  received: u64,
+}
+
+/// The status for a client's data that `error` refuses while `context`. Data over a limit is told
+/// apart by its reason, and logged: a client may send it again for ever.
+fn refused(
+  context: &str,
+  error: FlightError,
+  path: Option<&DataPath>,
+  sent_bytes: u64,
+  rows: usize,
+) -> Status {
+  let error = match error {
+    FlightError::ExternalError(error) => match error.downcast::<OverLimit>() {
+      Ok(over) => {
+        let limit_bytes = over.bytes;
+        // A client chooses how long its path is.
+        let path = path.map(|path| path.to_string().chars().take(256).collect::<String>());
+        warn!(
+          request_id = %crate::observed::current_request_id(),
+          path = path.map(tracing::field::display),
+          limit = over.limit.name(),
+          limit_bytes,
+          sent_bytes,
+          rows,
+          "client data over a decode limit refused"
+        );
+        let status = Status::invalid_argument(format!("{context}: {over}"));
+        return ErrorReason::new(over.limit.reason(), ERROR_DOMAIN)
+          .with_metadata("limit_bytes", limit_bytes.to_string())
+          .attach(&status);
+      }
+      Err(error) => FlightError::ExternalError(error),
+    },
+    error => error,
+  };
+  Status::invalid_argument(format!("{context}: {error}"))
+}
 
 impl SagittaService {
   /// Convert a stored dataset to a FlightInfo.
@@ -57,20 +106,16 @@ impl SagittaService {
 
   /// Decode a Flight data stream whose first message the caller already read: the schema, if
   /// one arrived, and every record batch. Every decode site goes through here, so each gets the
-  /// decompressed-size guard and the panic guard. `what` names the data in errors.
+  /// decompressed-size guard and the panic guard. `what` names the data in errors, and `path` the
+  /// dataset it is for in logs.
   #[allow(clippy::result_large_err)]
   pub(super) async fn decode_flight_stream<S>(
     &self,
     first: FlightData,
     rest: S,
     what: &str,
-  ) -> Result<
-    (
-      Option<arrow_schema::SchemaRef>,
-      Vec<arrow_array::RecordBatch>,
-    ),
-    Status,
-  >
+    path: Option<&DataPath>,
+  ) -> Result<Decoded, Status>
   where
     S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static,
   {
@@ -86,6 +131,8 @@ impl SagittaService {
     let mut decoder = std::pin::pin!(FlightRecordBatchStream::new_from_flight_data(combined));
     let mut batches = Vec::new();
     let mut expanded: u64 = 0;
+    let mut rows: usize = 0;
+    let context = format!("failed to decode {what}");
     let mut measured = Measured::default();
     // arrow-ipc panics on some malformed messages instead of returning an error, so a panic
     // while decoding is refused like any other malformed stream (qualithm/pm#3352).
@@ -96,14 +143,13 @@ impl SagittaService {
         Status::invalid_argument(format!("failed to decode {what}: malformed ipc message"))
       })?
       .map_err(|e| match e {
-        FlightError::Tonic(status) => {
-          stream_read_status(&format!("failed to decode {what}"), &status)
-        }
-        other => Status::invalid_argument(format!("failed to decode {what}: {other}")),
+        FlightError::Tonic(status) => stream_read_status(&context, &status),
+        other => refused(&context, other, path, sent.load(Ordering::Relaxed), rows),
       })?
     {
       // Before the batch is cast, copied or handed to the store.
       let sent = sent.load(Ordering::Relaxed);
+      rows = rows.saturating_add(batch.num_rows());
       expanded = std::panic::catch_unwind(AssertUnwindSafe(|| {
         self
           .ipc_limits
@@ -112,10 +158,42 @@ impl SagittaService {
       .map_err(|_| {
         Status::invalid_argument(format!("failed to decode {what}: malformed ipc message"))
       })?
-      .map_err(|e| Status::invalid_argument(format!("failed to decode {what}: {e}")))?;
+      .map_err(|e| refused(&context, e, path, sent, rows))?;
       batches.push(batch);
     }
-    Ok((decoder.schema().cloned(), batches))
+    Ok(Decoded {
+      schema: decoder.schema().cloned(),
+      batches,
+      expanded,
+      received: sent.load(Ordering::Relaxed),
+    })
+  }
+
+  /// Refuse `decoded` when storing it in the dataset at `path` would take it over the decode limits.
+  /// Call this before the store has the batches.
+  ///
+  /// This reads the schema from the service's own store: a caller's may refuse it to one who can only
+  /// write.
+  #[allow(clippy::result_large_err)]
+  pub(super) async fn check_stored(
+    &self,
+    path: &DataPath,
+    decoded: &Decoded,
+  ) -> Result<(), Status> {
+    let table = match self.store.get_schema(path).await {
+      Ok(table) => table,
+      // A dataset the write creates has the stream's own columns.
+      Err(e) if matches!(e.kind(), crate::Error::NotFound(_)) => return Ok(()),
+      Err(e) => return Err(e.into()),
+    };
+    self
+      .ipc_limits
+      .check_stored(&decoded.batches, &table, decoded.expanded, decoded.received)
+      .map_err(|e| {
+        let rows = decoded.batches.iter().map(|batch| batch.num_rows()).sum();
+        let context = "failed to store flight data";
+        refused(context, e, Some(path), decoded.received, rows)
+      })
   }
 
   /// Inner implementation of do_put that works with any stream.
@@ -174,9 +252,13 @@ impl SagittaService {
     // opaque request metadata before the message is consumed by the decoder.
     let request_metadata = first.app_metadata.clone();
 
-    let (schema, batches) = self
-      .decode_flight_stream(first, stream, "flight data")
+    let decoded = self
+      .decode_flight_stream(first, stream, "flight data", Some(&path))
       .await?;
+    self.check_stored(&path, &decoded).await?;
+    let Decoded {
+      schema, batches, ..
+    } = decoded;
     // A stream must at least have carried a schema message.
     let schema =
       schema.ok_or_else(|| Status::invalid_argument("no schema received in flight data stream"))?;
@@ -2483,5 +2565,131 @@ mod tests {
         "{budget}: {err}"
       );
     }
+  }
+
+  /// Rows are counted with the nulls of the columns a client leaves out before they are stored, over
+  /// one message and over a stream.
+  #[tokio::test]
+  async fn test_left_out_columns_count_toward_the_limits() {
+    use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+
+    let flag = Field::new("flag", DataType::Boolean, true);
+    let mut fields = vec![flag.clone()];
+    fields.extend((0..4).map(|i| Field::new(format!("n{i}"), DataType::Int64, true)));
+    let table = Arc::new(Schema::new(fields));
+    let flags = |rows: usize| {
+      let column: ArrayRef = Arc::new(BooleanArray::from(vec![true; rows]));
+      RecordBatch::try_new(Arc::new(Schema::new(vec![flag.clone()])), vec![column]).unwrap()
+    };
+    let send = |segments: &'static [&'static str], rows: usize, batches: usize| {
+      let table = table.clone();
+      let batch = flags(rows);
+      async move {
+        let store = Arc::new(crate::MemoryStore::new());
+        let path = DataPath::new(vec!["wide".to_string()]);
+        crate::Store::put(store.as_ref(), path, table, vec![])
+          .await
+          .unwrap();
+        let service = SagittaService::builder(store)
+          .build()
+          .await
+          .with_ipc_limits(crate::IpcLimits {
+            max_decompressed_message_bytes: 64 * 1024,
+            max_decoded_stream_bytes: 256 * 1024,
+          });
+        let segments = segments.iter().map(|s| s.to_string()).collect();
+        let mut messages = batch_messages(FlightDescriptor::new_path(segments), &batch);
+        let message = messages[1].as_ref().unwrap().clone();
+        messages.extend((1..batches).map(|_| Ok(message.clone())));
+        let messages = futures::stream::iter(messages);
+        let ctx = InterceptContext::default();
+        service.do_put_inner(messages, &ctx).await.map(|_| ())
+      }
+    };
+
+    send(&["wide"], 1_000, 1).await.expect("an ordinary batch");
+    let err = send(&["wide"], 4_000, 1).await.expect_err("one batch");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    assert!(err.message().contains("ipc message holds over"), "{err}");
+    let err = send(&["wide"], 1_000, 10).await.expect_err("ten batches");
+    assert!(err.message().contains("ipc stream holds over"), "{err}");
+    // A dataset the write creates has only the columns sent.
+    send(&["new"], 4_000, 1).await.expect("a new dataset");
+  }
+
+  /// A put over a limit says which with a reason a client can act on, and is logged once with no
+  /// value from its rows. Malformed data does neither.
+  #[test]
+  fn test_a_put_over_a_limit_has_a_reason_and_a_warning() {
+    use tonic_types::StatusExt;
+    use tracing_subscriber::prelude::*;
+
+    let put = |rows: usize, batches: usize, damage: bool| {
+      let captured = CapturedEvents::default();
+      let subscriber = tracing_subscriber::registry().with(captured.clone());
+      let _guard = tracing::subscriber::set_default(subscriber);
+      let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+      let err = runtime.block_on(async {
+        let service = SagittaService::builder(Arc::new(crate::MemoryStore::new()))
+          .build()
+          .await
+          .with_ipc_limits(crate::IpcLimits {
+            max_decompressed_message_bytes: 64 * 1024,
+            max_decoded_stream_bytes: 80 * 1024,
+          });
+        let descriptor = FlightDescriptor::new_path(vec!["big".to_string()]);
+        let mut messages = batch_messages(descriptor, &null_rows(rows));
+        let mut message = messages.pop().unwrap().unwrap();
+        if damage {
+          message.data_header = message.data_header.slice(..8);
+        }
+        messages.extend(std::iter::repeat_n(Ok(message), batches));
+        let messages = futures::stream::iter(messages);
+        let ctx = InterceptContext::default();
+        let put = service.do_put_inner(messages, &ctx);
+        put.await.expect_err("a refused put")
+      });
+      assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+      let warnings: Vec<String> = captured.0.lock().unwrap().clone();
+      let refusals = warnings
+        .into_iter()
+        .filter(|event| event.contains("over a decode limit"));
+      (err.get_details_error_info(), refusals.collect::<Vec<_>>())
+    };
+
+    let limits = [
+      (5_000, 1, "message", "MESSAGE_TOO_LARGE", 5_000),
+      (3_000, 2, "stream", "STREAM_TOO_LARGE", 6_000),
+    ];
+    for (rows, batches, limit, reason, counted) in limits {
+      let (info, warnings) = put(rows, batches, false);
+      let info = info.expect("a reason");
+      assert_eq!(
+        (info.reason.as_str(), info.domain.as_str()),
+        (reason, "sagitta")
+      );
+      let bytes = info.metadata["limit_bytes"].clone();
+      let [warning] = warnings.as_slice() else {
+        panic!("one warning, not {warnings:?}");
+      };
+      for field in [
+        "path=big".to_string(),
+        format!("limit=\"{limit}\""),
+        format!("limit_bytes={bytes}"),
+        "sent_bytes=".to_string(),
+        format!("rows={counted}"),
+      ] {
+        assert!(warning.contains(&field), "{field} in {warning}");
+      }
+    }
+    let (info, warnings) = put(3, 1, true);
+    assert!(
+      info.is_none() && warnings.is_empty(),
+      "{info:?} {warnings:?}"
+    );
   }
 }

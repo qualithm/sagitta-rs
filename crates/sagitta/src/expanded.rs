@@ -16,7 +16,7 @@ pub(crate) const VALUE_BYTES: u64 = 8;
 
 /// What a string, list or other variable-size row counts for beside its contents, and a row its
 /// column stores nothing for: the width of a string view.
-const ROW_BYTES: u64 = 16;
+pub(crate) const ROW_BYTES: u64 = 16;
 
 /// About how many bytes the rows of `batch` take when each holds its own value, or `None` when that
 /// is over `cap`.
@@ -79,13 +79,18 @@ macro_rules! dictionary_sizes {
     })
   }};
 }
-fn to_u64(n: usize) -> u64 {
+pub(crate) fn to_u64(n: usize) -> u64 {
   u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// The [`expanded_bytes`] of one array, or `None` when that is over `cap`.
+pub(crate) fn array_bytes(array: &dyn Array, cap: u64) -> Option<u64> {
+  Sizes::of(array, cap, &mut Measured::default())?.total(array.len(), cap)
 }
 
 /// What a null of `data_type` takes written out: the fixed-size parts of a type are there whether or
 /// not a value is.
-fn null_bytes(data_type: &DataType) -> u64 {
+pub(crate) fn null_bytes(data_type: &DataType) -> u64 {
   match data_type {
     DataType::FixedSizeBinary(width) => u64::try_from(*width).unwrap_or(0).max(ROW_BYTES),
     DataType::FixedSizeList(field, size) => null_bytes(field.data_type())

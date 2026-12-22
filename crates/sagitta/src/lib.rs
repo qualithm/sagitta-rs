@@ -99,6 +99,7 @@ mod sql;
 mod statement_cache;
 mod statement_log;
 mod store;
+mod stored;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod ticket;
