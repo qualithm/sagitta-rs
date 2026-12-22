@@ -50,7 +50,10 @@ fn a_dataset_is_built_with_setters() {
     .with_updated_at(2)
     .with_tags([("team".to_string(), "ops".to_string())].into());
   assert_eq!(dataset.path, path);
-  assert_eq!((dataset.total_records, dataset.total_bytes), (3, 24));
+  assert_eq!(
+    (dataset.total_records, dataset.total_bytes),
+    (Some(3), Some(24))
+  );
   assert_eq!((dataset.created_at, dataset.updated_at), (Some(1), Some(2)));
   assert_eq!(dataset.tags["team"], "ops");
 }

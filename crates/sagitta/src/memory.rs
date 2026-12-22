@@ -20,19 +20,47 @@ use futures::stream;
 use crate::store::{Dataset, Store};
 
 /// Entry stored in memory for each dataset.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct MemoryEntry {
   schema: SchemaRef,
   batches: Vec<Arc<RecordBatch>>,
+  /// Rows in `batches`, kept as they change so listing never walks them.
+  total_records: u64,
+  /// Arrow memory of `batches`, kept the same way.
+  total_bytes: u64,
 }
 
 impl MemoryEntry {
-  fn total_records(&self) -> usize {
-    self.batches.iter().map(|b| b.num_rows()).sum()
+  fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
+    let mut entry = Self {
+      schema,
+      batches: Vec::new(),
+      total_records: 0,
+      total_bytes: 0,
+    };
+    entry.append(batches);
+    entry
   }
 
-  fn total_bytes(&self) -> usize {
-    self.batches.iter().map(|b| b.get_array_memory_size()).sum()
+  fn append(&mut self, batches: Vec<RecordBatch>) {
+    for batch in batches {
+      self.total_records += batch.num_rows() as u64;
+      self.total_bytes += batch.get_array_memory_size() as u64;
+      self.batches.push(Arc::new(batch));
+    }
+  }
+
+  fn clear(&mut self) {
+    self.batches.clear();
+    self.total_records = 0;
+    self.total_bytes = 0;
+  }
+
+  /// The dataset this entry is at `path`.
+  fn dataset(&self, path: &DataPath) -> Dataset {
+    Dataset::new(path.clone(), self.schema.clone())
+      .with_total_records(self.total_records)
+      .with_total_bytes(self.total_bytes)
   }
 }
 
@@ -78,13 +106,7 @@ impl MemoryStore {
       .write()
       .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
-    datasets.insert(
-      path,
-      MemoryEntry {
-        schema,
-        batches: batches.into_iter().map(Arc::new).collect(),
-      },
-    );
+    datasets.insert(path, MemoryEntry::new(schema, batches));
 
     Ok(())
   }
@@ -501,15 +523,7 @@ impl Store for MemoryStore {
             .map(|s| s == filter)
             .unwrap_or(false),
         })
-        .map(|(path, entry)| Dataset {
-          path: path.clone(),
-          schema: entry.schema.clone(),
-          total_records: entry.total_records(),
-          total_bytes: entry.total_bytes(),
-          created_at: None,
-          updated_at: None,
-          tags: Default::default(),
-        })
+        .map(|(path, entry)| entry.dataset(path))
         .collect(),
     )
   }
@@ -524,15 +538,7 @@ impl Store for MemoryStore {
       .get(path)
       .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
-    Ok(Dataset {
-      path: path.clone(),
-      schema: entry.schema.clone(),
-      total_records: entry.total_records(),
-      total_bytes: entry.total_bytes(),
-      created_at: None,
-      updated_at: None,
-      tags: Default::default(),
-    })
+    Ok(entry.dataset(path))
   }
 
   async fn get_schema(&self, path: &DataPath) -> Result<SchemaRef> {
@@ -587,10 +593,7 @@ impl Store for MemoryStore {
     let Entry::Vacant(slot) = datasets.entry(path) else {
       return Ok(false);
     };
-    slot.insert(MemoryEntry {
-      schema,
-      batches: batches.into_iter().map(Arc::new).collect(),
-    });
+    slot.insert(MemoryEntry::new(schema, batches));
     Ok(true)
   }
 
@@ -624,9 +627,7 @@ impl Store for MemoryStore {
       )));
     }
 
-    for batch in batches {
-      entry.batches.push(Arc::new(batch));
-    }
+    entry.append(batches);
 
     Ok(())
   }
@@ -641,7 +642,7 @@ impl Store for MemoryStore {
       .get_mut(path)
       .ok_or_else(|| Error::NotFound(path.to_string()))?;
 
-    entry.batches.clear();
+    entry.clear();
 
     Ok(())
   }
@@ -684,17 +685,16 @@ impl Store for MemoryStore {
   }
 
   async fn copy(&self, src: &DataPath, dst: DataPath) -> Result<()> {
-    let (schema, batches) = {
+    let entry = {
       let datasets = self
         .datasets
         .read()
         .map_err(|e| Error::Internal(format!("failed to acquire read lock: {}", e)))?;
 
-      let entry = datasets
+      datasets
         .get(src)
-        .ok_or_else(|| Error::NotFound(src.to_string()))?;
-
-      (entry.schema.clone(), entry.batches.clone())
+        .cloned()
+        .ok_or_else(|| Error::NotFound(src.to_string()))?
     };
 
     let mut datasets = self
@@ -702,7 +702,7 @@ impl Store for MemoryStore {
       .write()
       .map_err(|_| Error::Internal("store lock poisoned".to_string()))?;
 
-    datasets.insert(dst, MemoryEntry { schema, batches });
+    datasets.insert(dst, entry);
 
     Ok(())
   }
@@ -788,6 +788,73 @@ mod tests {
     DataPath::from(vec!["test", "table"])
   }
 
+  /// What `dataset` reports, and what its batches hold.
+  async fn totals(store: &MemoryStore, path: &DataPath) -> [(Option<u64>, Option<u64>); 3] {
+    use futures::TryStreamExt;
+
+    let listed = store.list(None).await.unwrap();
+    let listed = listed.iter().find(|d| &d.path == path).unwrap();
+    let got = store.get(path).await.unwrap();
+    let stream = store.get_batches(path).await.unwrap();
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+    let bytes = batches.iter().map(|b| b.get_array_memory_size() as u64);
+    [
+      (listed.total_records, listed.total_bytes),
+      (got.total_records, got.total_bytes),
+      (Some(rows), Some(bytes.sum())),
+    ]
+  }
+
+  #[tokio::test]
+  async fn test_cached_totals_follow_every_write() {
+    let store = MemoryStore::with_test_fixtures();
+    let source = DataPath::from(vec!["test", "integers"]);
+    let schema = store.get_schema(&source).await.unwrap();
+    let batch = store.datasets.read().unwrap()[&source].batches[0]
+      .as_ref()
+      .clone();
+    let path = DataPath::from(vec!["totals"]);
+    let moved = DataPath::from(vec!["moved"]);
+
+    let two = vec![batch.clone(), batch.slice(0, 7)];
+    store.put(path.clone(), schema.clone(), two).await.unwrap();
+    let [listed, got, held] = totals(&store, &path).await;
+    assert_eq!((listed, got), (held, held));
+    assert_eq!(held.0, Some(107));
+
+    let more = vec![batch.clone()];
+    store.append_batches(&path, more.clone()).await.unwrap();
+    let [listed, got, held] = totals(&store, &path).await;
+    assert_eq!((listed, got), (held, held));
+    assert_eq!(held.0, Some(207));
+
+    store.copy(&path, moved.clone()).await.unwrap();
+    assert_eq!(totals(&store, &moved).await, [held; 3]);
+
+    store.truncate(&path).await.unwrap();
+    assert_eq!(totals(&store, &path).await, [(Some(0), Some(0)); 3]);
+    assert_eq!(totals(&store, &moved).await, [held; 3]);
+
+    store.append_batches(&path, more.clone()).await.unwrap();
+    assert_eq!(totals(&store, &path).await[0].0, Some(100));
+    store
+      .put(path.clone(), schema.clone(), vec![])
+      .await
+      .unwrap();
+    assert_eq!(totals(&store, &path).await, [(Some(0), Some(0)); 3]);
+
+    let new = DataPath::from(vec!["new"]);
+    assert!(
+      store
+        .create_if_absent(new.clone(), schema, more)
+        .await
+        .unwrap()
+    );
+    let [listed, got, held] = totals(&store, &new).await;
+    assert_eq!((listed, got), (held, held));
+  }
+
   #[tokio::test]
   async fn test_new_store_is_empty() {
     let store = MemoryStore::new();
@@ -809,7 +876,7 @@ mod tests {
 
     let info = store.get(&path).await.unwrap();
     assert_eq!(info.path, path);
-    assert_eq!(info.total_records, 10);
+    assert_eq!(info.total_records, Some(10));
     assert_eq!(info.schema, schema);
   }
 
@@ -858,7 +925,7 @@ mod tests {
       .unwrap();
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 25);
+    assert_eq!(info.total_records, Some(25));
 
     let stream = store.get_batches(&path).await.unwrap();
     let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
@@ -1024,7 +1091,7 @@ mod tests {
       .unwrap();
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 50);
+    assert_eq!(info.total_records, Some(50));
   }
 
   #[tokio::test]
@@ -1037,7 +1104,7 @@ mod tests {
     store.put(path.clone(), schema, vec![batch]).await.unwrap();
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 0);
+    assert_eq!(info.total_records, Some(0));
   }
 
   #[tokio::test]
@@ -1060,7 +1127,7 @@ mod tests {
 
     assert!(store.contains(&src).await.unwrap());
     assert!(store.contains(&dst).await.unwrap());
-    assert_eq!(store.get(&dst).await.unwrap().total_records, 10);
+    assert_eq!(store.get(&dst).await.unwrap().total_records, Some(10));
   }
 
   #[tokio::test]
@@ -1083,7 +1150,7 @@ mod tests {
 
     assert!(!store.contains(&src).await.unwrap());
     assert!(store.contains(&dst).await.unwrap());
-    assert_eq!(store.get(&dst).await.unwrap().total_records, 10);
+    assert_eq!(store.get(&dst).await.unwrap().total_records, Some(10));
   }
 
   #[tokio::test]
@@ -1159,7 +1226,7 @@ mod tests {
     let path = DataPath::from(vec!["test", "integers"]);
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 100);
+    assert_eq!(info.total_records, Some(100));
 
     let schema = store.get_schema(&path).await.unwrap();
     assert_eq!(schema.fields().len(), 2);
@@ -1171,7 +1238,7 @@ mod tests {
     let path = DataPath::from(vec!["test", "large"]);
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 10_000);
+    assert_eq!(info.total_records, Some(10_000));
   }
 
   #[test]
@@ -1201,7 +1268,7 @@ mod tests {
       .unwrap();
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 8);
+    assert_eq!(info.total_records, Some(8));
   }
 
   #[tokio::test]
@@ -1264,7 +1331,7 @@ mod tests {
         "{result:?}"
       );
     }
-    assert_eq!(store.get(&path).await.unwrap().total_records, 2);
+    assert_eq!(store.get(&path).await.unwrap().total_records, Some(2));
   }
 
   #[tokio::test]
@@ -1285,7 +1352,7 @@ mod tests {
     store.truncate(&path).await.unwrap();
 
     let info = store.get(&path).await.unwrap();
-    assert_eq!(info.total_records, 0);
+    assert_eq!(info.total_records, Some(0));
     // Schema should still be present
     assert!(store.get_schema(&path).await.is_ok());
   }
@@ -1354,7 +1421,7 @@ mod tests {
           written.unwrap();
         }
         let dataset = store.get(&DataPath::from(vec!["t"])).await.unwrap();
-        assert_eq!(dataset.total_records, WRITERS as usize);
+        assert_eq!(dataset.total_records, Some(WRITERS as u64));
       }
     }
   }
