@@ -1,0 +1,53 @@
+# Builds sagitta with its `testing` feature, as an embedder that checks a store does. ci.yaml builds
+# default features only, so without this nothing compiles the feature outside the unit tests.
+# Not a required check. The merge queue has no paths filter and would not wait for it, so it runs on
+# the pull request alone.
+name: Testing Feature
+
+on:
+  pull_request:
+    paths:
+      - "crates/sagitta/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/testing-feature.yaml"
+  workflow_dispatch: {}
+
+concurrency:
+  group: testing-feature-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings" # As ci.yaml, whose cache this restores
+  RUST_VERSION: "1.100.0" # As ci.yaml
+
+jobs:
+  testing-feature:
+    name: Testing Feature
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      # Restores the cache ci.yaml's build job saves on main, and saves none of its own.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-rust"
+          shared-key: "dev"
+          save-if: false
+      - run: cargo clippy -p sagitta --all-targets --features testing --locked -- -D warnings
+      - run: cargo test -p sagitta --doc --features testing --locked
+      - run: cargo test -p sagitta --example custom_store --features testing --locked
+      # docs.rs builds the feature's pages, so their links are checked here too.
+      - run: cargo doc -p sagitta --no-deps --features testing --locked
+        env:
+          RUSTDOCFLAGS: "-Dwarnings"
