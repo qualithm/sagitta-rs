@@ -12,6 +12,7 @@ pub use actions::CustomAction;
 pub(crate) use actions::add_action;
 pub use auth::{DEFAULT_MAX_AUTHENTICATION_WAIT_MS, default_max_concurrent_authentications};
 pub use exchange::{ExchangeHandler, ExchangeInput, ExchangeOutput};
+pub(crate) use flight::check_append;
 
 use std::pin::Pin;
 use std::sync::Arc;

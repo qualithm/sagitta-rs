@@ -753,7 +753,9 @@ pub trait Store: Send + Sync {
         return Ok(Bytes::new());
       }
     }
-    let appended = conformed(&self.get_schema(path).await?)?;
+    let table = self.get_schema(path).await?;
+    crate::service::check_append(path, &batches, &table)?;
+    let appended = conformed(&table)?;
     self.append_batches(path, appended).await?;
     Ok(Bytes::new())
   }

@@ -6,6 +6,12 @@ has a Migration section. Every release is on
 
 ## 0.32.0
 
+### Security
+
+- The default `Store::ingest` counts a client's batches toward
+  `server.max_decompressed_message_bytes` and `server.max_decoded_stream_bytes` by the schema it
+  appends them to.
+
 ### Added
 
 - `Sagitta::sql_info` and `SagittaServiceBuilder::sql_info` change what `GetSqlInfo` reports, such as
