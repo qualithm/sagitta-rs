@@ -172,7 +172,8 @@ impl DatasetVersion {
 /// allowing Sagitta to use in-memory storage, persistent storage,
 /// or other backends. `examples/custom_store.rs` in the repository is a small
 /// one. A method added after a release ships with a default implementation, so a
-/// store keeps compiling when it takes a new sagitta.
+/// store keeps compiling when it takes a new sagitta. To test one against what is
+/// written here, enable the `testing` feature and call `sagitta::testing::check_store`.
 ///
 /// # Implementing a store
 ///

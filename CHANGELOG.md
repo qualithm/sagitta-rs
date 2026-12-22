@@ -4,6 +4,15 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.31.0
+
+### Added
+
+- `sagitta::testing::check_store`, behind the `testing` feature, runs the documented `Store` contract
+  against a store of your own and names each check that fails. `check_reads` runs the reading half
+  against a dataset that is already there, for a store that takes no writes, and
+  `check_atomic_create` checks a `Store::create_if_absent` that other processes race.
+
 ## 0.30.2
 
 ### Fixed
