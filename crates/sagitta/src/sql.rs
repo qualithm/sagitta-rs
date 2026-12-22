@@ -708,8 +708,8 @@ struct PreparedStatement {
   /// Interceptor results held at `GetFlightInfo` for `DoGet`, by the handle
   /// (statement or binding) they were produced for.
   held: HashMap<Bytes, Bytes>,
-  /// The result schema `GetFlightInfo` last advertised for each handle.
-  advertised: HashMap<Bytes, SchemaRef>,
+  /// What `GetFlightInfo` last answered for each handle.
+  advertised: HashMap<Bytes, Advertised>,
   /// When the statement was last used, for idle expiry.
   last_used: Instant,
 }
@@ -736,6 +736,15 @@ impl PreparedStatement {
         SqlError::PreparedStatementNotFound(String::from_utf8_lossy(handle).to_string())
       })
   }
+}
+
+/// What `GetFlightInfo` answered for a prepared query.
+#[derive(Debug, Clone)]
+struct Advertised {
+  /// The [`PreparedQuery::key`] it was asked about.
+  key: String,
+  /// The result schema it sent.
+  schema: SchemaRef,
 }
 
 /// One set of parameter values bound to a prepared statement.
@@ -820,10 +829,10 @@ struct PreparedQuery {
   /// Identifies the statement and binding, so a held result is only reused
   /// for the binding it was produced from.
   key: String,
-  /// The interceptor result held for this handle, if it was taken.
+  /// The handle of the interceptor result held for this one, if any.
   held: Option<Bytes>,
-  /// The result schema `GetFlightInfo` last advertised for this handle.
-  advertised: Option<SchemaRef>,
+  /// What `GetFlightInfo` last answered for this handle, whatever was bound then.
+  advertised: Option<Advertised>,
 }
 
 /// Default most prepared statements one principal may hold open.
@@ -2646,7 +2655,13 @@ impl SqlEngine {
         .insert(ctx, &prepared.key, Some(interception))
         .ok();
       let replaced = self.with_prepared_statement(&handle, ctx, |stmt| {
-        stmt.advertised.insert(handle.clone(), schema.clone());
+        stmt.advertised.insert(
+          handle.clone(),
+          Advertised {
+            key: prepared.key.clone(),
+            schema: schema.clone(),
+          },
+        );
         Ok(match held {
           Some(held) => stmt.held.insert(handle.clone(), held),
           None => stmt.held.remove(&handle),
@@ -2676,7 +2691,13 @@ impl SqlEngine {
     }
     let schema = df.schema().inner().clone();
     self.with_prepared_statement(&handle, ctx, |stmt| {
-      stmt.advertised.insert(handle.clone(), schema.clone());
+      stmt.advertised.insert(
+        handle.clone(),
+        Advertised {
+          key: prepared.key.clone(),
+          schema: schema.clone(),
+        },
+      );
       Ok(())
     })?;
 
@@ -2753,7 +2774,11 @@ impl SqlEngine {
 
     let ctx = &self.prepared_context(handle, ctx)?;
     let mut prepared = self.prepared_query(handle, ctx)?;
-    let advertised = prepared.advertised.take();
+    let (asked, advertised) = prepared
+      .advertised
+      .take()
+      .map(|last| (last.key == prepared.key, last.schema))
+      .unzip();
 
     // Stream the result the interceptor produced for this caller at
     // GetFlightInfo, if it is still held and was produced from this binding. It
@@ -2774,7 +2799,8 @@ impl SqlEngine {
       Some(held) => Some(held),
       None => {
         let again = InterceptContext {
-          reexecution: advertised.is_some(),
+          // A binding made since then has not been asked about.
+          reexecution: asked == Some(true),
           ..ctx.clone()
         };
         self
@@ -4933,8 +4959,18 @@ mod tests {
     bind(2).unwrap();
     prepared_get(&engine, &handle, &alice).await.unwrap();
 
-    // Create, GetFlightInfo, and DoGet again for the rebound query.
-    assert_eq!(interceptor.seen.lock().unwrap().len(), 3);
+    // Create, GetFlightInfo, and DoGet for the rebound query, which is a read of its own.
+    let reexecutions = || -> Vec<bool> {
+      let seen = interceptor.seen.lock().unwrap();
+      seen.iter().map(|ctx| ctx.reexecution).collect()
+    };
+    assert_eq!(reexecutions(), [false; 3]);
+
+    // Asked about this binding and streamed whole, DoGet asks again.
+    prepared_info(&engine, &handle, &alice).await.unwrap();
+    prepared_get(&engine, &handle, &alice).await.unwrap();
+    prepared_get(&engine, &handle, &alice).await.unwrap();
+    assert_eq!(reexecutions(), [false, false, false, false, true]);
   }
 
   #[tokio::test]

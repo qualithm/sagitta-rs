@@ -38,9 +38,10 @@ has a Migration section. Every release is on
 
 ### Changed
 
-- Rows an interceptor returned at `GetFlightInfo` stay held until a `DoGet` has sent them to the
-  end, so one that fails part-way can be retried within `held_ttl` without running the interceptor
-  again. They were released as soon as `DoGet` started.
+- Rows an interceptor returned at `GetFlightInfo` stay held until a `DoGet` has produced the last of
+  them, so one that fails part-way can be retried within `held_ttl` without running the interceptor
+  again. They were released as soon as `DoGet` started. A small result is produced whole before it
+  is sent, so losing the connection then still runs the interceptor again.
 
 ## 0.26.0
 

@@ -189,8 +189,9 @@ pub struct InterceptContext {
   /// asking again because it holds no result to send.
   ///
   /// An interceptor that records each read a caller makes can skip one with this set: the
-  /// `GetFlightInfo` that issued the ticket was the read. Its access checks must still run. sagitta
-  /// sets it; a context passed to one of the engine's methods must leave it `false`.
+  /// `GetFlightInfo` that issued the ticket was the read. Its access checks must still run. A client
+  /// can redeem a ticket more than once before it expires, and each time gets what the query returns
+  /// then. sagitta sets it; a context passed to one of the engine's methods must leave it `false`.
   pub reexecution: bool,
 }
 
@@ -223,18 +224,20 @@ pub struct InterceptContext {
 ///
 /// A ticket returns what the query returns when it is redeemed. Rows returned as
 /// [`QueryInterception::Batches`] at `GetFlightInfo` may be held for that
-/// caller's `DoGet`; they are dropped when the caller has read them to the end or
+/// caller's `DoGet`; they are dropped when a `DoGet` has produced them to the end or
 /// a write of the same caller succeeds, and otherwise when they expire or make
-/// room, and the interceptor is then asked again. A result whose columns no longer match the schema `GetFlightInfo`
-/// advertised fails with `FAILED_PRECONDITION` instead of being sent.
+/// room, and the interceptor is then asked again. A result whose columns no longer
+/// match the schema `GetFlightInfo` advertised fails with `FAILED_PRECONDITION`
+/// instead of being sent.
 ///
 /// # One query, several calls
 ///
 /// An interceptor can be asked more than once for one query a client runs. A `DoGet` that fails or
-/// is dropped part-way can be retried with the same ticket: held
-/// [`QueryInterception::Batches`] are sent again without a call, but a
-/// [`QueryInterception::Stream`] can be read only once, and a result that is no longer held, or
-/// whose ticket another replica redeems, is asked for again. Each such call has
+/// is dropped part-way can be retried with the same ticket. [`QueryInterception::Batches`] are sent
+/// again without a call while they are held, which is until the server has produced the last of
+/// them: a connection lost after that, as with a result small enough to be buffered whole, is not
+/// covered. A [`QueryInterception::Stream`] can be read only once, and another replica holds no
+/// result. The interceptor is asked again for each of these, and each such call has
 /// [`InterceptContext::reexecution`] set, so an interceptor that audits or bills a read can count
 /// it once.
 ///
