@@ -146,6 +146,26 @@ impl Dataset {
   }
 }
 
+/// Names the state a dataset was in, as [`Store::version`] returns it.
+///
+/// Opaque to the engine, which only hands it back to [`Store::put_if_version`]: a commit number, a
+/// snapshot id or an ETag all serve. Every write must change it, and a dataset removed and made
+/// again must not get an old one back.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DatasetVersion(String);
+
+impl DatasetVersion {
+  /// The version `id` names.
+  pub fn new(id: impl Into<String>) -> Self {
+    Self(id.into())
+  }
+
+  /// The name given to [`new`](Self::new).
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
+}
+
 /// Trait for storage backends.
 ///
 /// This trait abstracts over different storage implementations,
@@ -169,8 +189,9 @@ impl Dataset {
 /// | `SELECT` | [`scan_stream`](Self::scan_stream) |
 /// | `INSERT` | [`append_batches`](Self::append_batches) |
 /// | `INSERT OVERWRITE` | [`put`](Self::put), whole table |
-/// | `UPDATE`, `MERGE`, `INSERT ... ON CONFLICT`, `ALTER TABLE` | a read of the table, then [`put`](Self::put), whole table |
-/// | `DELETE` with a `WHERE` | a read of the table, then [`put`](Self::put), whole table |
+/// | `UPDATE` | [`update_where`](Self::update_where), or a rewrite |
+/// | `DELETE` with a `WHERE` | [`delete_where`](Self::delete_where), or a rewrite |
+/// | `MERGE`, `INSERT ... ON CONFLICT`, `ALTER TABLE` | a rewrite |
 /// | `DELETE` without one, `TRUNCATE` | [`get`](Self::get), [`truncate`](Self::truncate) |
 /// | `CREATE TABLE` | [`contains`](Self::contains), [`create_if_absent`](Self::create_if_absent) |
 /// | `CREATE OR REPLACE TABLE` | [`put`](Self::put), whole table |
@@ -178,9 +199,13 @@ impl Dataset {
 /// | `CREATE SCHEMA` | [`schema_exists`](Self::schema_exists), [`create_schema`](Self::create_schema) |
 /// | `DROP SCHEMA` | [`list`](Self::list), [`drop_schema`](Self::drop_schema), and [`remove`](Self::remove) per table with `CASCADE` |
 ///
-/// A one-row `UPDATE` therefore writes the whole table. A store where that is too
-/// dear refuses `put` and claims the statement with a
-/// [`StatementInterceptor`](crate::StatementInterceptor). Views live in the
+/// A rewrite takes the table's [`version`](Self::version), reads the table, and writes
+/// all of it back with [`put_if_version`](Self::put_if_version), or with
+/// [`put`](Self::put) where the store keeps no versions. `INSERT OVERWRITE` and
+/// `CREATE OR REPLACE TABLE` do the same when their query reads the table they replace.
+///
+/// So unless a store implements [`update_where`](Self::update_where), a one-row `UPDATE`
+/// writes the whole table. Views live in the
 /// engine and never reach a store, and nothing calls [`copy`](Self::copy),
 /// [`rename`](Self::rename), [`update_schema`](Self::update_schema) or the
 /// transaction hooks.
@@ -190,9 +215,10 @@ impl Dataset {
 /// One [`put`](Self::put), [`append_batches`](Self::append_batches) or
 /// [`truncate`](Self::truncate) must take effect whole or not at all, and a scan
 /// must see the table as it was before or after one. The engine holds a table's
-/// lock from a statement's read to its write, but only within this process: two
-/// servers writing one table need a backend that detects the conflict and
-/// returns [`Error::Aborted`].
+/// lock from a statement's read to its write, but only within this process. A
+/// store that other processes write to detects a write in between by implementing
+/// [`version`](Self::version) and [`put_if_version`](Self::put_if_version), whose
+/// [`Error::Aborted`] tells the client to run the statement again.
 ///
 /// A write the server starts runs to its end: a client that cancels, times out
 /// or disconnects loses only the answer. So no method that writes is dropped
@@ -534,22 +560,115 @@ pub trait Store: Send + Sync {
   ///
   /// Overwrites any existing dataset at the given path, unconditionally: it
   /// checks no version. Callers pass batches that already match `schema` (see
-  /// [`conform_batch`]), and an implementation may refuse one that does not. SQL statements that rewrite a table (UPDATE, DELETE,
-  /// ALTER TABLE, MERGE, upserts) read it and write it back with one `put`,
-  /// so an implementation must leave the existing dataset intact when the
-  /// write fails.
+  /// [`conform_batch`]), and an implementation may refuse one that does not. SQL
+  /// statements that rewrite a table (UPDATE, DELETE, ALTER TABLE, MERGE, upserts)
+  /// read it and write it back with one `put`, or
+  /// [`put_if_version`](Self::put_if_version) where the store keeps versions, so an
+  /// implementation must leave the existing dataset intact when the write fails.
   ///
   /// The SQL engine serialises writes per table within one process: each
   /// such statement holds the table's write lock from its read to its `put`,
   /// and SQL INSERT, CREATE and DROP TABLE and the default [`Self::ingest`]
   /// take the same lock, so no other write lands in between. Writers in other
-  /// processes, and an overridden `ingest`, are not covered.
+  /// processes, and an overridden `ingest`, are not covered;
+  /// [`put_if_version`](Self::put_if_version) detects those.
   ///
   /// # Errors
   ///
   /// Returns [`Error::InvalidRequest`] for batches that do not match `schema`, and
   /// [`Error::Unavailable`] or [`Error::Internal`] if the write fails.
   async fn put(&self, path: DataPath, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<()>;
+
+  /// The version the dataset at `path` is at now, or `None` when the store keeps none.
+  ///
+  /// A statement that reads a table and writes it back calls this before it reads
+  /// anything it writes back, fails with `ABORTED` if the schema is no longer the one it
+  /// was planned on, and hands the answer to
+  /// [`put_if_version`](Self::put_if_version). Implement both or neither. The default
+  /// returns `None`, and such a statement then writes with [`put`](Self::put): a write
+  /// another process makes in between is lost.
+  ///
+  /// # Errors
+  ///
+  /// Returns `Error::NotFound` if the dataset does not exist.
+  async fn version(&self, path: &DataPath) -> Result<Option<DatasetVersion>> {
+    let _ = path;
+    Ok(None)
+  }
+
+  /// [`put`](Self::put), but only while the dataset is still at `expected`.
+  ///
+  /// The check and the write must be one atomic step, and a refused write must
+  /// leave the dataset as it is. The engine does not try again: the statement
+  /// fails with `ABORTED`, and the client decides whether to run it again.
+  ///
+  /// The default calls [`put`](Self::put). The engine never reaches it on a store
+  /// whose [`version`](Self::version) is the default.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Aborted`] when the dataset is at another version or gone, and
+  /// otherwise as [`put`](Self::put).
+  async fn put_if_version(
+    &self,
+    path: DataPath,
+    expected: &DatasetVersion,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+  ) -> Result<()> {
+    let _ = expected;
+    self.put(path, schema, batches).await
+  }
+
+  /// Remove the rows of the dataset at `path` that match `predicate`, returning how
+  /// many there were, or `None` to have the engine read the table and write back the
+  /// rows it keeps.
+  ///
+  /// SQL `DELETE` with a `WHERE` calls this first, holding the table's lock, when the
+  /// predicate reads nothing but the table's own columns. `predicate` names those
+  /// columns without a table, has its types already coerced, holds no subquery or async
+  /// function, and may call any other function a
+  /// [`SessionExtension`](crate::SessionExtension) registered. A row matches only
+  /// when it is true, so one it is null for stays. Return `None` before changing
+  /// anything, such as for an expression the store cannot evaluate.
+  ///
+  /// The change must take effect whole or not at all. The default returns `None`.
+  ///
+  /// # Errors
+  ///
+  /// Returns `Error::NotFound` if the dataset does not exist, [`Error::Aborted`] when
+  /// another write got in the way, or the error the write fails with.
+  async fn delete_where(&self, path: &DataPath, predicate: &Expr) -> Result<Option<u64>> {
+    let _ = (path, predicate);
+    Ok(None)
+  }
+
+  /// Set columns of the rows of the dataset at `path` that match `predicate`, or of
+  /// every row without one, returning how many matched, or `None` to have the engine
+  /// read the table and write it back changed.
+  ///
+  /// SQL `UPDATE` calls this first, as `DELETE` does
+  /// [`delete_where`](Self::delete_where), with expressions of the same kind. Each of
+  /// `assignments` is a column and its new value, computed from the row as it was, so
+  /// `SET a = b, b = a` swaps them. Compute values only for the rows that match, store
+  /// them in the column's own type as [`conform_batch`] does, and refuse the whole
+  /// change when one does not fit.
+  ///
+  /// The default returns `None`.
+  ///
+  /// # Errors
+  ///
+  /// As [`delete_where`](Self::delete_where), and [`Error::InvalidRequest`] for a value
+  /// that does not fit its column.
+  async fn update_where(
+    &self,
+    path: &DataPath,
+    assignments: &[(String, Expr)],
+    predicate: Option<&Expr>,
+  ) -> Result<Option<u64>> {
+    let _ = (path, assignments, predicate);
+    Ok(None)
+  }
 
   /// Create the dataset at `path` unless there is one, returning whether it did.
   ///
