@@ -98,6 +98,8 @@ mod sql;
 mod statement_cache;
 mod statement_log;
 mod store;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod ticket;
 mod ticket_key;
 mod tls_reload;

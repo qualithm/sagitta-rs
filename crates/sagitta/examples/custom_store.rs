@@ -164,6 +164,16 @@ mod tests {
     assert_eq!(sizes, [1024, 1024, 452]);
   }
 
+  // Run with `--features testing`.
+  #[cfg(feature = "testing")]
+  #[tokio::test]
+  async fn reads_keep_the_store_contract() {
+    let store = Counters { rows: 5 };
+    let numbers = Arc::new(Int64Array::from_iter_values(0..5));
+    let rows = RecordBatch::try_new(Counters::schema(), vec![numbers]).unwrap();
+    sagitta::testing::check_reads(&store, &Counters::path(), &[rows]).await;
+  }
+
   #[tokio::test]
   async fn a_write_is_refused() {
     let store = Counters { rows: 1 };

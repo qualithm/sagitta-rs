@@ -96,7 +96,8 @@ An embedder brings its own parts to `Sagitta::builder()`:
 
 - **`Store`** holds the data. `Store::ingest_with_context` receives the caller with each path
   `DoPut`, and `Store::for_caller` returns the store a caller reads through
-  (see [Per-caller stores](#per-caller-stores)).
+  (see [Per-caller stores](#per-caller-stores)). To test yours against the documented contract,
+  enable the `testing` feature and call `sagitta::testing::check_store`.
 - **`StatementInterceptor`** sees a Flight SQL statement before the engine runs it, ad hoc or
   prepared, and may refuse it, answer it or let it through.
 - **`SessionExtension`** registers SQL functions and optimizer rules on the engine's session once,
