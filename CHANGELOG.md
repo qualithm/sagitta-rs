@@ -4,6 +4,16 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.30.1
+
+### Fixed
+
+- `InterceptContext::reexecution` is set for at most one `DoGet` after each `GetFlightInfo`, and for
+  none once a `DoGet` has sent its result whole. It stayed set for every later `DoGet` of the same
+  ticket or prepared statement, though each returns fresh rows, so an interceptor that skips its
+  audit record on the flag missed those reads. It is never set for a ticket another server issued.
+  A read that fails more than once, or is retried on another server, may now be recorded twice.
+
 ## 0.30.0
 
 ### Added

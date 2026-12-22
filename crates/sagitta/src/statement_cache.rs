@@ -1,6 +1,7 @@
 //! Short-lived store for client statements awaiting their `DoGet`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -125,6 +126,22 @@ struct Held {
   inserted: Instant,
 }
 
+/// The one repeat a `GetFlightInfo` excuses: a `DoGet` that must run its query again takes it, and
+/// so does one that sends the whole result, since the next is then a read of its own.
+#[derive(Debug, Clone)]
+pub(crate) struct Repeat(Arc<AtomicBool>);
+
+impl Repeat {
+  pub(crate) fn new() -> Self {
+    Self(Arc::new(AtomicBool::new(true)))
+  }
+
+  /// Whether it was still there to take.
+  pub(crate) fn take(&self) -> bool {
+    self.0.swap(false, Ordering::Relaxed)
+  }
+}
+
 /// A statement issued at `GetFlightInfo`.
 struct Entry {
   owner: Option<String>,
@@ -135,6 +152,7 @@ struct Entry {
   intercepted: bool,
   /// The result schema `GetFlightInfo` advertised.
   advertised: Option<SchemaRef>,
+  repeat: Repeat,
   held: Option<Held>,
   inserted: Instant,
 }
@@ -146,6 +164,9 @@ pub(crate) struct Redeemed {
   pub query: String,
   /// The result schema `GetFlightInfo` advertised.
   pub advertised: Option<SchemaRef>,
+  /// `None` for a statement known only from its sealed handle: whether its rows were already sent
+  /// is then unknown.
+  pub repeat: Option<Repeat>,
   /// The interceptor result held for the caller.
   pub held: Option<QueryInterception>,
 }
@@ -454,12 +475,15 @@ impl StatementCache {
       (_, None) => return None,
     };
     let issued_ctx = self.issued_context(id, ctx);
-    let advertised = self.advertised(id);
-    if let Some((query, held)) = self.redeem(id, &issued_ctx) {
+    let issued_as = self.issued_as(id);
+    if let Some((query, held)) = self.redeem(id, &issued_ctx)
+      && let Some((advertised, repeat)) = issued_as
+    {
       return Some(Redeemed {
         ctx: issued_ctx,
         query,
         advertised,
+        repeat: Some(repeat),
         held,
       });
     }
@@ -473,6 +497,7 @@ impl StatementCache {
       ctx,
       query: issued.query,
       advertised: Some(issued.schema),
+      repeat: None,
       held: None,
     })
   }
@@ -561,6 +586,7 @@ impl StatementCache {
         query: query.to_string(),
         intercepted,
         advertised: None,
+        repeat: Repeat::new(),
         held,
         inserted: now,
       },
@@ -579,11 +605,11 @@ impl StatementCache {
     }
   }
 
-  /// The result schema advertised for the statement `handle` names.
-  fn advertised(&self, handle: &[u8]) -> Option<SchemaRef> {
+  /// The result schema advertised for the statement `handle` names, and its repeat.
+  fn issued_as(&self, handle: &[u8]) -> Option<(Option<SchemaRef>, Repeat)> {
     let state = lock(&self.state);
     let entry = state.entries.get(&handle_id(handle)?)?;
-    entry.advertised.clone()
+    Some((entry.advertised.clone(), entry.repeat.clone()))
   }
 
   /// `ctx` with the default schema the statement `handle` names was issued under, so it reads the
