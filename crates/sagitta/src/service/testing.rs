@@ -367,6 +367,24 @@ pub(super) fn panicking_stream(
     .boxed()
 }
 
+/// The messages that send `batch` to `descriptor`.
+pub(super) fn batch_messages(
+  descriptor: FlightDescriptor,
+  batch: &arrow_array::RecordBatch,
+) -> Vec<Result<FlightData, Status>> {
+  let mut messages = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [batch]).unwrap();
+  messages[0].flight_descriptor = Some(descriptor);
+  messages.into_iter().map(Ok).collect()
+}
+
+/// One batch of `rows` rows in a `Null` column `x`, which are only a count on the wire.
+pub(super) fn null_rows(rows: usize) -> arrow_array::RecordBatch {
+  use arrow_schema::{DataType, Field, Schema};
+  let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Null, true)]));
+  arrow_array::RecordBatch::try_new(schema, vec![Arc::new(arrow_array::NullArray::new(rows))])
+    .unwrap()
+}
+
 /// The gRPC-framed `FlightData` messages of a fuzz seed.
 pub(super) fn grpc_frames(mut body: &[u8]) -> Vec<FlightData> {
   let mut messages = Vec::new();

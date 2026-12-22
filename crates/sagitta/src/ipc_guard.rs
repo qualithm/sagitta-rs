@@ -1,9 +1,14 @@
-//! Pre-decode checks on incoming Arrow IPC messages.
+//! Limits on what incoming Arrow IPC messages decode and expand to.
 
+use std::collections::HashMap;
+
+use arrow_array::RecordBatch;
 use arrow_flight::FlightData;
 use arrow_flight::error::FlightError;
 use arrow_ipc::{MessageHeader, root_as_message};
 use futures::{Stream, StreamExt};
+
+use crate::expanded::{Measured, VALUE_BYTES, expanded_bytes};
 
 /// tonic's default limit on one decoded request message.
 const MAX_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -14,9 +19,12 @@ pub const DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES: u64 = 64 * MAX_MESSAGE_BYTES;
 /// Limits on the decoded size of the Arrow IPC a Flight stream sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpcLimits {
-  /// The most one compressed message may declare it decompresses to, in bytes.
+  /// The most one compressed message may declare it decompresses to, and the most any batch's rows
+  /// may take once each holds its own value, in bytes.
   pub max_decompressed_message_bytes: u64,
-  /// The most one stream's messages may decode to in all, in bytes (0 for no limit).
+  /// The most one stream's messages may decode to in all, and their rows take once each holds its
+  /// own value, in bytes. 0 sets no fixed limit: a stream may then take up to
+  /// `max_decompressed_message_bytes`, and 64 times the bytes the client sent.
   pub max_decoded_stream_bytes: u64,
 }
 
@@ -26,6 +34,55 @@ impl Default for IpcLimits {
       max_decompressed_message_bytes: DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES,
       max_decoded_stream_bytes: 0,
     }
+  }
+}
+
+/// How many times its size on the wire a stream may take in memory, on top of one message's limit,
+/// when no stream limit is set: what a column of bits takes as 8-byte numbers.
+const STREAM_EXPANSION: u64 = 64;
+
+/// The bytes `data` takes on the wire.
+pub(crate) fn sent_bytes(data: &FlightData) -> u64 {
+  let bytes = data.data_header.len().saturating_add(data.data_body.len());
+  u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+impl IpcLimits {
+  /// The most a stream may take after `sent` bytes on the wire.
+  fn stream_limit(&self, sent: u64) -> u64 {
+    match self.max_decoded_stream_bytes {
+      0 => sent
+        .saturating_mul(STREAM_EXPANSION)
+        .saturating_add(self.max_decompressed_message_bytes),
+      budget => budget,
+    }
+  }
+
+  /// Checks a decoded batch against both limits by its [`expanded_bytes`], given the stream's
+  /// expanded bytes `before` it and the bytes `sent` so far, and returns the stream's with it.
+  ///
+  /// # Errors
+  ///
+  /// Returns a protocol error naming the limit passed.
+  pub(crate) fn check_expanded(
+    &self,
+    batch: &RecordBatch,
+    before: u64,
+    sent: u64,
+    measured: &mut Measured,
+  ) -> Result<u64, FlightError> {
+    let cap = self.max_decompressed_message_bytes;
+    let Some(bytes) = expanded_bytes(batch, cap, measured) else {
+      return Err(over_cap(cap));
+    };
+    let total = before.saturating_add(bytes);
+    let budget = self.stream_limit(sent);
+    if total > budget {
+      return Err(FlightError::ProtocolError(format!(
+        "ipc stream holds over {budget} bytes once every row has its own value"
+      )));
+    }
+    Ok(total)
   }
 }
 
@@ -104,8 +161,88 @@ pub(crate) fn check_decompressed_size(data: &FlightData, cap: u64) -> Result<u64
   Ok(declared.saturating_add(stored))
 }
 
+/// Refuses a record or dictionary batch that declares more rows than `cap` could hold, in any column
+/// or in all of them, before the decoder allocates for them. [`expanded_bytes`] counts the
+/// decoded columns by type.
+fn check_declared_rows(data: &FlightData, cap: u64) -> Result<(), FlightError> {
+  let Ok(message) = root_as_message(&data.data_header) else {
+    return Ok(());
+  };
+  let batch = match message.header_type() {
+    MessageHeader::RecordBatch => message.header_as_record_batch(),
+    MessageHeader::DictionaryBatch => message
+      .header_as_dictionary_batch()
+      .and_then(|dictionary| dictionary.data()),
+    _ => None,
+  };
+  let Some(batch) = batch else {
+    return Ok(());
+  };
+  let nodes = batch
+    .nodes()
+    .into_iter()
+    .flatten()
+    .map(|node| node.length());
+  let mut total: u64 = 0;
+  for rows in std::iter::once(batch.length()).chain(nodes) {
+    let rows = u64::try_from(rows).unwrap_or(0);
+    total = total.saturating_add(rows);
+    if rows.saturating_mul(VALUE_BYTES) > cap || total > cap {
+      return Err(over_cap(cap));
+    }
+  }
+  Ok(())
+}
+
+fn over_cap(cap: u64) -> FlightError {
+  FlightError::ProtocolError(format!(
+    "ipc message holds over {cap} bytes once every row has its own value"
+  ))
+}
+
+/// The dictionaries a stream has sent, by what each has decoded to.
+///
+/// The decoder adds a delta to its dictionary by copying both, which these sizes count.
+#[derive(Default)]
+struct Dictionaries(HashMap<i64, u64>);
+
+impl Dictionaries {
+  /// The bytes the decoder writes for `data`, which itself decodes to `decoded`.
+  ///
+  /// # Errors
+  ///
+  /// Returns a protocol error for a delta that takes its dictionary over `cap`, or one to a
+  /// dictionary of nested values, whose copy the message's size doesn't bound.
+  fn written(&mut self, data: &FlightData, decoded: u64, cap: u64) -> Result<u64, FlightError> {
+    let dictionary = root_as_message(&data.data_header)
+      .ok()
+      .and_then(|message| message.header_as_dictionary_batch());
+    let Some(dictionary) = dictionary else {
+      return Ok(decoded);
+    };
+    let held = self.0.entry(dictionary.id()).or_default();
+    if !dictionary.isDelta() {
+      *held = decoded;
+      return Ok(decoded);
+    }
+    let nodes = dictionary.data().and_then(|values| values.nodes());
+    if nodes.is_some_and(|nodes| nodes.len() > 1) {
+      return Err(FlightError::ProtocolError(
+        "a delta to a dictionary of nested values is not supported".to_string(),
+      ));
+    }
+    *held = held.saturating_add(decoded);
+    if *held > cap {
+      return Err(FlightError::ProtocolError(format!(
+        "ipc dictionary holds over {cap} bytes"
+      )));
+    }
+    Ok(*held)
+  }
+}
+
 /// Applies [`check_decompressed_size`] to every message of a Flight stream before it is decoded,
-/// and refuses the stream once its messages decode to more than the stream budget in all.
+/// and refuses the stream once its messages decode to more than [`IpcLimits::stream_limit`] in all.
 pub(crate) fn guard_decompressed_size<S>(
   stream: S,
   limits: IpcLimits,
@@ -113,13 +250,18 @@ pub(crate) fn guard_decompressed_size<S>(
 where
   S: Stream<Item = Result<FlightData, FlightError>> + Send,
 {
-  let mut total: u64 = 0;
+  let (mut total, mut sent): (u64, u64) = (0, 0);
+  let mut dictionaries = Dictionaries::default();
   stream.map(move |item| {
     let data = item?;
-    let decoded = check_decompressed_size(&data, limits.max_decompressed_message_bytes)?;
-    total = total.saturating_add(decoded);
-    let budget = limits.max_decoded_stream_bytes;
-    if budget > 0 && total > budget {
+    let cap = limits.max_decompressed_message_bytes;
+    let decoded = check_decompressed_size(&data, cap)?;
+    check_declared_rows(&data, cap)?;
+    let written = dictionaries.written(&data, decoded, cap)?;
+    sent = sent.saturating_add(sent_bytes(&data));
+    total = total.saturating_add(written);
+    let budget = limits.stream_limit(sent);
+    if total > budget {
       return Err(FlightError::ProtocolError(format!(
         "ipc stream decodes to over {budget} bytes"
       )));
@@ -132,10 +274,13 @@ where
 mod tests {
   use std::sync::Arc;
 
-  use arrow_array::{Int64Array, RecordBatch};
+  use arrow_array::types::Int8Type;
+  use arrow_array::{ArrayRef, DictionaryArray, Int8Array, Int64Array, RecordBatch, StructArray};
   use arrow_flight::encode::FlightDataEncoderBuilder;
   use arrow_ipc::CompressionType;
-  use arrow_ipc::writer::IpcWriteOptions;
+  use arrow_ipc::writer::{
+    DictionaryHandling, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions,
+  };
   use arrow_schema::{DataType, Field, Schema};
   use futures::TryStreamExt;
 
@@ -350,7 +495,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn a_zero_budget_leaves_the_stream_unbounded() {
+  async fn a_zero_budget_sets_no_fixed_limit() {
     let (data, offset) = batch_and_prefix(&encode(Some(CompressionType::ZSTD)).await);
     let message = with_prefix(data, offset, 1 << 20);
     let results = guard(vec![message; 64], IpcLimits::default()).await;
@@ -382,5 +527,128 @@ mod tests {
         .collect()
         .await;
     assert!(matches!(results[0], Err(FlightError::ProtocolError(_))));
+  }
+
+  /// With no stream limit set, a stream still can't take far more than what was sent.
+  #[tokio::test]
+  async fn a_zero_budget_follows_the_bytes_sent() {
+    let (data, offset) = batch_and_prefix(&encode(Some(CompressionType::ZSTD)).await);
+    let half = i64::try_from(DEFAULT_MAX_DECOMPRESSED_MESSAGE_BYTES / 2).unwrap();
+    let results = guard(
+      vec![with_prefix(data, offset, half); 4],
+      IpcLimits::default(),
+    )
+    .await;
+    assert!(results[0].is_ok());
+    assert!(results[3].is_err());
+  }
+
+  /// The dictionary messages of a stream whose dictionary grows from each of `values` to the next,
+  /// so every one but the first is a delta.
+  fn growing_dictionary(values: Vec<ArrayRef>) -> Vec<FlightData> {
+    let options = IpcWriteOptions::default().with_dictionary_handling(DictionaryHandling::Delta);
+    let generator = IpcDataGenerator::default();
+    let mut tracker = DictionaryTracker::new(false);
+    let schema = Schema::new(vec![Field::new(
+      "d",
+      DataType::Dictionary(
+        Box::new(DataType::Int8),
+        Box::new(values[0].data_type().clone()),
+      ),
+      true,
+    )]);
+    let _ = generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &options);
+    let schema = Arc::new(schema);
+    let mut messages = Vec::new();
+    for values in values {
+      let column = DictionaryArray::<Int8Type>::new(Int8Array::from(vec![0]), values);
+      let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap();
+      let (dictionaries, _) = generator
+        .encode(
+          &batch,
+          &mut tracker,
+          &options,
+          &mut IpcWriteContext::default(),
+        )
+        .unwrap();
+      messages.extend(dictionaries.into_iter().map(FlightData::from));
+    }
+    let deltas = messages.iter().map(|data| {
+      let message = root_as_message(&data.data_header).unwrap();
+      message.header_as_dictionary_batch().unwrap().isDelta()
+    });
+    assert_eq!(deltas.filter(|delta| *delta).count(), messages.len() - 1);
+    messages
+  }
+
+  #[tokio::test]
+  async fn a_delta_counts_the_dictionary_it_copies() {
+    let values = |blocks: i64| Arc::new(Int64Array::from_iter_values(0..1024 * blocks)) as ArrayRef;
+    let messages = growing_dictionary(vec![values(1), values(2), values(3)]);
+    let size = messages[0].data_body.len() as u64;
+    assert_eq!(messages[2].data_body.len() as u64, size);
+    // One, two and three blocks, since each delta copies what came before.
+    assert!(guard(messages.clone(), budget(6 * size)).await[2].is_ok());
+    assert!(guard(messages.clone(), budget(6 * size - 1)).await[2].is_err());
+
+    let small = IpcLimits {
+      max_decompressed_message_bytes: 2 * size,
+      ..IpcLimits::default()
+    };
+    let results = guard(messages.clone(), small).await;
+    assert!(results[1].is_ok());
+    let error = results[2].as_ref().unwrap_err().to_string();
+    assert!(error.contains("ipc dictionary holds over"), "{error}");
+
+    // Sent whole again, the dictionary starts over.
+    let (whole, delta) = (messages[0].clone(), messages[1].clone());
+    let results = guard(vec![whole.clone(), delta.clone(), whole, delta], small).await;
+    assert!(results.iter().all(Result::is_ok));
+  }
+
+  #[tokio::test]
+  async fn refuses_a_delta_of_nested_values() {
+    let values = |rows: i64| {
+      let field = Arc::new(Field::new("v", DataType::Int64, true));
+      let column: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+      Arc::new(StructArray::new(vec![field].into(), vec![column], None)) as ArrayRef
+    };
+    let results = guard(
+      growing_dictionary(vec![values(1), values(2)]),
+      IpcLimits::default(),
+    )
+    .await;
+    assert!(results[0].is_ok());
+    let error = results[1].as_ref().unwrap_err().to_string();
+    assert!(error.contains("nested values is not supported"), "{error}");
+  }
+
+  /// A row count is refused before the decoder sees it, in a column or for a batch of none.
+  #[tokio::test]
+  async fn refuses_rows_no_batch_could_hold() {
+    let message = |rows: usize, columns: usize| {
+      let fields: Vec<_> = (0..columns)
+        .map(|i| Field::new(format!("c{i}"), DataType::Null, true))
+        .collect();
+      let column: ArrayRef = Arc::new(arrow_array::NullArray::new(rows));
+      let batch = RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        vec![column; columns],
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
+      )
+      .unwrap();
+      let messages = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&batch]);
+      messages.unwrap().remove(1)
+    };
+    for (rows, columns, fits) in [
+      (1 << 25, 1, true),
+      ((1 << 25) + 1, 1, false),
+      (1 << 50, 0, false),
+      (1 << 24, 14, true),
+      (1 << 24, 17, false),
+    ] {
+      let result = guard(vec![message(rows, columns)], IpcLimits::default()).await;
+      assert_eq!(result[0].is_ok(), fits, "{rows} rows of {columns}");
+    }
   }
 }

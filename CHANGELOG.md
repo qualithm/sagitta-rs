@@ -4,6 +4,26 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.31.1
+
+### Security
+
+- A decoded batch now counts as if each row held its own value, at 8 bytes or more a value: one over
+  `server.max_decompressed_message_bytes` is refused, and each counts toward
+  `server.max_decoded_stream_bytes`. This applies to batches sent to `DoPut`, parameter binding and
+  the demo `DoExchange` modes. A handler registered with `exchange_handler` reads the client's
+  messages itself.
+- With `server.max_decoded_stream_bytes` at `0`, its default, a stream may take up to
+  `server.max_decompressed_message_bytes` and 64 times the bytes sent. It had no limit.
+- A delta dictionary counts the dictionary it adds to, and one of nested values is refused.
+- The parameters of one call, and of all the bindings a caller holds, have a limit of 64 MiB. A
+  statement's oldest bindings are dropped to make room; when the caller's other statements hold it,
+  the call fails `RESOURCE_EXHAUSTED` with the reason `PARAMETERS_TOO_LARGE`. A prepared query's
+  row count is checked before its rows are read.
+
+Raise both limits for a client that sends batches of more than 256 MiB, or streams over yours,
+counted this way.
+
 ## 0.31.0
 
 ### Added
