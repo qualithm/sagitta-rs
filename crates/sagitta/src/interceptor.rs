@@ -202,7 +202,7 @@ pub struct InterceptContext {
 /// to the engine's built-in behavior, or `Ok(Some(..))` to short-circuit it.
 ///
 /// Prepared statements are intercepted the same way as ad-hoc statements, so
-/// an interceptor is a complete authorization point for Flight SQL:
+/// an interceptor sees every SQL statement a client sends:
 ///
 /// - `CreatePreparedStatement` consults
 ///   [`intercept_query_with_context`](Self::intercept_query_with_context) for a
@@ -219,6 +219,15 @@ pub struct InterceptContext {
 ///
 /// A prepared statement reaches an interceptor with its placeholders numbered
 /// `$1`, `$2`, …; parameter values are never written into the SQL text.
+///
+/// # What it does not see
+///
+/// A call that carries no SQL statement never reaches an interceptor:
+/// `ListFlights`, and `GetFlightInfo`, `PollFlightInfo`, `GetSchema`, `DoGet`
+/// and `DoPut` on a path; `DoExchange`; the Flight SQL metadata commands, such
+/// as `GetTables`; and custom actions. Authorize those in
+/// [`Store::for_caller`](crate::Store::for_caller),
+/// [`Store::authorize_put`](crate::Store::authorize_put) or the handler.
 ///
 /// # Snapshots
 ///
