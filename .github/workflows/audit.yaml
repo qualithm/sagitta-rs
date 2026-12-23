@@ -41,6 +41,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # cargo audit also reads this file by itself, so a list in it would add to deny.toml's without
+      # cargo-deny knowing (qualithm/pm#4808).
+      - name: Refuse a second ignore list
+        shell: bash
+        run: |
+          if [ -f deny.toml ] && grep -qE '^[[:space:]]*ignore[[:space:]]*=' .cargo/audit.toml 2>/dev/null; then
+            echo "::error file=.cargo/audit.toml::deny.toml holds the advisory ignores; move this list there"
+            exit 1
+          fi
       - name: Read advisory ignores from deny.toml
         id: ignores
         shell: bash
@@ -305,6 +314,14 @@ jobs:
               echo
             } >> fuzz-report.md
           }
+          # Builds don't say when they change the lockfile, and cargo-fuzz can't pass --locked, so
+          # fail here when it is missing or out of date.
+          if ! bounded cargo "+$FUZZ_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml > build.log 2>&1; then
+            echo "build-failed=true" >> "$GITHUB_OUTPUT"
+            cat build.log
+            section "lockfile" build.log
+            exit 1
+          fi
           # Build every target first, so a slow build reports as the build running out of time.
           bounded cargo "+$FUZZ_TOOLCHAIN" fuzz build --target "$FUZZ_TARGET_TRIPLE" --sanitizer "$FUZZ_SANITIZER" 2>&1 | tee build.log
           rc=$?
@@ -312,6 +329,7 @@ jobs:
             out_of_time "build"
             exit 1
           elif [ "$rc" -ne 0 ]; then
+            echo "build-failed=true" >> "$GITHUB_OUTPUT"
             section "build" build.log
             exit 1
           fi
@@ -360,17 +378,23 @@ jobs:
         if: steps.scan.outcome == 'failure'
         env:
           ARTIFACT_URL: ${{ steps.crashers.outputs.artifact-url }}
+          BUILD_FAILED: ${{ steps.scan.outputs.build-failed }}
           TIMED_OUT: ${{ steps.scan.outputs.timed-out }}
           FOUND_CRASHER: ${{ steps.scan.outputs.found-crasher }}
         run: |
-          if [ "$TIMED_OUT" = "true" ] && [ "$FOUND_CRASHER" != "true" ]; then
+          if [ "$BUILD_FAILED" = "true" ]; then
+            echo "title=the fuzz targets don't build" >> "$GITHUB_OUTPUT"
+          elif [ "$TIMED_OUT" = "true" ] && [ "$FOUND_CRASHER" != "true" ]; then
             echo "title=the fuzz run ran out of time" >> "$GITHUB_OUTPUT"
           else
             echo "title=a fuzz target found a crasher" >> "$GITHUB_OUTPUT"
           fi
           {
             echo "body<<FUZZ_REPORT_EOF"
-            if [ "$TIMED_OUT" = "true" ] && [ "$FOUND_CRASHER" != "true" ]; then
+            if [ "$BUILD_FAILED" = "true" ]; then
+              echo "The fuzz crate didn't build, so nothing was fuzzed. Reproduce with"
+              echo "\`cargo +${FUZZ_TOOLCHAIN} fuzz build --target ${FUZZ_TARGET_TRIPLE} --sanitizer ${FUZZ_SANITIZER}\`."
+            elif [ "$TIMED_OUT" = "true" ] && [ "$FOUND_CRASHER" != "true" ]; then
               echo "The fuzz run ran out of time before every target finished. Raise FUZZ_BUDGET_SECONDS"
               echo "and the job's timeout-minutes together, or lower FUZZ_SECONDS."
             else
@@ -418,6 +442,15 @@ jobs:
         with:
           mode: resolve
           title: "${{ github.event.repository.name }}: the fuzz run ran out of time"
+          github-token: ${{ steps.app-token.outputs.token }}
+      - name: Resolve stale build-failure issue
+        if:
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+          (steps.scan.outcome == 'success')
+        uses: ./.github/actions/report-scan-failure
+        with:
+          mode: resolve
+          title: "${{ github.event.repository.name }}: the fuzz targets don't build"
           github-token: ${{ steps.app-token.outputs.token }}
       - name: Fail job if the scan failed
         if: steps.scan.outcome == 'failure'
