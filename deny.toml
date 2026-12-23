@@ -37,10 +37,6 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
-deny = [
-    { crate = "aws-lc-rs", reason = "ring is the only TLS crypto provider; with two, rustls picks no default and ServerConfig::builder() panics" },
-    { crate = "aws-lc-sys", reason = "ring is the only TLS crypto provider" },
-]
 skip = [
     # tokio's dependencies use different versions of windows-sys
     { crate = "windows-sys" },

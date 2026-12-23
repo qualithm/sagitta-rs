@@ -4,6 +4,24 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.33.0
+
+### Added
+
+- The `tls-aws-lc` feature runs TLS on `aws-lc-rs` in place of `ring`. The server then offers the
+  hybrid post-quantum group X25519MLKEM768. Clients that offer only X25519 still connect.
+  Use it with `default-features = false`, adding `cli` if you build the binary: with `tls-ring` on
+  too, rustls has two providers and no default.
+
+### Changed
+
+- TLS on `ring` is now the `tls-ring` feature, on by default.
+
+### Migration
+
+- With `default-features = false`, add `features = ["tls-ring"]` or `["tls-aws-lc"]`. A build with
+  neither stops with an error that says so.
+
 ## 0.32.0
 
 ### Security
