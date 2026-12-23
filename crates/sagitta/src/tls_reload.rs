@@ -11,6 +11,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "tls-aws-lc")]
+use rustls::crypto::aws_lc_rs::default_provider;
+#[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
+use rustls::crypto::ring::default_provider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::danger::ClientCertVerifier;
@@ -170,18 +174,21 @@ impl ResolvesServerCert for FixedCert {
   }
 }
 
-/// Install the ring crypto provider as the process default and return it.
+#[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc")))]
+compile_error!("sagitta needs the `tls-ring` or the `tls-aws-lc` feature");
+
+/// Install the crypto provider the crate's features choose as the process
+/// default, and return it.
 ///
-/// Tonic's `tls-ring` feature enables the same provider. A provider already
-/// installed, by an embedder or a concurrent caller, is kept.
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+/// A provider already installed, by an embedder or a concurrent caller, is kept.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
   if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
     return provider.clone();
   }
   // Losing an install race to another caller leaves that caller's provider in place.
-  let _ = rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+  let _ = rustls::crypto::CryptoProvider::install_default(default_provider());
   rustls::crypto::CryptoProvider::get_default()
-    .expect("ring crypto provider installed above")
+    .expect("crypto provider installed above")
     .clone()
 }
 
@@ -200,7 +207,7 @@ fn load_certified_key(cert_path: &str, key_path: &str) -> anyhow::Result<Certifi
   let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&key_pem)
     .map_err(|e| anyhow::anyhow!("parsing private key from {key_path}: {e}"))?;
 
-  CertifiedKey::from_der(certs, key, &ring_provider())
+  CertifiedKey::from_der(certs, key, &crypto_provider())
     .map_err(|e| anyhow::anyhow!("certificate/key pair is not usable: {e}"))
 }
 
@@ -219,7 +226,7 @@ fn load_client_verifier(
   if added == 0 {
     anyhow::bail!("no PEM certificates found in {ca_path}");
   }
-  let mut builder = WebPkiClientVerifier::builder_with_provider(roots.into(), ring_provider());
+  let mut builder = WebPkiClientVerifier::builder_with_provider(roots.into(), crypto_provider());
   if optional {
     builder = builder.allow_unauthenticated();
   }

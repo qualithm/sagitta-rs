@@ -23,9 +23,14 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["cli"]
+default = ["cli", "tls-ring"]
 # What the `sagitta` binary needs beyond the library, and the check of `logging.level`.
 cli = ["dep:clap", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
+# The crypto library TLS uses; a build needs one of the two. Enable only one: rustls has no default
+# when it finds both. With both, sagitta uses aws-lc-rs.
+tls-ring = ["rustls/ring", "tokio-rustls/ring", "tonic/tls-ring"]
+# Offers post-quantum key exchange, X25519MLKEM768, which ring does not have.
+tls-aws-lc = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum", "tokio-rustls/aws-lc-rs", "tonic/tls-aws-lc"]
 # Exposes the insecure test-user constructors, whose passwords are public.
 test-fixtures = []
 # `sagitta::testing`, which runs the `Store` contract against a store of your own.
@@ -41,7 +46,6 @@ arrow-schema = "60.2.0"
 # gRPC / Async
 tonic = { version = "0.14.9", features = [
     "transport",
-    "tls-ring",
     "tls-connect-info",
     "gzip",
     "zstd",
@@ -81,16 +85,14 @@ datafusion.workspace = true
 
 # TLS / Certificate parsing
 x509-parser = "0.17.0"
-# ring only: a second provider would leave rustls unable to pick its default.
+# Its crypto provider comes from `tls-ring` or `tls-aws-lc`.
 rustls = { version = "0.23.46", default-features = false, features = [
     "logging",
-    "ring",
     "std",
     "tls12",
 ] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = [
     "logging",
-    "ring",
     "tls12",
 ] }
 socket2 = { version = "0.6.5", features = ["all"] }
