@@ -223,7 +223,8 @@ impl DatasetVersion {
 ///
 /// A write the server starts runs to its end: a client that cancels, times out
 /// or disconnects loses only the answer. So no method that writes is dropped
-/// midway unless the process stops.
+/// midway unless the process stops. An interceptor that would rather stop its own
+/// update then waits for [`client_gone`](crate::client_gone).
 ///
 /// ## Names
 ///
@@ -728,6 +729,9 @@ pub trait Store: Send + Sync {
   /// even without the lock. Backends that need request or response
   /// metadata override this method, and should conform the same way.
   ///
+  /// A store that overrides `Store::ingest` applies its own limits to any columns it adds to a
+  /// client's batches.
+  ///
   /// # Errors
   ///
   /// Returns [`Error::InvalidRequest`] for batches that cannot be conformed to the dataset
@@ -753,7 +757,9 @@ pub trait Store: Send + Sync {
         return Ok(Bytes::new());
       }
     }
-    let appended = conformed(&self.get_schema(path).await?)?;
+    let table = self.get_schema(path).await?;
+    crate::service::check_append(path, &batches, &table)?;
+    let appended = conformed(&table)?;
     self.append_batches(path, appended).await?;
     Ok(Bytes::new())
   }

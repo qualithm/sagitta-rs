@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::{InMemoryUserStore, InterceptionLimits, TicketKey, UserStore};
 use crate::{MemoryStore, Store};
 use arrow_flight::flight_service_server::FlightServiceServer;
+use arrow_flight::sql::metadata::{SqlInfoData, SqlInfoDataBuilder, XdbcTypeInfoData};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -26,6 +27,7 @@ use tracing::{info, warn};
 use crate::config::{Config, GrpcCompression, ServerConfig, TlsConfig};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::SharedInterceptor;
+use crate::metadata::edited_sql_info;
 use crate::observed::Observed;
 use crate::service::{CustomAction, SagittaService};
 
@@ -194,6 +196,8 @@ pub struct Sagitta {
   interception_limits: InterceptionLimits,
   ticket_key: Option<TicketKey>,
   runtime_env: Option<Arc<RuntimeEnv>>,
+  sql_info: Option<SqlInfoData>,
+  xdbc_type_info: Option<XdbcTypeInfoData>,
 }
 
 impl Sagitta {
@@ -211,6 +215,8 @@ impl Sagitta {
       interception_limits: InterceptionLimits::default(),
       ticket_key: None,
       runtime_env: None,
+      sql_info: None,
+      xdbc_type_info: None,
     }
   }
 
@@ -287,6 +293,24 @@ impl Sagitta {
     self
   }
 
+  /// Change what `GetSqlInfo` reports, such as the server's name and version. See
+  /// [`SagittaServiceBuilder::sql_info`](crate::SagittaServiceBuilder::sql_info).
+  ///
+  /// # Panics
+  ///
+  /// Panics when the values can't be put in one Arrow batch.
+  pub fn sql_info(mut self, edit: impl FnOnce(&mut SqlInfoDataBuilder)) -> Self {
+    self.sql_info = Some(edited_sql_info(edit));
+    self
+  }
+
+  /// Report `types` from `GetXdbcTypeInfo` instead of every type sagitta's own SQL has. See
+  /// [`SagittaServiceBuilder::xdbc_type_info`](crate::SagittaServiceBuilder::xdbc_type_info).
+  pub fn xdbc_type_info(mut self, types: XdbcTypeInfoData) -> Self {
+    self.xdbc_type_info = Some(types);
+    self
+  }
+
   /// Let a Handshake with no credentials succeed without a token; off by default.
   /// See [`SagittaService::with_anonymous_handshake`].
   pub fn anonymous_handshake(mut self, enabled: bool) -> Self {
@@ -322,6 +346,23 @@ impl Sagitta {
     signal: impl Future<Output = ()> + Send,
   ) -> anyhow::Result<()> {
     self.drain(None, signal).await
+  }
+
+  /// Build and start the server on `listener`, serving until `signal` completes.
+  ///
+  /// The configured `listen_addr` must still be valid, but is not used. Bind the listener yourself to know its port before
+  /// the server starts, as a test on port 0 does, or to serve on a socket another process handed
+  /// over. Shutdown drains as [`Self::serve_with_shutdown`] describes.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the configuration is invalid or TLS configuration fails.
+  pub async fn serve_with_listener(
+    self,
+    listener: TcpListener,
+    signal: impl Future<Output = ()> + Send,
+  ) -> anyhow::Result<()> {
+    self.drain(Some(listener), signal).await
   }
 
   /// [`Self::run`] until `signal` completes, then let the drain run for at most the shutdown
@@ -380,7 +421,8 @@ impl Sagitta {
       .user_store(user_store)
       .catalog_name(config.catalog_name.as_str())
       .default_schema(config.default_schema.as_str())
-      .query_limits(config.server.query_limits());
+      .query_limits(config.server.query_limits())
+      .info(self.sql_info, self.xdbc_type_info);
 
     if let Some(runtime) = self.runtime_env {
       builder = builder.runtime_env(runtime);
@@ -429,15 +471,15 @@ impl Sagitta {
       // no restart. Established connections keep what they negotiated.
       let reloading = crate::tls_reload::ReloadingTls::load(tls_config)?;
       reloading.watch();
+      let listener = bind(listener, addr).await?;
       info!(
-          address = %addr,
+          address = %listener.local_addr()?,
           tls = true,
           mtls = tls_config.ca_path.is_some(),
           "sagitta starting"
       );
 
       let router = server.add_service(flight_service(service, &config.server));
-      let listener = bind(listener, addr).await?;
       let incoming = TlsIncoming::new(
         listener,
         reloading,
@@ -449,13 +491,13 @@ impl Sagitta {
       return Ok(());
     }
 
-    info!(address = %addr, tls = false, "sagitta starting");
+    let listener = bind(listener, addr).await?;
+    info!(address = %listener.local_addr()?, tls = false, "sagitta starting");
     let router = server.add_service(flight_service(service, &config.server));
 
     if max_connections > 0 {
       info!(max_connections, "connection limit active");
     }
-    let listener = bind(listener, addr).await?;
     let incoming = LimitedIncoming::new(
       listener,
       max_connections,
@@ -803,6 +845,8 @@ type TlsConn = tokio_rustls::server::TlsStream<LimitedStream>;
 
 /// Why a TLS handshake did not complete.
 enum HandshakeFailure {
+  /// The peer closed the connection before it sent a byte, as a TCP health check does.
+  Unused,
   /// The handshake itself failed, e.g. a missing or invalid client certificate under mTLS.
   Failed(io::Error),
   /// The peer did not finish the handshake in time.
@@ -932,11 +976,15 @@ impl<L: Accept> TlsIncoming<L> {
     let acceptor = self.tls.acceptor();
     let timeout = self.options.handshake_timeout;
     self.handshakes.push(HandshakeTask(tokio::spawn(async move {
-      let result = match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
-        Ok(Ok(tls_stream)) => Ok(tls_stream),
-        Ok(Err(error)) => Err(HandshakeFailure::Failed(error)),
-        Err(_) => Err(HandshakeFailure::TimedOut),
+      let handshake = async {
+        if !matches!(stream.inner.peek(&mut [0]).await, Ok(1..)) {
+          return Err(HandshakeFailure::Unused);
+        }
+        let accepted = acceptor.accept(stream).await;
+        accepted.map_err(HandshakeFailure::Failed)
       };
+      let result = tokio::time::timeout(timeout, handshake).await;
+      let result = result.unwrap_or(Err(HandshakeFailure::TimedOut));
       (peer_addr, result)
     })));
   }
@@ -944,6 +992,7 @@ impl<L: Accept> TlsIncoming<L> {
   fn log_failure(&mut self, peer_addr: SocketAddr, failure: &HandshakeFailure) {
     let now = Instant::now();
     match failure {
+      HandshakeFailure::Unused => tracing::debug!(%peer_addr, "tls_connection_unused"),
       HandshakeFailure::Failed(error) => {
         if let Some(suppressed) = self.warnings.handshake_failed.admit(now) {
           tracing::warn!(%peer_addr, %error, suppressed, "tls_handshake_failed");
@@ -2161,6 +2210,117 @@ mod tests {
     }
   }
 
+  /// The rows of what the metadata query `info` describes, as `client` reads them.
+  async fn metadata_rows(
+    client: &mut arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>,
+    info: arrow_flight::FlightInfo,
+  ) -> arrow_array::RecordBatch {
+    use futures::TryStreamExt;
+
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let batches: Vec<_> = client
+      .do_get(ticket)
+      .await
+      .unwrap()
+      .try_collect()
+      .await
+      .unwrap();
+    assert_eq!(batches.len(), 1);
+    batches[0].clone()
+  }
+
+  /// An embedder names its own server and types, and the answers it leaves alone stay sagitta's.
+  #[tokio::test]
+  async fn an_embedder_describes_its_own_server() {
+    use arrow_array::cast::AsArray;
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use arrow_flight::sql::metadata::{XdbcTypeInfo, XdbcTypeInfoDataBuilder};
+    use arrow_flight::sql::{CommandGetXdbcTypeInfo, SqlInfo, XdbcDataType};
+
+    let mut types = XdbcTypeInfoDataBuilder::new();
+    types.append(XdbcTypeInfo {
+      type_name: "BIGINT".into(),
+      sql_data_type: XdbcDataType::XdbcBigint,
+      ..XdbcTypeInfo::default()
+    });
+    let password = crate::auth::random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+      Sagitta::builder()
+        .user_store(Arc::new(users))
+        .sql_info(|info| {
+          info.append(SqlInfo::FlightSqlServerName, "warehouse");
+          info.append(SqlInfo::FlightSqlServerVersion, "7.1.0");
+          info.append(SqlInfo::FlightSqlServerReadOnly, true);
+        })
+        .xdbc_type_info(types.build().unwrap())
+        .run(Some(listener), std::future::pending()),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel);
+    client.handshake("admin", &password).await.unwrap();
+
+    let asked = vec![
+      SqlInfo::FlightSqlServerName,
+      SqlInfo::FlightSqlServerVersion,
+      SqlInfo::FlightSqlServerReadOnly,
+      SqlInfo::SqlTransactionsSupported,
+      SqlInfo::FlightSqlServerTransaction,
+    ];
+    let info = client.get_sql_info(asked).await.unwrap();
+    let rows = metadata_rows(&mut client, info).await;
+    let values = rows.column(1).as_union();
+    let codes = rows
+      .column(0)
+      .as_primitive::<arrow_array::types::UInt32Type>();
+    let value = |info: SqlInfo| {
+      let row = codes.values().iter().position(|code| *code == info as u32);
+      values.value(row.expect("a value for the code"))
+    };
+    assert_eq!(
+      value(SqlInfo::FlightSqlServerName)
+        .as_string::<i32>()
+        .value(0),
+      "warehouse"
+    );
+    assert_eq!(
+      value(SqlInfo::FlightSqlServerVersion)
+        .as_string::<i32>()
+        .value(0),
+      "7.1.0"
+    );
+    assert!(
+      value(SqlInfo::FlightSqlServerReadOnly)
+        .as_boolean()
+        .value(0)
+    );
+    assert!(
+      !value(SqlInfo::SqlTransactionsSupported)
+        .as_boolean()
+        .value(0)
+    );
+    let transaction = value(SqlInfo::FlightSqlServerTransaction);
+    assert_eq!(
+      transaction
+        .as_primitive::<arrow_array::types::Int32Type>()
+        .value(0),
+      0
+    );
+
+    let every_type = CommandGetXdbcTypeInfo { data_type: None };
+    let info = client.get_xdbc_type_info(every_type).await.unwrap();
+    let rows = metadata_rows(&mut client, info).await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_string::<i32>().value(0), "BIGINT");
+  }
+
   /// Run `config` on an ephemeral port until the test ends.
   async fn serve_config(config: Config) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2680,6 +2840,64 @@ mod tests {
     listener.server.abort();
   }
 
+  /// A connection closed before it sends a byte, as a TCP health check does, warns of nothing. One
+  /// that sends something other than TLS does.
+  #[tokio::test]
+  async fn test_only_a_connection_that_sent_something_warns_of_a_failed_handshake() {
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+      fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+      }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+      .with_max_level(tracing::Level::DEBUG)
+      .with_writer(move || writer.clone())
+      .with_ansi(false)
+      .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // As `record`: with one subscriber alive another test's thread can turn an event off here.
+    let _second = tracing::dispatcher::Dispatch::new(tracing_subscriber::registry());
+    let logged = |event: &'static str| {
+      let log = log.clone();
+      async move {
+        let found = async {
+          loop {
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            if text.contains(event) {
+              return text;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+          }
+        };
+        let found = tokio::time::timeout(Duration::from_secs(5), found).await;
+        found.unwrap_or_else(|_| panic!("{event} was not logged"))
+      }
+    };
+
+    let listener = spawn_tls_listener(|l| l, test_options(Duration::from_secs(60), 0)).await;
+    drop(TcpStream::connect(listener.addr).await.unwrap());
+    let text = logged("tls_connection_unused").await;
+    assert!(!text.contains("WARN"), "{text}");
+
+    let mut malformed = TcpStream::connect(listener.addr).await.unwrap();
+    malformed.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let text = logged("tls_handshake_failed").await;
+    assert!(text.contains("WARN"), "{text}");
+    listener.server.abort();
+  }
+
   /// A connection past `max_connections` is dropped, the pending handshake holding its permit.
   #[tokio::test]
   async fn test_connection_over_limit_is_dropped() {
@@ -2961,8 +3179,72 @@ mod tests {
     (builder, token)
   }
 
-  /// `serve_with_shutdown` returns soon after its signal completes, without waiting out the
-  /// shutdown timeout, on the plain and the connection-limited listener.
+  /// An interceptor learns that an update's client disconnected, and hears nothing while it waits.
+  #[tokio::test]
+  async fn an_interceptor_learns_that_its_client_has_gone() {
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+
+    use crate::{QueryInterception, SqlResult, StatementInterceptor};
+
+    struct Waits {
+      started: tokio::sync::Notify,
+      gone: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl StatementInterceptor for Waits {
+      async fn intercept_update(&self, _sql: &str) -> SqlResult<Option<i64>> {
+        self.started.notify_one();
+        crate::client_gone().await;
+        self.gone.notify_one();
+        Ok(Some(0))
+      }
+
+      async fn intercept_query(&self, _sql: &str) -> SqlResult<Option<QueryInterception>> {
+        Ok(None)
+      }
+    }
+
+    let waits = Arc::new(Waits {
+      started: tokio::sync::Notify::new(),
+      gone: tokio::sync::Notify::new(),
+    });
+    let password = crate::auth::random_password();
+    let mut users = InMemoryUserStore::new();
+    users.add_user("admin", &password, AccessLevel::FullAccess);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+      Sagitta::builder()
+        .user_store(Arc::new(users))
+        .interceptor(waits.clone())
+        .serve_with_listener(listener, std::future::pending()),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+      .unwrap()
+      .connect()
+      .await
+      .unwrap();
+    let mut client = FlightSqlServiceClient::new(channel);
+    client.handshake("admin", &password).await.unwrap();
+
+    let update = tokio::spawn(async move {
+      let sql = "DELETE FROM t".to_string();
+      client.execute_update(sql, None).await.map(|_| ())
+    });
+    waits.started.notified().await;
+    let early = tokio::time::timeout(Duration::from_millis(200), waits.gone.notified()).await;
+    assert!(early.is_err(), "the client was still waiting");
+
+    update.abort();
+    tokio::time::timeout(Duration::from_secs(10), waits.gone.notified())
+      .await
+      .expect("the interceptor never learned that its client had gone");
+  }
+
+  /// `serve_with_shutdown` and `serve_with_listener`, which serves on the listener it is given,
+  /// return soon after their signal completes, without waiting out the shutdown timeout, on the plain
+  /// and the connection-limited listener.
   #[tokio::test]
   async fn test_serve_with_shutdown_returns_after_signal() {
     for max_connections in [0, 4] {
@@ -2971,13 +3253,12 @@ mod tests {
       let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
       let addr = listener.local_addr().unwrap();
       let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-      let server = tokio::spawn(
-        Sagitta::builder()
-          .config(config)
-          .drain(Some(listener), async {
-            let _ = stopped.await;
-          }),
-      );
+      let server = tokio::spawn(Sagitta::builder().config(config).serve_with_listener(
+        listener,
+        async {
+          let _ = stopped.await;
+        },
+      ));
       let mut client = flight_client(addr).await;
       healthcheck(&mut client).await;
       stop.send(()).unwrap();
@@ -3143,6 +3424,9 @@ mod tests {
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("WARN"), "{logs}");
     assert!(logs.contains("test_users_installed"), "{logs}");
+    // The port it bound, not the 0 it was asked for.
+    assert!(logs.contains("address=127.0.0.1:"), "{logs}");
+    assert!(!logs.contains("address=127.0.0.1:0 "), "{logs}");
     assert!(logs.contains("admin,reader"), "{logs}");
   }
 

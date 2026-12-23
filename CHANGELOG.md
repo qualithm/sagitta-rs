@@ -4,6 +4,50 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## 0.32.0
+
+### Security
+
+- The default `Store::ingest` counts a client's batches toward
+  `server.max_decompressed_message_bytes` and `server.max_decoded_stream_bytes` by the schema it
+  appends them to.
+
+### Added
+
+- `Sagitta::sql_info` and `SagittaServiceBuilder::sql_info` change what `GetSqlInfo` reports, such as
+  the server's name, version and whether it is read-only. Anything left alone keeps sagitta's answer.
+- `Sagitta::xdbc_type_info` and `SagittaServiceBuilder::xdbc_type_info` replace the types
+  `GetXdbcTypeInfo` lists.
+- `Sagitta::serve_with_listener` serves on a listener the caller has bound, so a test on port 0 knows
+  its port before the server starts.
+- `client_gone` completes once the client of the update a `StatementInterceptor` is running has
+  cancelled, timed out or disconnected. The server still runs every update it starts to its end; an
+  interceptor that would rather stop can now tell.
+- The `cli` feature, on by default, holds what only the `sagitta` binary needs: `clap`,
+  `tracing-subscriber` and the check of `logging.level`. An embedder can leave it out with
+  `default-features = false`.
+
+### Changed
+
+- sagitta asks for only the `tokio` and `datafusion` features it uses. `datafusion`'s `parquet` and
+  `compression` are no longer among them.
+- A TLS connection closed before it sends a byte, as a TCP health check does, is logged at `DEBUG` as
+  `tls_connection_unused`, no longer at `WARN` as a failed handshake.
+- `sagitta starting` is logged once the listener is bound, with the address it is bound to rather
+  than the one configured, so a server started on port 0 says which port it got.
+
+### Migration
+
+- A crate that relied on sagitta to turn on a `tokio` or `datafusion` feature must ask for it on its
+  own dependency: `parquet` to read Parquet files with `datafusion`, or `rt-multi-thread` for
+  `#[tokio::main]`, for example.
+- With `default-features = false` there is no `sagitta` binary, and `Config::validate` accepts any
+  `logging.level`: check it where you set up logging.
+- A store that overrides `Store::ingest` applies its own limits to any columns it adds to a client's
+  batches.
+- An alert or a log search that counts failed TLS handshakes no longer sees connections closed before
+  their first byte.
+
 ## 0.31.2
 
 ### Security

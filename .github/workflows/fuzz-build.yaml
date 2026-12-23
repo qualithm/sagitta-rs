@@ -1,0 +1,45 @@
+# Type-checks the fuzz targets and holds their lockfile to the workspace's. fuzz/ is a workspace of its
+# own that ci.yaml never compiles, and audit.yaml fuzzes weekly, so without this a change that breaks a
+# target shows up days later.
+# Not a required check. The merge queue has no paths filter and would not wait for it, so it runs on
+# the pull request alone.
+name: Fuzz Build
+
+on:
+  pull_request:
+    paths:
+      - "crates/sagitta/**"
+      - "fuzz/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/fuzz-build.yaml"
+      - ".github/scripts/fuzz_lock.py"
+  workflow_dispatch: {}
+
+concurrency:
+  group: fuzz-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings" # As ci.yaml
+  RUST_VERSION: "1.100.0" # As ci.yaml
+
+jobs:
+  fuzz-build:
+    name: Fuzz Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Check that both lockfiles pin the same versions
+        run: python3 .github/scripts/fuzz_lock.py
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
