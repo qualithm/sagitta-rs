@@ -10,6 +10,8 @@ has a Migration section. Every release is on
 
 - The `tls-aws-lc` feature runs TLS on `aws-lc-rs` in place of `ring`. The server then offers the
   hybrid post-quantum group X25519MLKEM768. Clients that offer only X25519 still connect.
+  Use it with `default-features = false`, adding `cli` if you build the binary: with `tls-ring` on
+  too, rustls has two providers and no default.
 
 ### Changed
 
