@@ -20,7 +20,7 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
   # One Rust for every job, the rust image's version in dx images.json.
   # dx config check holds every template to it.
-  RUST_VERSION: "1.100.0"
+  RUST_VERSION: "1.100.1"
   BINARY_NAME: sagitta
 
 jobs:
