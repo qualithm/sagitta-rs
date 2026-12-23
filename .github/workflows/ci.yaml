@@ -312,7 +312,11 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
+      # GitHub-hosted runners only. The self-hosted ones read GitHub's cache storage
+      # at about 1 MB/s, so a restore takes longer than the build it saves
+      # (qualithm/pm#7730).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           # v1: rust-cache 2.9.1 saved v0 caches without most of their build output,
           # and an exact key match is never saved again (qualithm/pm#7437).
@@ -372,6 +376,7 @@ jobs:
       # Own cache key: llvm-cov adds -Cinstrument-coverage to RUSTFLAGS, which
       # invalidates every artifact built without it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           prefix-key: "v1-rust"
           shared-key: "coverage"
@@ -631,6 +636,7 @@ jobs:
         with:
           toolchain: ${{ needs.changes.outputs.msrv }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           prefix-key: "v1-rust"
           shared-key: "msrv"
@@ -658,6 +664,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           prefix-key: "v1-rust"
           shared-key: "published-crates"
@@ -724,6 +731,7 @@ jobs:
       # Own cache key: benchmarks build the release profile, which shares nothing
       # with the dev-profile artifacts the build job produces.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           prefix-key: "v1-rust"
           shared-key: "bench"
@@ -775,6 +783,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           prefix-key: "v1-rust"
           shared-key: "bench"
