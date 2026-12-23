@@ -33,6 +33,7 @@ impl UserStore for NamedByToken {
 
 /// A server over an empty `MemoryStore`, stopped when the test's runtime is.
 pub struct Server {
+  pub address: SocketAddr,
   channel: Endpoint,
 }
 
@@ -57,7 +58,7 @@ impl Server {
     }
     for _ in 0..200 {
       if channel.connect().await.is_ok() {
-        return Self { channel };
+        return Self { address, channel };
       }
       tokio::time::sleep(Duration::from_millis(50)).await;
     }

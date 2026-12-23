@@ -115,8 +115,12 @@ The default `cli` feature is for the `sagitta` binary. A crate that embeds the s
 out, and sets up its own logging:
 
 ```toml
-sagitta = { version = "0.32", default-features = false }
+sagitta = { version = "0.33", default-features = false, features = ["tls-ring"] }
 ```
+
+`tls-ring` and `tls-aws-lc` choose the crypto library TLS uses, `ring` or `aws-lc-rs`. A build needs
+one, and only one, or rustls has no default. With `tls-aws-lc` the server also takes post-quantum key
+exchange (`X25519MLKEM768`) from clients that offer it.
 
 ### Crates
 
