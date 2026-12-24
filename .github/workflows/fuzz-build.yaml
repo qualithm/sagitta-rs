@@ -7,6 +7,7 @@ name: Fuzz Build
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/sagitta/**"
       - "fuzz/**"
@@ -31,6 +32,7 @@ env:
 jobs:
   fuzz-build:
     name: Fuzz Build
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
