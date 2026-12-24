@@ -18,6 +18,7 @@ on:
   # A dependency change runs the advisory scan and cargo-deny's licence, ban and
   # source checks before it merges, into any branch; it files no issue.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "**/Cargo.toml"
       - "Cargo.lock"
@@ -36,6 +37,7 @@ permissions:
 jobs:
   audit:
     name: Security Advisory Check
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -119,7 +121,9 @@ jobs:
   deny:
     name: Dependency Audit (cargo-deny)
     # Weekly: what it checks changes only with the code or dependencies.
-    if: github.event_name != 'schedule' || github.event.schedule == '0 6 * * 1'
+    if:
+      (github.event_name != 'schedule' || github.event.schedule == '0 6 * * 1') &&
+      !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
