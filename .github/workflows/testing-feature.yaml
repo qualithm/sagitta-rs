@@ -7,6 +7,7 @@ name: Testing Feature
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/sagitta/**"
       - "Cargo.toml"
@@ -29,6 +30,7 @@ env:
 jobs:
   testing-feature:
     name: Testing Feature
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -55,6 +57,7 @@ jobs:
 
   no-default-features:
     name: No Default Features
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -81,6 +84,7 @@ jobs:
 
   aws-lc:
     name: TLS on aws-lc-rs
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
