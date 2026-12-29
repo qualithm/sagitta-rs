@@ -1,6 +1,7 @@
 //! The public API as an embedding crate sees it: every type it must build can be built, with no
 //! dependency but sagitta.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use sagitta::arrow_array::{Int64Array, RecordBatch};
@@ -18,9 +19,9 @@ fn schema() -> SchemaRef {
 #[test]
 fn a_tls_config_needs_no_toml() {
   let tls = TlsConfig::new("server.pem", "server.key").with_client_ca("ca.pem");
-  assert_eq!(tls.cert_path, "server.pem");
-  assert_eq!(tls.key_path, "server.key");
-  assert_eq!(tls.ca_path.as_deref(), Some("ca.pem"));
+  assert_eq!(tls.cert_path, Path::new("server.pem"));
+  assert_eq!(tls.key_path, Path::new("server.key"));
+  assert_eq!(tls.ca_path.as_deref(), Some(Path::new("ca.pem")));
   assert!(!tls.client_auth_optional);
   assert_eq!(tls.cert_reload_interval_secs, 300);
   assert_eq!(tls.tls_handshake_timeout_ms, 10_000);
@@ -32,11 +33,11 @@ fn a_config_is_built_from_its_default() {
   let mut server = ServerConfig::default();
   server.max_connections = 7;
   let config = Config::default()
-    .with_listen_addr("127.0.0.1:0")
+    .with_listen_addr(([127, 0, 0, 1], 0))
     .with_tls(TlsConfig::new("server.pem", "server.key"))
     .with_server(server);
-  assert_eq!(config.listen_addr, "127.0.0.1:0");
-  assert_eq!(config.tls.unwrap().cert_path, "server.pem");
+  assert_eq!(config.listen_addr.to_string(), "127.0.0.1:0");
+  assert_eq!(config.tls.unwrap().cert_path, Path::new("server.pem"));
   assert_eq!(config.server.max_connections, 7);
 }
 

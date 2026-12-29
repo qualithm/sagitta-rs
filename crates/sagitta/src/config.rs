@@ -1,6 +1,5 @@
 //! Configuration for Sagitta.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -20,14 +19,15 @@ use crate::sql::{
 pub struct Config {
   /// Address to listen on (e.g., "0.0.0.0:50051").
   #[serde(default = "default_listen_addr")]
-  pub listen_addr: String,
+  pub listen_addr: SocketAddr,
 
   /// TLS configuration (optional).
   pub tls: Option<TlsConfig>,
 
-  /// Logging configuration.
-  #[serde(default)]
-  pub logging: LoggingConfig,
+  /// The `sagitta` binary's logging, which it reads itself. Accepted here so an embedder can load
+  /// the same file, and ignored.
+  #[serde(default, rename = "logging")]
+  pub(crate) _logging: Option<serde::de::IgnoredAny>,
 
   /// Server configuration.
   #[serde(default)]
@@ -65,12 +65,6 @@ pub struct Config {
   /// password hash.
   #[serde(default)]
   pub users: Vec<UserConfig>,
-
-  /// Arbitrary key-value options forwarded to the storage backend.
-  ///
-  /// The meaning of each key is backend-specific; unknown keys are ignored.
-  #[serde(default)]
-  pub store_options: HashMap<String, String>,
 }
 
 /// TLS configuration.
@@ -79,11 +73,11 @@ pub struct Config {
 #[non_exhaustive]
 pub struct TlsConfig {
   /// Path to the server certificate.
-  pub cert_path: String,
+  pub cert_path: PathBuf,
   /// Path to the server private key.
-  pub key_path: String,
+  pub key_path: PathBuf,
   /// Path to the CA certificate for client verification (mTLS).
-  pub ca_path: Option<String>,
+  pub ca_path: Option<PathBuf>,
   /// Whether client certificate is optional when mTLS is enabled.
   /// Defaults to false (client cert required when ca_path is set).
   #[serde(default)]
@@ -110,7 +104,7 @@ pub struct TlsConfig {
 impl TlsConfig {
   /// Serve the certificate at `cert_path` with the key at `key_path`, with every other setting at
   /// its default.
-  pub fn new(cert_path: impl Into<String>, key_path: impl Into<String>) -> Self {
+  pub fn new(cert_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>) -> Self {
     Self {
       cert_path: cert_path.into(),
       key_path: key_path.into(),
@@ -124,7 +118,7 @@ impl TlsConfig {
 
   /// Require a client certificate signed by the CA at `ca_path` (mTLS).
   #[must_use]
-  pub fn with_client_ca(mut self, ca_path: impl Into<String>) -> Self {
+  pub fn with_client_ca(mut self, ca_path: impl Into<PathBuf>) -> Self {
     self.ca_path = Some(ca_path.into());
     self
   }
@@ -140,37 +134,6 @@ fn default_tls_handshake_timeout_ms() -> u64 {
 
 fn default_tls_max_pending_handshakes() -> usize {
   256
-}
-
-/// Logging configuration.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct LoggingConfig {
-  /// Log level filter (e.g., "info", "debug", "trace").
-  #[serde(default = "default_log_level")]
-  pub level: String,
-
-  /// Log format: "json" or "pretty". Any other value is refused.
-  #[serde(default = "default_log_format")]
-  pub format: String,
-}
-
-impl Default for LoggingConfig {
-  fn default() -> Self {
-    Self {
-      level: default_log_level(),
-      format: default_log_format(),
-    }
-  }
-}
-
-fn default_log_level() -> String {
-  "info".to_string()
-}
-
-fn default_log_format() -> String {
-  "pretty".to_string()
 }
 
 /// Server configuration.
@@ -523,8 +486,8 @@ fn default_handle_idle_timeout_ms() -> u64 {
   u64::try_from(DEFAULT_HANDLE_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn default_listen_addr() -> String {
-  "0.0.0.0:50051".to_string()
+fn default_listen_addr() -> SocketAddr {
+  SocketAddr::from(([0, 0, 0, 0], 50051))
 }
 
 fn default_catalog_name() -> String {
@@ -573,7 +536,7 @@ impl Default for Config {
     Self {
       listen_addr: default_listen_addr(),
       tls: None,
-      logging: LoggingConfig::default(),
+      _logging: None,
       server: ServerConfig::default(),
       sessions: SessionConfig::default(),
       catalog_name: default_catalog_name(),
@@ -582,15 +545,14 @@ impl Default for Config {
       enable_test_users: false,
       enable_demo_rpcs: false,
       users: Vec::new(),
-      store_options: HashMap::new(),
     }
   }
 }
 
 impl Config {
-  /// Set the address to listen on, such as `0.0.0.0:50051`.
+  /// Set the address to listen on, such as `([0, 0, 0, 0], 50051)`.
   #[must_use]
-  pub fn with_listen_addr(mut self, listen_addr: impl Into<String>) -> Self {
+  pub fn with_listen_addr(mut self, listen_addr: impl Into<SocketAddr>) -> Self {
     self.listen_addr = listen_addr.into();
     self
   }
@@ -622,7 +584,7 @@ impl Config {
   /// cannot be read, parsed or validated.
   pub fn load() -> anyhow::Result<Self> {
     match Self::resolve_path()? {
-      Some(path) => Self::from_file(&path.to_string_lossy()),
+      Some(path) => Self::from_file(path),
       None => Ok(Self::default()),
     }
   }
@@ -662,10 +624,11 @@ impl Config {
   ///
   /// Returns an error naming the path if the file cannot be read, or contains invalid TOML, an
   /// unknown key or an invalid setting.
-  pub fn from_file(path: &str) -> anyhow::Result<Self> {
+  pub fn from_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+    let path = path.as_ref();
     let content = std::fs::read_to_string(path)
-      .with_context(|| format!("failed to read config file {path}"))?;
-    Self::parse_toml(&content).with_context(|| format!("invalid config file {path}"))
+      .with_context(|| format!("failed to read config file {}", path.display()))?;
+    Self::parse_toml(&content).with_context(|| format!("invalid config file {}", path.display()))
   }
 
   /// Parse configuration from a TOML string.
@@ -683,33 +646,12 @@ impl Config {
   ///
   /// # Errors
   ///
-  /// Returns an error if `listen_addr` is not a socket address, `logging.format` is neither
-  /// `json` nor `pretty`, `logging.level` is not a valid filter (checked with the `cli` feature),
-  /// `server.max_decoding_message_size_bytes` is 0,
+  /// Returns an error if `server.max_decoding_message_size_bytes` is 0,
   /// `server.http2_keepalive_timeout_secs` is 0 while `server.http2_keepalive_interval_secs` is
   /// not, `tls.tls_handshake_timeout_ms` or `tls.tls_max_pending_handshakes` is 0, or a `[[users]]`
   /// entry has an empty or repeated username or a password hash that is not a usable Argon2 PHC
   /// string.
   pub fn validate(&self) -> anyhow::Result<()> {
-    if let Err(e) = self.listen_addr.parse::<SocketAddr>() {
-      anyhow::bail!(
-        "listen_addr `{}` is not a socket address: {e}",
-        self.listen_addr
-      );
-    }
-    if !matches!(self.logging.format.as_str(), "json" | "pretty") {
-      anyhow::bail!(
-        "logging.format `{}` must be `json` or `pretty`",
-        self.logging.format
-      );
-    }
-    #[cfg(feature = "cli")]
-    if let Err(e) = tracing_subscriber::EnvFilter::builder().parse(&self.logging.level) {
-      anyhow::bail!(
-        "logging.level `{}` is not a valid filter: {e}",
-        self.logging.level
-      );
-    }
     let mut usernames = std::collections::HashSet::new();
     for user in &self.users {
       if user.username.is_empty() {
@@ -841,10 +783,8 @@ handle_idle_timeout_ms = 1500
   #[test]
   fn test_default_config() {
     let config = Config::default();
-    assert_eq!(config.listen_addr, "0.0.0.0:50051");
+    assert_eq!(config.listen_addr.to_string(), "0.0.0.0:50051");
     assert!(config.tls.is_none());
-    assert_eq!(config.logging.level, "info");
-    assert_eq!(config.logging.format, "pretty");
     assert_eq!(config.server.shutdown_timeout_secs, 30);
     assert_eq!(config.server.tcp_keepalive_secs, 60);
     assert_eq!(config.server.http2_keepalive_interval_secs, 30);
@@ -936,7 +876,7 @@ handle_idle_timeout_ms = 1500
         "#;
 
     let config = Config::parse_toml(toml).unwrap();
-    assert_eq!(config.listen_addr, "127.0.0.1:8080");
+    assert_eq!(config.listen_addr.to_string(), "127.0.0.1:8080");
     assert!(config.tls.is_none());
   }
 
@@ -954,8 +894,8 @@ handle_idle_timeout_ms = 1500
     assert!(config.tls.is_some());
 
     let tls = config.tls.unwrap();
-    assert_eq!(tls.cert_path, "/path/to/cert.pem");
-    assert_eq!(tls.key_path, "/path/to/key.pem");
+    assert_eq!(tls.cert_path, Path::new("/path/to/cert.pem"));
+    assert_eq!(tls.key_path, Path::new("/path/to/key.pem"));
     assert!(tls.ca_path.is_none());
     assert_eq!(tls.tls_handshake_timeout_ms, 10_000);
     assert_eq!(tls.tls_max_pending_handshakes, 256);
@@ -1054,7 +994,6 @@ handle_idle_timeout_ms = 1500
         "ca_pth",
       ),
       ("[server]\nmax_conections = 100\n", "max_conections"),
-      ("[logging]\nlevl = \"debug\"\n", "levl"),
       ("[sessions]\nmax_transactions = 1\n", "max_transactions"),
     ];
     for (toml, key) in cases {
@@ -1081,14 +1020,7 @@ handle_idle_timeout_ms = 1500
   fn test_readme_and_example_list_every_config_key() {
     let readme = include_str!("../../../README.md");
     let example = include_str!("../../../sagitta.example.toml");
-    let sections = [
-      "",
-      "[logging]",
-      "[server]",
-      "[sessions]",
-      "[tls]",
-      "[[users]]",
-    ];
+    let sections = ["", "[server]", "[sessions]", "[tls]", "[[users]]"];
     let mut listed = 0;
     for section in sections {
       let row = match section {
@@ -1136,28 +1068,22 @@ handle_idle_timeout_ms = 1500
     Config::parse_toml(example).unwrap();
   }
 
+  // The binary reads the table; an embedder that shares its file does its own logging.
   #[test]
-  fn test_store_options_stay_open() {
-    let config = Config::parse_toml("[store_options]\nany_backend_key = \"v\"\n").unwrap();
-    assert_eq!(config.store_options["any_backend_key"], "v");
+  fn test_a_logging_table_loads_and_is_ignored() {
+    Config::parse_toml("[logging]\nlevel = \"debug\"\nformat = \"json\"\n").unwrap();
+  }
+
+  #[test]
+  fn test_store_options_are_refused_by_name() {
+    let error = Config::parse_toml("[store_options]\nany_backend_key = \"v\"\n").unwrap_err();
+    assert!(error.to_string().contains("store_options"), "{error}");
   }
 
   #[test]
   fn test_invalid_settings_are_rejected() {
-    let cases = [
-      ("listen_addr = \"localhost\"\n", "listen_addr"),
-      ("[logging]\nformat = \"text\"\n", "logging.format"),
-      #[cfg(feature = "cli")]
-      ("[logging]\nlevel = \"sagitta=loud\"\n", "logging.level"),
-    ];
-    for (toml, setting) in cases {
-      let error = Config::parse_toml(toml).unwrap_err().to_string();
-      assert!(error.contains(setting), "{setting}: {error}");
-    }
-    assert!(
-      Config::parse_toml("[logging]\nformat = \"pretty\"\nlevel = \"info,sagitta=debug\"\n")
-        .is_ok()
-    );
+    let error = Config::parse_toml("listen_addr = \"localhost\"\n").unwrap_err();
+    assert!(error.to_string().contains("listen_addr"), "{error}");
   }
 
   #[test]
@@ -1187,9 +1113,9 @@ handle_idle_timeout_ms = 1500
     assert!(config.tls.is_some());
 
     let tls = config.tls.unwrap();
-    assert_eq!(tls.cert_path, "/path/to/cert.pem");
-    assert_eq!(tls.key_path, "/path/to/key.pem");
-    assert_eq!(tls.ca_path, Some("/path/to/ca.pem".to_string()));
+    assert_eq!(tls.cert_path, Path::new("/path/to/cert.pem"));
+    assert_eq!(tls.key_path, Path::new("/path/to/key.pem"));
+    assert_eq!(tls.ca_path.as_deref(), Some(Path::new("/path/to/ca.pem")));
   }
 
   #[test]
@@ -1201,20 +1127,7 @@ handle_idle_timeout_ms = 1500
         "#;
 
     let config = Config::parse_toml(toml).unwrap();
-    assert_eq!(config.listen_addr, "0.0.0.0:50051");
-  }
-
-  #[test]
-  fn test_parse_logging_config() {
-    let toml = r#"
-            [logging]
-            level = "debug"
-            format = "json"
-        "#;
-
-    let config = Config::parse_toml(toml).unwrap();
-    assert_eq!(config.logging.level, "debug");
-    assert_eq!(config.logging.format, "json");
+    assert_eq!(config.listen_addr.to_string(), "0.0.0.0:50051");
   }
 
   #[test]
@@ -1291,15 +1204,13 @@ handle_idle_timeout_ms = 1500
         "#;
 
     let config = Config::parse_toml(toml).unwrap();
-    assert_eq!(config.listen_addr, "127.0.0.1:9999");
-    assert_eq!(config.logging.level, "trace");
-    assert_eq!(config.logging.format, "json");
+    assert_eq!(config.listen_addr.to_string(), "127.0.0.1:9999");
     assert_eq!(config.server.shutdown_timeout_secs, 10);
     assert_eq!(config.server.tcp_keepalive_secs, 30);
     assert_eq!(config.server.max_connections, 500);
 
     let tls = config.tls.unwrap();
-    assert_eq!(tls.cert_path, "/certs/server.pem");
+    assert_eq!(tls.cert_path, Path::new("/certs/server.pem"));
     assert!(tls.client_auth_optional);
     assert_eq!(tls.tls_handshake_timeout_ms, 2500);
     assert_eq!(tls.tls_max_pending_handshakes, 64);

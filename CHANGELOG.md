@@ -4,12 +4,32 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
-## Unreleased
+## 0.34.0
 
 ### Added
 
 - `Sagitta::request_span` runs a hook on each call's `flight_rpc` span and request headers, so a
   server that exports spans can join them to the caller's `traceparent`.
+
+### Changed
+
+- `Config::listen_addr` is a `SocketAddr`, and the certificate, key and CA paths of `TlsConfig` are
+  `PathBuf`s, so a bad address fails where it is written. The config file takes the same text.
+- `Config::from_file` takes any path.
+
+### Removed
+
+- `LoggingConfig` and `Config::logging`. The `sagitta` binary reads the `[logging]` table itself.
+  The library accepts the table and ignores it: an embedder sets up its own logging.
+- `Config::store_options`, which nothing read. A file that still has a `[store_options]` table is
+  refused by name.
+
+### Migration
+
+- Pass `with_listen_addr` a `SocketAddr`, or a pair such as `([0, 0, 0, 0], 50051)`. Parse the
+  address first if you hold it as text.
+- Delete any `[store_options]` table. Build the store with its options and pass it to
+  `Sagitta::builder().store(...)`.
 
 ## 0.33.0
 
