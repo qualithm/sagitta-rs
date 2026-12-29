@@ -382,7 +382,8 @@ response, is in the message of an `INTERNAL` error, and is on the server's log e
 one `rpc_failed` at warn for a server fault, or one `rpc_refused` or `rpc_completed` at debug.
 
 Send a W3C `traceparent` too, and its trace id is on those events and on the `flight_rpc` span as
-`trace_id`. sagitta exports no spans itself.
+`trace_id`. sagitta exports no spans itself: a server that does can join each `flight_rpc` span to the
+caller's trace in `Sagitta::request_span`.
 
 ### What a result carries
 

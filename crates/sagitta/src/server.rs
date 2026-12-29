@@ -28,7 +28,7 @@ use crate::config::{Config, GrpcCompression, ServerConfig, TlsConfig};
 use crate::extension::SharedSessionExtension;
 use crate::interceptor::SharedInterceptor;
 use crate::metadata::edited_sql_info;
-use crate::observed::Observed;
+use crate::observed::{Observed, SpanHook};
 use crate::service::{CustomAction, SagittaService};
 
 // ---------------------------------------------------------------------------
@@ -198,6 +198,7 @@ pub struct Sagitta {
   runtime_env: Option<Arc<RuntimeEnv>>,
   sql_info: Option<SqlInfoData>,
   xdbc_type_info: Option<XdbcTypeInfoData>,
+  span_hook: Option<SpanHook>,
 }
 
 impl Sagitta {
@@ -217,6 +218,7 @@ impl Sagitta {
       runtime_env: None,
       sql_info: None,
       xdbc_type_info: None,
+      span_hook: None,
     }
   }
 
@@ -308,6 +310,19 @@ impl Sagitta {
   /// [`SagittaServiceBuilder::xdbc_type_info`](crate::SagittaServiceBuilder::xdbc_type_info).
   pub fn xdbc_type_info(mut self, types: XdbcTypeInfoData) -> Self {
     self.xdbc_type_info = Some(types);
+    self
+  }
+
+  /// Run `hook` on each call's `flight_rpc` span and request headers, before the call is
+  /// authenticated or handled. An embedder that exports spans can join them to the caller's trace
+  /// here, by giving the span the parent its `traceparent` header names.
+  ///
+  /// The headers hold the caller's credentials: log and export none of them.
+  pub fn request_span(
+    mut self,
+    hook: impl Fn(&tracing::Span, &http::HeaderMap) + Send + Sync + 'static,
+  ) -> Self {
+    self.span_hook = Some(Arc::new(hook));
     self
   }
 
@@ -479,7 +494,7 @@ impl Sagitta {
           "sagitta starting"
       );
 
-      let router = server.add_service(flight_service(service, &config.server));
+      let router = server.add_service(flight_service(service, &config.server, self.span_hook));
       let incoming = TlsIncoming::new(
         listener,
         reloading,
@@ -493,7 +508,7 @@ impl Sagitta {
 
     let listener = bind(listener, addr).await?;
     info!(address = %listener.local_addr()?, tls = false, "sagitta starting");
-    let router = server.add_service(flight_service(service, &config.server));
+    let router = server.add_service(flight_service(service, &config.server, self.span_hook));
 
     if max_connections > 0 {
       info!(max_connections, "connection limit active");
@@ -579,10 +594,11 @@ impl Admission {
 const SHED_MESSAGE: &str = "too many active requests on this connection";
 
 /// `service` as the Flight gRPC service, under `server`'s message size limits and per-connection
-/// request limit, with every call counted, timed and logged.
+/// request limit, with every call counted, timed and logged, and `span_hook` run on its span.
 fn flight_service(
   service: SagittaService,
   server: &ServerConfig,
+  span_hook: Option<SpanHook>,
 ) -> Observed<Admitted<FlightServiceServer<SagittaService>>> {
   let bytes = |limit: u64| usize::try_from(limit).unwrap_or(usize::MAX);
   let encoding = match server.max_encoding_message_size_bytes {
@@ -599,7 +615,7 @@ fn flight_service(
     GrpcCompression::Gzip => service = service.send_compressed(CompressionEncoding::Gzip),
     GrpcCompression::Zstd => service = service.send_compressed(CompressionEncoding::Zstd),
   }
-  Observed::new(Admitted::new(service, Admission::new(server)))
+  Observed::new(Admitted::new(service, Admission::new(server)), span_hook)
 }
 
 /// A service that admits at most `concurrency_limit_per_connection` calls per connection whose
@@ -1269,7 +1285,7 @@ mod tests {
       counter.fetch_add(1, Ordering::SeqCst);
       conn
     });
-    let router = transport(server).add_service(flight_service(service, server));
+    let router = transport(server).add_service(flight_service(service, server, None));
     tokio::spawn(router.serve_with_incoming(incoming));
     (addr, accepted)
   }
@@ -1462,7 +1478,7 @@ mod tests {
       .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = transport(server).add_service(flight_service(service, server));
+    let router = transport(server).add_service(flight_service(service, server, None));
     tokio::spawn(
       router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
@@ -1513,7 +1529,7 @@ mod tests {
       .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = transport(server).add_service(flight_service(service, server));
+    let router = transport(server).add_service(flight_service(service, server, None));
     tokio::spawn(
       router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
@@ -3284,6 +3300,53 @@ mod tests {
     .unwrap();
   }
 
+  /// The `request_span` hook gets each call's own span and headers, with no token needed.
+  #[tokio::test]
+  async fn test_request_span_hook_sees_each_calls_span_and_headers() {
+    // Two subscribers, so another test's thread can't turn the span off here; see `observe`.
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+    let _second = tracing::dispatcher::Dispatch::new(tracing_subscriber::registry());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = {
+      let seen = Arc::clone(&seen);
+      move |span: &tracing::Span, headers: &http::HeaderMap| {
+        let name = span.metadata().map(tracing::Metadata::name);
+        let parent = headers.get("traceparent").map(|h| h.as_bytes().to_vec());
+        seen.lock().unwrap().push((span.id(), name, parent));
+      }
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+      Sagitta::builder()
+        .request_span(hook)
+        .serve_with_listener(listener, std::future::pending()),
+    );
+    let mut client = flight_client(addr).await;
+
+    healthcheck(&mut client).await;
+    let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let mut request = tonic::Request::new(arrow_flight::Action {
+      r#type: "healthcheck".to_string(),
+      body: bytes::Bytes::new(),
+    });
+    request
+      .metadata_mut()
+      .insert("traceparent", parent.parse().unwrap());
+    client.do_action(request).await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    let [(first, name, None), (second, other_name, Some(header))] = seen.as_slice() else {
+      panic!("{seen:?}");
+    };
+    assert_eq!(
+      (*name, *other_name),
+      (Some("flight_rpc"), Some("flight_rpc"))
+    );
+    assert!(first.is_some() && second.is_some(), "{seen:?}");
+    assert_eq!(header, parent.as_bytes());
+  }
+
   /// A call in flight when the signal fires finishes before `serve_with_shutdown` returns.
   #[tokio::test]
   async fn test_in_flight_call_completes_during_drain() {
@@ -3536,7 +3599,7 @@ mod tests {
           let server = ServerConfig::default();
           let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
           let addr = listener.local_addr().unwrap();
-          let router = transport(&server).add_service(flight_service(service, &server));
+          let router = transport(&server).add_service(flight_service(service, &server, None));
           tokio::spawn(
             router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
           );
