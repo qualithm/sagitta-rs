@@ -24,7 +24,7 @@ required-features = ["cli"]
 
 [features]
 default = ["cli", "tls-ring"]
-# What the `sagitta` binary needs beyond the library, and the check of `logging.level`.
+# What the `sagitta` binary needs beyond the library.
 cli = ["dep:clap", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
 # The crypto library TLS uses; a build needs one of the two. Enable only one: rustls has no default
 # when it finds both. With both, sagitta uses aws-lc-rs.

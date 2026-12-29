@@ -136,7 +136,7 @@ impl Store for Counters {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-  let mut config = Config::default().with_listen_addr("127.0.0.1:50051");
+  let mut config = Config::default().with_listen_addr(([127, 0, 0, 1], 50051));
   // Signs in `admin` with the password in SAGITTA_TEST_ADMIN_PASSWORD. For local use only.
   config.enable_test_users = true;
   Sagitta::builder()
