@@ -77,15 +77,19 @@ fn trace_id(headers: &http::HeaderMap) -> Option<Arc<str>> {
   valid.then(|| Arc::from(trace))
 }
 
+/// What [`Sagitta::request_span`](crate::Sagitta::request_span) runs on each call's span.
+pub(crate) type SpanHook = Arc<dyn Fn(&Span, &http::HeaderMap) + Send + Sync>;
+
 /// A service whose every call is counted, timed and logged by how it ended.
 #[derive(Clone)]
 pub(crate) struct Observed<S> {
   inner: S,
+  span_hook: Option<SpanHook>,
 }
 
 impl<S> Observed<S> {
-  pub(crate) fn new(inner: S) -> Self {
-    Self { inner }
+  pub(crate) fn new(inner: S, span_hook: Option<SpanHook>) -> Self {
+    Self { inner, span_hook }
   }
 }
 
@@ -111,6 +115,9 @@ where
     let method = flight_method(request.uri().path());
     let headers = request.headers();
     let mut rpc = Rpc::start(method, request_id(headers), trace_id(headers), peer);
+    if let Some(hook) = &self.span_hook {
+      hook(&rpc.span, headers);
+    }
     let id = rpc.request_id.clone();
     let response = REQUEST_ID
       .scope(id, self.inner.call(request))

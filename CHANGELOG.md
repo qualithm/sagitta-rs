@@ -4,6 +4,13 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
+## Unreleased
+
+### Added
+
+- `Sagitta::request_span` runs a hook on each call's `flight_rpc` span and request headers, so a
+  server that exports spans can join them to the caller's `traceparent`.
+
 ## 0.33.0
 
 ### Added
