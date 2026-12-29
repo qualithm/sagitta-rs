@@ -42,7 +42,7 @@ Rust framework for building analytical data services on Arrow Flight and DataFus
 ```toml
 # Cargo.toml
 [dependencies]
-sagitta = "0.30"
+sagitta = "0.34"
 ```
 
 See the [changelog](CHANGELOG.md) for what each version changed and how to move to it.
@@ -115,7 +115,7 @@ The default `cli` feature is for the `sagitta` binary. A crate that embeds the s
 out, and sets up its own logging:
 
 ```toml
-sagitta = { version = "0.33", default-features = false, features = ["tls-ring"] }
+sagitta = { version = "0.34", default-features = false, features = ["tls-ring"] }
 ```
 
 `tls-ring` and `tls-aws-lc` choose the crypto library TLS uses, `ring` or `aws-lc-rs`. A build needs

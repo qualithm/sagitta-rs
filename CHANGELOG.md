@@ -4,7 +4,7 @@ Changes an embedder or operator can notice. Before 1.0 a minor version may break
 has a Migration section. Every release is on
 [GitHub](https://github.com/qualithm/sagitta-rs/releases) with the pull requests it holds.
 
-## Unreleased
+## 0.34.0
 
 ### Added
 
