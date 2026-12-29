@@ -45,7 +45,7 @@ impl Server {
   /// Serve `config` on a free port, to clients that connect with `tls`.
   pub async fn start_with(config: Config, tls: Option<ClientTlsConfig>) -> Self {
     let address = free_address();
-    let config = config.with_listen_addr(address.to_string());
+    let config = config.with_listen_addr(address);
     let server = Sagitta::builder()
       .config(config)
       .store(Arc::new(MemoryStore::new()))

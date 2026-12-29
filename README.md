@@ -174,7 +174,6 @@ See [sagitta.example.toml](sagitta.example.toml) for all options:
 | `[server]`   | `max_concurrent_queries`                | `0`             | Most queries running at once; more wait (0 = no limit)                             |
 | `[sessions]` | `max_prepared_statements_per_principal` | `128`           | Most prepared statements one principal may hold open (0 = unlimited)               |
 | `[sessions]` | `handle_idle_timeout_ms`                | `900000`        | Milliseconds a prepared statement may sit unused (0 = never expire)                |
-| `[store_options]` | _any_                              | —               | Options handed to the storage backend, which defines the keys                      |
 | `[tls]`      | `cert_path`                             | —               | Server certificate path                                                            |
 | `[tls]`      | `key_path`                              | —               | Server private key path                                                            |
 | `[tls]`      | `ca_path`                               | —               | CA certificate for mTLS; gates the transport, identity comes from the `UserStore`  |

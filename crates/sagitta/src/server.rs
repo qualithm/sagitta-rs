@@ -365,7 +365,7 @@ impl Sagitta {
 
   /// Build and start the server on `listener`, serving until `signal` completes.
   ///
-  /// The configured `listen_addr` must still be valid, but is not used. Bind the listener yourself to know its port before
+  /// The configured `listen_addr` is not used. Bind the listener yourself to know its port before
   /// the server starts, as a test on port 0 does, or to serve on a socket another process handed
   /// over. Shutdown drains as [`Self::serve_with_shutdown`] describes.
   ///
@@ -417,7 +417,7 @@ impl Sagitta {
   ) -> anyhow::Result<()> {
     self.config.validate()?;
     let config = &self.config;
-    let addr: SocketAddr = config.listen_addr.parse()?;
+    let addr = config.listen_addr;
 
     let store: Arc<dyn Store> = self.store.unwrap_or_else(|| {
       if config.enable_test_fixtures {
@@ -1161,11 +1161,11 @@ mod tests {
   #[test]
   fn test_builder_with_config() {
     let config = Config {
-      listen_addr: "127.0.0.1:12345".to_string(),
+      listen_addr: ([127, 0, 0, 1], 12345).into(),
       ..Default::default()
     };
     let sagitta = Sagitta::builder().config(config.clone());
-    assert_eq!(sagitta.config.listen_addr, "127.0.0.1:12345");
+    assert_eq!(sagitta.config.listen_addr, config.listen_addr);
   }
 
   #[test]
@@ -2088,10 +2088,7 @@ mod tests {
     let path = |name: &str| dir.path().join(name);
     let (cert_path, key_path) = (path("tls.crt"), path("tls.key"));
     write_self_signed(&cert_path, &key_path, "first");
-    let mut tls = crate::TlsConfig::new(
-      cert_path.display().to_string(),
-      key_path.display().to_string(),
-    );
+    let mut tls = crate::TlsConfig::new(&cert_path, &key_path);
     tls.cert_reload_interval_secs = 1;
     let addr = serve_config(Config::default().with_tls(tls)).await;
     let first_pem = path("first.crt");
@@ -2770,8 +2767,8 @@ mod tests {
     let key_path = dir.path().join("tls.key");
     write_self_signed(&cert_path, &key_path, "first");
     let tls = crate::config::TlsConfig {
-      cert_path: cert_path.to_str().unwrap().to_string(),
-      key_path: key_path.to_str().unwrap().to_string(),
+      cert_path: cert_path.clone(),
+      key_path,
       ca_path: None,
       client_auth_optional: false,
       cert_reload_interval_secs: 0,
@@ -3147,8 +3144,8 @@ mod tests {
   async fn test_serve_rejects_zero_handshake_timeout() {
     let config = Config {
       tls: Some(crate::config::TlsConfig {
-        cert_path: "unused.crt".to_string(),
-        key_path: "unused.key".to_string(),
+        cert_path: "unused.crt".into(),
+        key_path: "unused.key".into(),
         ca_path: None,
         client_auth_optional: false,
         cert_reload_interval_secs: 0,
@@ -3167,7 +3164,7 @@ mod tests {
   async fn test_run_binds_configured_address() {
     for max_connections in [0, 4] {
       let mut config = Config {
-        listen_addr: "127.0.0.1:0".to_string(),
+        listen_addr: ([127, 0, 0, 1], 0).into(),
         ..Config::default()
       };
       config.server.max_connections = max_connections;
@@ -3286,7 +3283,7 @@ mod tests {
     }
 
     let config = Config {
-      listen_addr: "127.0.0.1:0".to_string(),
+      listen_addr: ([127, 0, 0, 1], 0).into(),
       ..Config::default()
     };
     tokio::time::timeout(
@@ -3435,7 +3432,7 @@ mod tests {
     // Install the SIGTERM handler before any signal is sent, so none can end the test process.
     drop(shutdown_signal().unwrap());
     let config = Config {
-      listen_addr: "127.0.0.1:0".to_string(),
+      listen_addr: ([127, 0, 0, 1], 0).into(),
       ..Config::default()
     };
     let server = tokio::spawn(Sagitta::builder().config(config).serve());
@@ -3474,7 +3471,7 @@ mod tests {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let config = Config {
-      listen_addr: "127.0.0.1:0".to_string(),
+      listen_addr: ([127, 0, 0, 1], 0).into(),
       enable_test_users: true,
       ..Config::default()
     };
