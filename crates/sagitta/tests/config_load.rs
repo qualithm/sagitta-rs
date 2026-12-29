@@ -30,6 +30,8 @@ fn invalid_config_exits_before_binding() {
   for (content, expected) in [
     ("listen_addr = \"not-an-address\"\n", "listen_addr"),
     ("[server]\nmax_conections = 100\n", "max_conections"),
+    ("[logging]\nformat = \"text\"\n", "format"),
+    ("[logging]\nlevel = \"sagitta=loud\"\n", "logging.level"),
   ] {
     let path = dir.path().join("sagitta.toml");
     std::fs::write(&path, content).unwrap();

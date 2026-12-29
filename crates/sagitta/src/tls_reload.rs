@@ -121,10 +121,19 @@ impl ReloadingTls {
           loaded.identity = Arc::new(identity);
           loaded.identity_mtimes = identity_mtimes;
           changed = true;
-          info!(cert_path, key_path, "tls_identity_reloaded");
+          info!(
+            cert_path = %cert_path.display(),
+            key_path = %key_path.display(),
+            "tls_identity_reloaded"
+          );
         }
         // A partially-written rotation must not take the listener down.
-        Err(e) => error!(cert_path, key_path, error = %e, "tls_identity_reload_failed"),
+        Err(e) => error!(
+          cert_path = %cert_path.display(),
+          key_path = %key_path.display(),
+          error = %e,
+          "tls_identity_reload_failed"
+        ),
       }
     }
 
@@ -136,9 +145,11 @@ impl ReloadingTls {
             loaded.verifier = Some(verifier);
             loaded.ca_mtime = ca_mtime;
             changed = true;
-            info!(ca_path, "tls_client_ca_reloaded");
+            info!(ca_path = %ca_path.display(), "tls_client_ca_reloaded");
           }
-          Err(e) => error!(ca_path, error = %e, "tls_client_ca_reload_failed"),
+          Err(e) => {
+            error!(ca_path = %ca_path.display(), error = %e, "tls_client_ca_reload_failed");
+          }
         }
       }
     }
@@ -193,19 +204,19 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// Load a certificate chain and private key from PEM files.
-fn load_certified_key(cert_path: &str, key_path: &str) -> anyhow::Result<CertifiedKey> {
+fn load_certified_key(cert_path: &Path, key_path: &Path) -> anyhow::Result<CertifiedKey> {
   let cert_pem = std::fs::read(cert_path)?;
   let key_pem = std::fs::read(key_path)?;
 
   let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| anyhow::anyhow!("parsing certificates from {cert_path}: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("parsing certificates from {}: {e}", cert_path.display()))?;
   if certs.is_empty() {
-    anyhow::bail!("no PEM certificates found in {cert_path}");
+    anyhow::bail!("no PEM certificates found in {}", cert_path.display());
   }
 
   let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&key_pem)
-    .map_err(|e| anyhow::anyhow!("parsing private key from {key_path}: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("parsing private key from {}: {e}", key_path.display()))?;
 
   CertifiedKey::from_der(certs, key, &crypto_provider())
     .map_err(|e| anyhow::anyhow!("certificate/key pair is not usable: {e}"))
@@ -213,7 +224,7 @@ fn load_certified_key(cert_path: &str, key_path: &str) -> anyhow::Result<Certifi
 
 /// A verifier for client certificates signed by any CA in the bundle at `ca_path`.
 fn load_client_verifier(
-  ca_path: &str,
+  ca_path: &Path,
   optional: bool,
 ) -> anyhow::Result<Arc<dyn ClientCertVerifier>> {
   let ca_pem = std::fs::read(ca_path)?;
@@ -221,10 +232,10 @@ fn load_client_verifier(
   let (added, _) = roots.add_parsable_certificates(
     CertificateDer::pem_slice_iter(&ca_pem)
       .collect::<Result<Vec<_>, _>>()
-      .map_err(|e| anyhow::anyhow!("parsing CA certificates from {ca_path}: {e}"))?,
+      .map_err(|e| anyhow::anyhow!("parsing CA certificates from {}: {e}", ca_path.display()))?,
   );
   if added == 0 {
-    anyhow::bail!("no PEM certificates found in {ca_path}");
+    anyhow::bail!("no PEM certificates found in {}", ca_path.display());
   }
   let mut builder = WebPkiClientVerifier::builder_with_provider(roots.into(), crypto_provider());
   if optional {

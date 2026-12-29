@@ -116,8 +116,8 @@ pub use auth::{
   client_cert_common_name,
 };
 pub use config::{
-  Config, GrpcCompression, IpcCompression, LoggingConfig, ServerConfig, SessionConfig, TlsConfig,
-  UserAccess, UserConfig,
+  Config, GrpcCompression, IpcCompression, ServerConfig, SessionConfig, TlsConfig, UserAccess,
+  UserConfig,
 };
 pub use error::{ERROR_DOMAIN, Error, ErrorReason, Result};
 pub use extension::{SessionExtension, SharedSessionExtension};

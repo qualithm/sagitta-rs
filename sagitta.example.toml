@@ -136,8 +136,3 @@ handle_idle_timeout_ms = 900000
 # username = "ops"
 # password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
 # access = "full_access"
-
-# Options handed to the storage backend, whose keys the backend defines. The built-in memory store
-# reads none.
-# [store_options]
-# my_backend_key = "value"
