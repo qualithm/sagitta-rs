@@ -17,7 +17,12 @@ on:
   # key, so this pays the cold build off the PR path (qualithm/pm#2302).
   schedule:
     - cron: "0 4 * * 1,4"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      integration:
+        description: Also run Integration Tests and Compatibility, where the repo has them
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -50,10 +55,16 @@ jobs:
       is-main: ${{ steps.tier.outputs.is-main }}
       deps: ${{ steps.deps.outputs.deps == 'true' }}
       image: ${{ steps.f.outputs.image == 'true' && steps.dockerfile.outputs.present == 'true' }}
-      integration: ${{ steps.integration.outputs.integration == 'true' }}
+      # The merge queue always runs these two when a change reaches what they
+      # test. An author who wants them sooner starts this workflow on the branch
+      # with `integration` on (qualithm/pm#7732).
+      integration:
+        ${{ steps.integration-action.outputs.present == 'true' && (inputs.integration ||
+        steps.integration.outputs.integration == 'true') }}
       compat:
-        ${{ steps.integration.outputs.integration == 'true' && steps.compat-action.outputs.present
-        == 'true' }}
+        ${{ steps.compat-action.outputs.present == 'true' &&
+        steps.integration-action.outputs.present == 'true' && (inputs.integration ||
+        steps.integration.outputs.integration == 'true') }}
       crates: ${{ steps.crates.outputs.crates }}
       msrv: ${{ steps.crates.outputs.msrv }}
       weekly: ${{ steps.tier.outputs.weekly == 'true' }}
@@ -395,13 +406,28 @@ jobs:
             'refs/heads/main' }}
       - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,cargo-nextest
       # A binary's main.rs only wires the tested library into a process, as Go's
       # main.go does, so the gate measures the library. --no-fail-fast runs every
-      # test binary, so one failure doesn't hide those after it.
-      - run:
-          cargo llvm-cov --workspace --locked --no-fail-fast --ignore-filename-regex
-          '(^|/)src/main\.rs$' --lcov --output-path lcov.info
+      # test, so one failure doesn't hide the others.
+      #
+      # nextest runs each test in its own process, so it can end one that hangs
+      # and name it, where cargo test held the job for its full hour
+      # (qualithm/pm#7708). The limit is five minutes. A repo raises it for a
+      # slow test in its own .config/nextest.toml, which overrides this file.
+      - name: Run the tests under coverage
+        env:
+          # Processes share a few profiles per test binary. By default each
+          # process writes its own, which is one large file per test.
+          LLVM_PROFILE_FILE_NAME: "%8m.profraw"
+        run: |
+          cat > "$RUNNER_TEMP/nextest.toml" <<'TOML'
+          [profile.default]
+          slow-timeout = { period = "60s", terminate-after = 5 }
+          TOML
+          cargo llvm-cov nextest --workspace --locked --no-fail-fast \
+            --tool-config-file "dx:$RUNNER_TEMP/nextest.toml" \
+            --ignore-filename-regex '(^|/)src/main\.rs$' --lcov --output-path lcov.info
       # A unit test runs nearly every line of itself, so inline test modules
       # lift the ratio and hide untested code (qualithm/pm#5479). This drops
       # every `#[cfg(test)]` item, and every file one declares, from the report
@@ -750,13 +776,16 @@ jobs:
           save-if:
             ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref ==
             'refs/heads/main' }}
+      # Nothing saves this key, so the prefix picks the newest result a push to
+      # main saved. A key that exists is restored for as long as it is read,
+      # however old it gets (qualithm/pm#7741).
       - name: Restore baseline from main
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: target/criterion
-          key: benchmark-baseline-${{ runner.os }}
+          key: benchmark-baseline-${{ runner.os }}-newest
           restore-keys: |
-            benchmark-baseline-${{ runner.os }}
+            benchmark-baseline-${{ runner.os }}-
       - name: Run benchmarks and compare against baseline
         # `shell: bash` adds pipefail, so a failing `cargo bench` fails the step
         # instead of passing on tee's exit status (qualithm/pm#4848).
@@ -797,13 +826,14 @@ jobs:
         with:
           prefix-key: "v1-rust"
           shared-key: "bench"
+      # Restore only: actions/cache would also save under the key it asked for.
       - name: Download baseline
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: target/criterion
-          key: benchmark-baseline-${{ runner.os }}
+          key: benchmark-baseline-${{ runner.os }}-newest
           restore-keys: |
-            benchmark-baseline-${{ runner.os }}
+            benchmark-baseline-${{ runner.os }}-
       - run: cargo bench --workspace --locked --bench '*' -- --save-baseline main
       - uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
