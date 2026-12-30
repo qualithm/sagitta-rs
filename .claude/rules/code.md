@@ -33,15 +33,14 @@ file covers what they can't.
 
 A behavior change carries tests that cover its new lines (`dx coverage patch` checks them after the
 coverage step); update benchmarks if performance changes, doc comments if the public API changes,
-and drop dependencies nothing uses.
+and drop dependencies nothing uses. Update the README and docs text the change makes wrong.
 
 ## Environment variables
 
-Adding or renaming an env var is a two-file change in one commit: declare it in `env-example` and
-classify it in `env-manifest.json` (a per-environment static, a `generate` recipe, or an `obtain`
-pointer to where the value comes from). Run `dx env local` before committing; it fails when a
-required key is missing or empty in `.env`, the one local env file. `*-example` template repos carry
-neither file.
+In a repo with an `env-example`, adding or renaming an env var is a two-file change in one commit:
+declare it there and classify it in `env-manifest.json` (a per-environment static, a `generate`
+recipe, or an `obtain` pointer to where the value comes from). Run `dx env local` before committing;
+it fails when a required key is missing or empty in `.env`, the one local env file.
 
 ## Generated files
 
