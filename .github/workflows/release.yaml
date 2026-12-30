@@ -360,7 +360,9 @@ jobs:
 
   # Scans an image the release just pushed for fixable high and critical
   # vulnerabilities and files a scan-failure issue on pm. It reports without
-  # blocking: the image is already pushed, and a finding never fails the run.
+  # blocking: the image is already pushed, and a finding never fails the run. A
+  # scan that could not run found nothing, so it fails the run and leaves any open
+  # findings issue as it is.
   scan-image:
     name: Scan image
     runs-on: ubuntu-24.04
@@ -427,20 +429,13 @@ jobs:
       # The table is capped to keep the issue body under GitHub's size limit.
       - name: Summarise findings
         id: findings
-        if: steps.scan.outcome == 'failure'
+        if: steps.scan.outcome == 'failure' && steps.scan.outputs.scanned == 'true'
         env:
           IMAGE_REF: ${{ env.IMAGE }}@${{ needs.docker.outputs.image-digest }}
-          SCANNED: ${{ steps.scan.outputs.scanned }}
           MAX_ROWS: 150
         run: |
           set -euo pipefail
           findings="$RUNNER_TEMP/findings.json"
-          if [[ "$SCANNED" != "true" ]]; then
-            echo "severity=high" >> "$GITHUB_OUTPUT"
-            printf 'body=%s\n' "Trivy could not scan \`$IMAGE_REF\`; see the run log." >> "$GITHUB_OUTPUT"
-            echo "::warning::Trivy could not scan $IMAGE_REF"
-            exit 0
-          fi
           if jq -e 'any(.Severity == "CRITICAL")' "$findings" > /dev/null; then
             echo "severity=critical" >> "$GITHUB_OUTPUT"
           else
@@ -466,6 +461,7 @@ jobs:
 
       - name: Create app token for pm issue filing
         id: app-token
+        if: steps.scan.outputs.scanned == 'true'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.PROJECTS_GH_APP_CLIENT_ID }}
@@ -475,7 +471,7 @@ jobs:
           permission-issues: write
 
       - name: Report findings
-        if: steps.scan.outcome == 'failure'
+        if: steps.scan.outcome == 'failure' && steps.scan.outputs.scanned == 'true'
         uses: ./.github/actions/report-scan-failure
         with:
           mode: report
@@ -508,6 +504,137 @@ jobs:
           title: "${{ github.event.repository.name }}: Trivy found a vulnerability in the image"
           cloud-token: ${{ steps.cloud-token.outputs.token }}
           github-token: ${{ steps.app-token.outputs.token }}
+
+      - name: Fail when Trivy could not scan the image
+        if: steps.scan.outputs.scanned != 'true'
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}@${{ needs.docker.outputs.image-digest }}
+        run: |
+          echo "::error::Trivy could not scan $IMAGE_REF; see the scan step's log"
+          exit 1
+
+  # Signs an image the release just pushed, and its parts list (SBOM), with this workflow's own
+  # identity: GitHub issues a short-lived certificate for the job, so no key is stored. Both are kept
+  # by GitHub and pushed beside the image. The job that writes cloud's pin waits for this one, so an
+  # image that couldn't be signed is never deployed. A private repo's signature goes in no public log;
+  # a public repo's does. Read one back with:
+  #   gh attestation verify oci://<image>@<digest> --repo <owner>/<repo>
+  sign-image:
+    name: Sign image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: docker
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Trivy
+        env:
+          # Pinned as in _release-image-scan.yaml; a test holds the two equal.
+          TRIVY_VERSION: 0.76.1
+          TRIVY_SHA256: c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+
+      - name: Login to GHCR
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Read from the amd64 image; arm64 is built from the same lock files. The scanner sees the
+      # packages in the image and in a Go binary, but not the crates in a Rust binary, nor Bun or a
+      # Rust toolchain, so those are added: crates from the lock file, tools from the Dockerfile.
+      - name: List the image's parts
+        id: parts
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}@${{ needs.docker.outputs.image-digest }}
+          # What the image runs on, which its list must name: any of `go`, `cargo`, `bun` and `rust`.
+          PARTS: "cargo"
+          DOCKERFILE: docker/Dockerfile.release
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/image.cdx.json"
+          added="$RUNNER_TEMP/added.json"
+          expect=()
+          list=(--quiet --offline-scan --skip-db-update --skip-java-db-update --skip-version-check
+            --format cyclonedx)
+          # Add a tool at the version of its image the Dockerfile names last, in the final stage.
+          add_tool() {
+            local name="$1" image="$2" repo="$3" prefix="$4" version purl
+            version="$(sed -nE "s#^(FROM|COPY)(.*)[ =]$image:([0-9]+\.[0-9]+\.[0-9]+).*#\3#p" "$DOCKERFILE" | tail -1)"
+            if [[ -z "$version" ]]; then
+              echo "::error::$DOCKERFILE names no version of $image"
+              exit 1
+            fi
+            purl="pkg:github/$repo@$prefix$version"
+            jq --arg purl "$purl" --arg name "$name" --arg version "$version" \
+              '. + [{"bom-ref": $purl, type: "platform", name: $name, version: $version, purl: $purl}]' \
+              "$added" > "$added.new"
+            mv "$added.new" "$added"
+            expect+=("$purl")
+          }
+          "$RUNNER_TEMP/trivy" image "${list[@]}" --platform linux/amd64 \
+            --output "$RUNNER_TEMP/scanned.json" "$IMAGE_REF"
+          echo '[]' > "$added"
+          for part in $PARTS; do
+            case "$part" in
+              go) expect+=("pkg:golang/stdlib@") ;;
+              cargo)
+                expect+=("pkg:cargo/")
+                "$RUNNER_TEMP/trivy" fs "${list[@]}" --output "$RUNNER_TEMP/source.json" Cargo.lock
+                jq --slurpfile source "$RUNNER_TEMP/source.json" \
+                  '. + [$source[0].components[]? | select((.purl // "") | startswith("pkg:cargo/"))]' \
+                  "$added" > "$added.new"
+                mv "$added.new" "$added"
+                ;;
+              bun) add_tool bun oven/bun oven-sh/bun bun-v ;;
+              rust) add_tool rust rust rust-lang/rust "" ;;
+              *)
+                echo "::error::no parts entry for $part"
+                exit 1
+                ;;
+            esac
+          done
+          jq --slurpfile added "$added" \
+            '[.components[]?["bom-ref"]] as $listed
+              | .components += [$added[0][] | select(.["bom-ref"] | IN($listed[]) | not)]' \
+            "$RUNNER_TEMP/scanned.json" > "$file"
+          for purl in "${expect[@]}"; do
+            if ! jq -e --arg purl "$purl" 'any(.components[]; (.purl // "") | startswith($purl))' \
+              "$file" > /dev/null; then
+              echo "::error::the image's parts list names nothing under $purl"
+              exit 1
+            fi
+          done
+          echo "::notice::$(jq '.components | length' "$file") part(s) listed"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - name: Sign the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.docker.outputs.image-digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Sign its parts list
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.docker.outputs.image-digest }}
+          sbom-path: ${{ steps.parts.outputs.file }}
+          push-to-registry: true
+          create-storage-record: false
 
   publish-crate:
     if: ${{ !endsWith(github.repository, '-example') && startsWith(github.ref, 'refs/tags/') }}
