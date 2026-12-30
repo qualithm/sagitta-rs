@@ -7,18 +7,8 @@
       "dir": "."
     },
     {
-      "run": "cargo fmt --all -- --check",
-      "timeout": "10m",
-      "dir": "."
-    },
-    {
-      "run": "cargo check --workspace --all-targets",
-      "timeout": "10m",
-      "dir": "."
-    },
-    {
-      "run": "cargo clippy --workspace --all-targets -- -D warnings",
-      "timeout": "10m",
+      "run": "python3 .claude/checks/ci-jobs.py --skip-ci-only build",
+      "timeout": "30m",
       "dir": "."
     },
     {

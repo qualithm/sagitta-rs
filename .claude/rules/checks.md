@@ -9,11 +9,12 @@ drift with `dx ci drift`). Run these before committing so CI passes on the first
 
 ```bash
 bash .claude/checks/images.sh
-cargo fmt --all -- --check
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
+python3 .claude/checks/ci-jobs.py --skip-ci-only build   # cargo fmt, clippy, doctests and cargo doc, on CI's pinned Rust
 python3 .claude/checks/ci-jobs.py --skip-ci-only coverage
 ```
+
+`ci-jobs.py` runs a CI job's own steps, on the Rust that `RUST_VERSION` in `ci.yaml` pins.
+`dx brew pinned` installs it. To run one cargo command on it, use `cargo +<version>`.
 
 The `ci-jobs.py --skip-ci-only coverage` step runs CI's Coverage job locally: the same tests and the
 same 80% line-coverage gate, minus Codecov, so coverage is fixed in the same PR.
@@ -24,14 +25,20 @@ requires 80% across the workspace and 75% in each crate.
 CI runs coverage on every PR, whatever the target branch, and on push to `main`:
 
 ```bash
-cargo llvm-cov --workspace --lcov --output-path lcov.info   # the gate drops test code from this
+cargo llvm-cov nextest --workspace --lcov --output-path lcov.info   # the gate drops test code from this
 ```
 
-On PRs targeting `main`, CI additionally blocks on:
+The job runs each test in its own process and ends one still running after five minutes, naming it.
+For a test that needs longer, raise its limit in the repo's `.config/nextest.toml`:
 
-```bash
-RUSTDOCFLAGS="-Dwarnings" cargo doc --workspace --no-deps   # doc warnings fail this
+```toml
+[[profile.default.overrides]]
+filter = "test(name_of_the_slow_test)"
+slow-timeout = { period = "60s", terminate-after = 15 }
 ```
 
-`cargo doc` warnings (broken intra-doc links, etc.) are easy to miss locally since
-`cargo build`/`clippy` don't surface them — run it whenever public API docs change.
+A log statement's fields count as covered only when the test running it has turned logging on, since
+no other test's logger reaches its process.
+
+The `build` step also fails on `cargo doc` warnings, such as a broken intra-doc link, which
+`cargo build` and clippy don't show.
