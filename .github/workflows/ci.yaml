@@ -53,6 +53,7 @@ jobs:
         ${{ (github.event_name == 'schedule' && steps.fresh.outputs.fresh != 'true') ||
         steps.f.outputs.code == 'true' || steps.f.outputs.ci == 'true' }}
       is-main: ${{ steps.tier.outputs.is-main }}
+      bench: ${{ steps.bench.outputs.skip != 'true' }}
       deps: ${{ steps.deps.outputs.deps == 'true' }}
       image: ${{ steps.f.outputs.image == 'true' && steps.dockerfile.outputs.present == 'true' }}
       # The merge queue always runs these two when a change reaches what they
@@ -93,6 +94,21 @@ jobs:
             # The one file under .github/ that changes what these jobs run.
             ci:
               - '.github/workflows/ci.yaml'
+            # What the benchmarks measure: code, less each crate's integration
+            # tests. Unit tests share files with the code they test, so a change
+            # to one counts as code.
+            bench:
+              - '**'
+              - '!**/*.md'
+              - '!.claude/**'
+              - '!.github/**'
+              - '!.githooks/**'
+              - '!.vscode/**'
+              - '!docker/**'
+              - '!justfile'
+              - '!LICENSE'
+              - '!tests/**'
+              - '!crates/*/tests/**'
             # What the release image is built from, as one pattern: a file must
             # match all. Not the crates: the job builds from stub binaries.
             image:
@@ -163,6 +179,41 @@ jobs:
             [[ "$GITHUB_EVENT_NAME" == "schedule" && "$(date -u +%u)" == "1" ]]; then
             echo "weekly=true" >> "$GITHUB_OUTPUT"
           fi
+      # A promotion that changes nothing the benchmarks measure skips them
+      # (qualithm/pm#7734). This file also sets the toolchain and the build flags,
+      # so a change to it skips them only when its env and both benchmark jobs are
+      # the same as on main. Anything that can't be read runs them.
+      - id: bench
+        name: Decide whether to benchmark
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          MEASURED: ${{ steps.f.outputs.bench }}
+          WORKFLOW: ${{ steps.f.outputs.ci }}
+        run: |
+          [[ "$MEASURED" == "false" ]] || exit 0
+          reason="no product code, dependency or toolchain changed"
+          if [[ "$WORKFLOW" != "false" ]]; then
+            settings() {
+              awk '/^ *#/ || /^ *$/ { next }
+                /^[^ ]/ { keep = /^env:/ }
+                /^  [^ ]/ && !/^  [A-Z_]+:/ { keep = /^  (benchmark-regression|benchmarks):/ }
+                keep'
+            }
+            base=$(gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$REPO/contents/.github/workflows/ci.yaml?ref=$BASE" | settings) || exit 0
+            head=$(settings < .github/workflows/ci.yaml) || exit 0
+            for part in '^env:' '^  benchmark-regression:' '^  benchmarks:'; do
+              grep -q "$part" <<< "$base" || exit 0
+            done
+            [[ "$base" == "$head" ]] || exit 0
+            reason="$reason; ci.yaml changed, but not its env or its benchmark jobs"
+          fi
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          echo "**Benchmark Regression Check skipped:** $reason." >> "$GITHUB_STEP_SUMMARY"
       # The crates Release publishes, and the oldest Rust they declare. Empty in
       # a repo that publishes none, which skips the jobs that check a published
       # crate's promises.
@@ -753,8 +804,8 @@ jobs:
     name: Benchmark Regression Check
     needs: changes
     if:
-      needs.changes.outputs.code == 'true' && github.event_name == 'pull_request' &&
-      needs.changes.outputs.is-main == 'true'
+      needs.changes.outputs.code == 'true' && needs.changes.outputs.bench == 'true' &&
+      github.event_name == 'pull_request' && needs.changes.outputs.is-main == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
